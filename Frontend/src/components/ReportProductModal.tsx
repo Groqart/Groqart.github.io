@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Flag, X, Loader2, AlertCircle } from 'lucide-react';
 import { useMarketplace } from '../context/MarketplaceContext';
 import { API_BASE } from '../utils/apiBase';
+import { useModalDismiss } from '../utils/useModalDismiss';
 
 interface ReportProductModalProps {
   productId: string;
@@ -28,6 +29,7 @@ export const ReportProductModal: React.FC<ReportProductModalProps> = ({
   const [reporterEmail, setReporterEmail] = useState(user?.email || '');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const dismissHandlers = useModalDismiss(true, onClose);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -66,7 +68,9 @@ export const ReportProductModal: React.FC<ReportProductModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="report-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-md"
+      onMouseDown={dismissHandlers.onMouseDown}
+      onClick={dismissHandlers.onClick}
+      className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-md"
     >
       <div className="relative w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
         <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-4">

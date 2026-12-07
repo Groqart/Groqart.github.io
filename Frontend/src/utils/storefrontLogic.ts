@@ -4,7 +4,35 @@ import type {
   StoreThemeConfig,
 } from '../types/marketplace';
 
-export const MARKETPLACE_DOMAIN = 'nexusbyte.de5.net';
+function readRuntimeEnv(key: string): string {
+  try {
+    const metaEnv = (import.meta as unknown as { env?: Record<string, string | undefined> })?.env;
+    if (metaEnv && typeof metaEnv[key] === 'string' && metaEnv[key]!.trim()) {
+      return metaEnv[key]!.trim();
+    }
+  } catch {
+    // ignore when import.meta.env is unavailable
+  }
+  try {
+    if (typeof process !== 'undefined' && process.env && typeof process.env[key] === 'string' && process.env[key]!.trim()) {
+      return process.env[key]!.trim();
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+export const MARKETPLACE_DOMAIN = (
+  readRuntimeEnv('VITE_APP_DOMAIN') ||
+  readRuntimeEnv('APP_DOMAIN') ||
+  'nexusbyte.de5.net'
+)
+  .toLowerCase()
+  .replace(/^https?:\/\//, '')
+  .replace(/\/.*$/, '');
+
+export const APP_BRAND_NAME = readRuntimeEnv('VITE_APP_NAME') || 'ZenxusBay';
 
 export const RESERVED_STORE_SLUGS = new Set([
   'admin',
@@ -209,13 +237,19 @@ export type StorefrontViewContext =
   | { mode: 'embedded'; slug: string }
   | { mode: 'standalone'; slugOrHost: string; isHostBased: boolean };
 
+const EXTRA_PLATFORM_HOSTS = (
+  readRuntimeEnv('VITE_PLATFORM_HOSTS') || 'zenxusbay.com,www.zenxusbay.com'
+)
+  .split(',')
+  .map((h) => h.trim().toLowerCase())
+  .filter(Boolean);
+
 const PLATFORM_HOSTS = new Set([
   'localhost',
   '127.0.0.1',
   MARKETPLACE_DOMAIN,
   `www.${MARKETPLACE_DOMAIN}`,
-  'zenxusbay.com',
-  'www.zenxusbay.com',
+  ...EXTRA_PLATFORM_HOSTS,
 ]);
 
 export function detectStorefrontContext(

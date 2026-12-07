@@ -11,6 +11,8 @@
     }
   ],
   "vars": {
+    "APP_DOMAIN": "nexusbyte.de5.net",
+    "APP_URL": "",
     "ALLOWED_ORIGIN": "https://nexusbyte.de5.net",
     "B2_BUCKET_NAME": "StorStorage",
     "B2_ENDPOINT": "s3.us-east-005.backblazeb2.com",
@@ -27,6 +29,11 @@
   // - JWT_SECRET
   // - RESEND_API_KEY
   // - EMAIL_FROM (e.g. "NexusByte <noreply@nexusbyte.de5.net>")
+  // OAuth & Telegram Login secrets:
+  // - GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET
+  // - GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET
+  // - DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET
+  // - TELEGRAM_BOT_TOKEN
   // Optional secrets:
   // - CF_TURNSTILE_SECRET (enables Cloudflare Turnstile verification on auth & checkout)
 }

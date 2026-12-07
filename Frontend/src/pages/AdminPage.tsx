@@ -14,7 +14,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { useMarketplace } from '../context/MarketplaceContext';
-import { AuthMagicLinkCard } from '../components/AuthMagicLinkCard';
+import { AuthCard } from '../components/AuthCard';
 import type { AdminOverviewData } from '../types/marketplace';
 import { API_BASE } from '../utils/apiBase';
 
@@ -182,10 +182,10 @@ export const AdminPage: React.FC = () => {
             Platform Moderation &amp; Admin
           </h1>
           <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
-            Sign in with your administrator Magic Link to manage product reviews, seller trust, and buyer reports.
+            Sign in with your administrator credentials or linked provider to manage product reviews, seller trust, and buyer reports.
           </p>
         </div>
-        <AuthMagicLinkCard
+        <AuthCard
           title="Administrator Sign In"
           description="Only accounts with role = 'admin' can access moderation queues and platform controls."
           redirectPath="/admin"
@@ -202,7 +202,7 @@ export const AdminPage: React.FC = () => {
         </div>
         <h1 className="text-xl font-bold text-slate-900 dark:text-white">403 — Admin Access Required</h1>
         <p className="text-xs text-slate-600 dark:text-slate-400">
-          Signed in as <strong className="text-slate-900 dark:text-slate-200">{user.email}</strong> ({user.role}). This console is restricted to platform administrators.
+          Signed in as <strong className="text-slate-900 dark:text-slate-200">{user.email || user.displayName || user.walletAddress || user.id}</strong> ({user.role}). This console is restricted to platform administrators.
         </p>
         <Link
           to="/"
@@ -225,7 +225,7 @@ export const AdminPage: React.FC = () => {
             </h1>
           </div>
           <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-1">
-            Operator: <span className="text-slate-900 dark:text-slate-200 font-medium">{user.email}</span>
+            Operator: <span className="text-slate-900 dark:text-slate-200 font-medium">{user.email || user.displayName || user.walletAddress || user.id}</span>
           </p>
         </div>
         <button

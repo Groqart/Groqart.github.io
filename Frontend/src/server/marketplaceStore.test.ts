@@ -2,37 +2,57 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   checkStoreSlugInStore,
+  confirm2faInStore,
   createMarketplaceStore,
   createPaymentInStore,
   createProductInStore,
   createReportInStore,
   createReviewInStore,
   createStoreInStore,
+  createWalletNonceInStore,
   deleteProductInStore,
+  disable2faInStore,
+  findOrCreateOAuthUserInStore,
   getAdminOverviewFromStore,
   getProductDetailFromStore,
   getPublishedProductsFromStore,
   getStoreBySlugOrHostInStore,
   getVendorProductsFromStore,
   getVendorStatsFromStore,
+  loginWithPasswordInStore,
+  loginWithTelegramInStore,
   maskEmail,
   moderateProductInStore,
   onboardSellerInStore,
   requestMagicLinkInStore,
   resolveReportInStore,
   retryWithdrawVerifyInStore,
+  setPasswordInStore,
   setSellerTrustInStore,
   settleTransaction,
+  setup2faInStore,
   signJwt,
   toClientOrder,
   updateProductInStore,
   updateVendorStoreInStore,
+  verify2faLoginInStore,
   verifyJwt,
   verifyLicenseKeyInStore,
   verifyMagicTokenInStore,
   verifyVendorStoreDnsInStore,
+  verifyWalletSignatureInStore,
   withdrawFromStore,
+  withdrawWith2faInStore,
 } from './marketplaceStore';
+import {
+  bytesToHex,
+  generateTotpCode,
+  hashPassword,
+  privateKeyToAddress,
+  signPersonalMessageWithPrivateKey,
+  verifyPassword,
+  verifyTotpCode,
+} from './authCrypto';
 
 const TEST_SECRET = 'unit-test-jwt-secret-32-chars-minimum';
 
@@ -482,4 +502,197 @@ test('admin login shortcut, 0xadmin wallet, store builder wizard, visibility iso
   assert.equal(payTier.status, 200);
   assert.equal(payTier.body.amount, 99);
 });
+
+test('PBKDF2 password setup, login by email & wallet, TOTP 2FA flow, and withdrawal 2FA enforcement', async () => {
+  const hash = await hashPassword('StrongPass#2026');
+  assert.ok(hash.includes(':'));
+  assert.equal(await verifyPassword('StrongPass#2026', hash), true);
+  assert.equal(await verifyPassword('WrongPass#2026', hash), false);
+
+  const store = createMarketplaceStore();
+  // OAuth sign-up creates user and attaches provider
+  const oauthRes = findOrCreateOAuthUserInStore(
+    store,
+    { provider: 'google', email: 'creator@zenxus.dev', displayName: 'Creator One' },
+    TEST_SECRET
+  );
+  assert.equal(oauthRes.status, 200);
+  const userId = (oauthRes.body.user as { id: string }).id;
+
+  // Merging second OAuth provider keeps the same user ID
+  const githubMerge = findOrCreateOAuthUserInStore(
+    store,
+    { provider: 'github', email: 'creator@zenxus.dev', displayName: 'Creator One' },
+    TEST_SECRET
+  );
+  assert.equal(githubMerge.status, 200);
+  assert.equal((githubMerge.body.user as { id: string }).id, userId);
+  assert.deepEqual((githubMerge.body.user as { oauthProviders: string[] }).oauthProviders, ['google', 'github']);
+
+  // Set password for subsequent direct visits
+  const setPassRes = await setPasswordInStore(store, userId, { newPassword: 'MySecretPassword99!' });
+  assert.equal(setPassRes.status, 200);
+  assert.equal((setPassRes.body.user as { hasPassword: boolean }).hasPassword, true);
+
+  // Login with email + password succeeds directly when 2FA is off
+  const loginRes = await loginWithPasswordInStore(
+    store,
+    { identifier: 'creator@zenxus.dev', password: 'MySecretPassword99!' },
+    TEST_SECRET
+  );
+  assert.equal(loginRes.status, 200);
+  assert.ok(typeof loginRes.body.token === 'string');
+
+  // Wrong password rejected
+  const badLogin = await loginWithPasswordInStore(
+    store,
+    { identifier: 'creator@zenxus.dev', password: 'WrongPassword!' },
+    TEST_SECRET
+  );
+  assert.equal(badLogin.status, 401);
+
+  // Setup and confirm TOTP 2FA
+  const setup2fa = setup2faInStore(store, userId);
+  assert.equal(setup2fa.status, 200);
+  const secret = String(setup2fa.body.secret);
+  const otpUri = String(setup2fa.body.otpauthUri);
+  assert.ok(otpUri.startsWith('otpauth://totp/'));
+
+  const validCode = await generateTotpCode(secret);
+  assert.equal(await verifyTotpCode(secret, validCode), true);
+  assert.equal(await verifyTotpCode(secret, '000000'), false);
+
+  const confirmRes = await confirm2faInStore(store, userId, validCode);
+  assert.equal(confirmRes.status, 200);
+  assert.equal((confirmRes.body.user as { totpEnabled: boolean }).totpEnabled, true);
+
+  // Password login now returns requires2fa + tempToken (purpose: 2fa_pending)
+  const step1 = await loginWithPasswordInStore(
+    store,
+    { identifier: 'creator@zenxus.dev', password: 'MySecretPassword99!' },
+    TEST_SECRET
+  );
+  assert.equal(step1.status, 200);
+  assert.equal(step1.body.requires2fa, true);
+  const tempToken = String(step1.body.tempToken);
+  const decodedTemp = verifyJwt(tempToken, TEST_SECRET);
+  assert.equal(decodedTemp?.purpose, '2fa_pending');
+
+  // Verify 2FA exchanges tempToken for full JWT
+  const step2Bad = await verify2faLoginInStore(store, { tempToken, code: '999999' }, TEST_SECRET);
+  assert.equal(step2Bad.status, 401);
+
+  const step2Ok = await verify2faLoginInStore(store, { tempToken, code: validCode }, TEST_SECRET);
+  assert.equal(step2Ok.status, 200);
+  assert.ok(typeof step2Ok.body.token === 'string');
+
+  // Withdrawal protection when 2FA is active
+  onboardSellerInStore(store, userId, 'Creator Studio', '0x1111111111111111111111111111111111111111');
+  const seller = store.sellers.get(userId)!;
+  seller.balanceCents = 10_000; // $100.00
+
+  const wdNoCode = await withdrawWith2faInStore(store, seller, 25, '');
+  assert.equal(wdNoCode.status, 403);
+
+  const wdBadCode = await withdrawWith2faInStore(store, seller, 25, '123456');
+  assert.equal(wdBadCode.status, 403);
+
+  const wdOk = await withdrawWith2faInStore(store, seller, 25, validCode);
+  assert.equal(wdOk.status, 200);
+  assert.equal(seller.balanceCents, 7_500);
+
+  // Disable 2FA
+  const disableRes = await disable2faInStore(store, userId, validCode);
+  assert.equal(disableRes.status, 200);
+  assert.equal((disableRes.body.user as { totpEnabled: boolean }).totpEnabled, false);
+});
+
+test('Web3 EVM personal_sign challenge verification, replay rejection, and wallet+password login', async () => {
+  const store = createMarketplaceStore();
+  const privKey = '0x' + '11'.repeat(32);
+  const walletAddr = privateKeyToAddress(privKey);
+
+  const nonceRes = createWalletNonceInStore(store, walletAddr, 'nexusbyte.de5.net');
+  assert.equal(nonceRes.status, 200);
+  const nonce = String(nonceRes.body.nonce);
+  const message = String(nonceRes.body.message);
+
+  const signature = await signPersonalMessageWithPrivateKey(privKey, message);
+
+  const verifyOk = verifyWalletSignatureInStore(
+    store,
+    { walletAddress: walletAddr, nonce, signature },
+    TEST_SECRET
+  );
+  assert.equal(verifyOk.status, 200);
+  const walletUser = verifyOk.body.user as { id: string; email: string | null; walletAddress: string };
+  assert.equal(walletUser.email, null);
+  assert.equal(walletUser.walletAddress.toLowerCase(), walletAddr.toLowerCase());
+
+  // Replay attack with same nonce must fail
+  const replay = verifyWalletSignatureInStore(
+    store,
+    { walletAddress: walletAddr, nonce, signature },
+    TEST_SECRET
+  );
+  assert.equal(replay.status, 401);
+
+  // Set password + bind email, then log in using wallet address + password
+  await setPasswordInStore(store, walletUser.id, {
+    newPassword: 'WalletUserPass#123',
+    email: 'walletuser@zenxusbay.io',
+  });
+  const walletPassLogin = await loginWithPasswordInStore(
+    store,
+    { identifier: walletAddr, password: 'WalletUserPass#123' },
+    TEST_SECRET
+  );
+  assert.equal(walletPassLogin.status, 200);
+  assert.equal((walletPassLogin.body.user as { id: string }).id, walletUser.id);
+});
+
+test('Telegram Login Widget HMAC-SHA256 verification and expired auth_date rejection', async () => {
+  const store = createMarketplaceStore();
+  const botToken = '123456:ABCDEF-test-telegram-bot-token';
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  const payload = {
+    id: '987654321',
+    first_name: 'Alex',
+    username: 'alexdev',
+    auth_date: nowSec,
+  };
+
+  const dataCheckString = Object.entries(payload)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}=${v}`)
+    .join('\n');
+  const secretBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(botToken));
+  const hmacKey = await crypto.subtle.importKey('raw', secretBuf, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sigBytes = new Uint8Array(await crypto.subtle.sign('HMAC', hmacKey, new TextEncoder().encode(dataCheckString)));
+  const hash = bytesToHex(sigBytes);
+
+  const okRes = await loginWithTelegramInStore(store, { ...payload, hash }, botToken, TEST_SECRET);
+  assert.equal(okRes.status, 200);
+  const tgUser = okRes.body.user as { telegramId: string; email: string | null; displayName: string };
+  assert.equal(tgUser.telegramId, '987654321');
+  assert.equal(tgUser.email, null);
+  assert.equal(tgUser.displayName, 'Alex');
+
+  // Expired auth_date (>5 min old) rejected even with valid signature
+  const expiredPayload = { ...payload, auth_date: nowSec - 600 };
+  const expCheckString = Object.entries(expiredPayload)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}=${v}`)
+    .join('\n');
+  const expSig = new Uint8Array(await crypto.subtle.sign('HMAC', hmacKey, new TextEncoder().encode(expCheckString)));
+  const expRes = await loginWithTelegramInStore(
+    store,
+    { ...expiredPayload, hash: bytesToHex(expSig) },
+    botToken,
+    TEST_SECRET
+  );
+  assert.equal(expRes.status, 401);
+});
+
 

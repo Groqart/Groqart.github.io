@@ -127,8 +127,17 @@ export const Navbar: React.FC<NavbarProps> = ({
     }
   };
 
+  const userIdentityLabel = user
+    ? user.displayName || user.email || user.walletAddress || (user.telegramId ? `Telegram #${user.telegramId}` : 'Account')
+    : null;
+
   const userInitials = user
-    ? getCreatorInitials(user.displayName || user.email.split('@')[0])
+    ? getCreatorInitials(
+        user.displayName ||
+          (user.email ? user.email.split('@')[0] : null) ||
+          (user.walletAddress ? user.walletAddress.slice(2, 4).toUpperCase() : null) ||
+          'U'
+      )
     : null;
 
   return (
@@ -277,10 +286,10 @@ export const Navbar: React.FC<NavbarProps> = ({
                   {user ? (
                     <div>
                       <div className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                        {user.displayName || user.email}
+                        {userIdentityLabel}
                       </div>
                       <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                        {user.email} · <span className="capitalize">{currentRole}</span>
+                        {user.email || user.walletAddress || (user.telegramId ? `tg:${user.telegramId}` : 'Connected')} · <span className="capitalize">{currentRole}</span>
                       </div>
                     </div>
                   ) : (
@@ -457,7 +466,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                       className="w-full flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm font-semibold text-cyan-700 hover:bg-cyan-50 dark:text-cyan-300 dark:hover:bg-cyan-950/40 transition cursor-pointer"
                     >
                       <LogIn className="h-4 w-4" />
-                      <span>Sign In with Magic Link</span>
+                      <span>Sign In</span>
                     </button>
                   )}
                 </div>

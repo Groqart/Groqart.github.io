@@ -2,13 +2,17 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Plugin } from 'vite';
 import {
   checkStoreSlugInStore,
+  confirm2faInStore,
   createMarketplaceStore,
   createPaymentInStore,
   createProductInStore,
   createReportInStore,
   createReviewInStore,
   createStoreInStore,
+  createWalletNonceInStore,
   deleteProductInStore,
+  disable2faInStore,
+  findOrCreateOAuthUserInStore,
   findStoreByOwner,
   findTransaction,
   formatAuthUser,
@@ -20,22 +24,30 @@ import {
   getStoreBySlugOrHostInStore,
   getVendorProductsFromStore,
   getVendorStatsFromStore,
+  loginWithPasswordInStore,
+  loginWithTelegramInStore,
   moderateProductInStore,
   onboardSellerInStore,
   requestMagicLinkInStore,
   resolveReportInStore,
   retryWithdrawVerifyInStore,
+  setPasswordInStore,
   setSellerTrustInStore,
   settleTransaction,
+  setup2faInStore,
+  signJwt,
   toClientOrder,
   updateProductInStore,
   updateVendorStoreInStore,
+  verify2faLoginInStore,
   verifyJwt,
   verifyLicenseKeyInStore,
   verifyMagicTokenInStore,
   verifyVendorStoreDnsInStore,
-  withdrawFromStore,
+  verifyWalletSignatureInStore,
+  withdrawWith2faInStore,
 } from './marketplaceStore';
+import { MARKETPLACE_DOMAIN } from '../utils/storefrontLogic';
 
 const store = createMarketplaceStore();
 const DEV_JWT_SECRET = process.env.JWT_SECRET || 'nexusbyte-local-dev-jwt-secret-change-in-prod';
@@ -66,11 +78,78 @@ function authenticateRequest(req: IncomingMessage) {
   const token = header.slice(7).trim();
   if (!token) return null;
   const payload = verifyJwt(token, DEV_JWT_SECRET);
-  if (!payload || typeof payload.sub !== 'string') return null;
+  if (!payload || typeof payload.sub !== 'string' || payload.purpose === '2fa_pending') return null;
   const user = store.users.get(payload.sub);
   if (!user) return null;
   const seller = store.sellers.get(user.id) || null;
   return { user, seller };
+}
+
+function getAppBaseUrl(req: IncomingMessage): string {
+  const envUrl = (process.env.APP_URL || process.env.ALLOWED_ORIGIN || '').trim().replace(/\/+$/, '');
+  if (envUrl) return envUrl;
+  const proto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000')
+    .split(',')[0]
+    .trim();
+  return `${proto}://${host}`;
+}
+
+function sanitizeRedirectPath(raw: string | null | undefined): string {
+  if (typeof raw !== 'string') return '/purchases';
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return '/purchases';
+  return trimmed;
+}
+
+function sendHtml(res: ServerResponse, status: number, html: string): void {
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.end(html);
+}
+
+function renderOAuthPopupCallbackHtml(payload: {
+  ok: boolean;
+  token?: string;
+  redirectPath?: string;
+  error?: string;
+}): string {
+  const jsonPayload = JSON.stringify(
+    payload.ok
+      ? {
+          type: 'OAUTH_AUTH_SUCCESS',
+          token: payload.token,
+          redirectPath: payload.redirectPath || '/purchases',
+        }
+      : {
+          type: 'OAUTH_AUTH_ERROR',
+          error: payload.error || 'OAuth authentication failed',
+        }
+  );
+  const fallbackHref = payload.ok
+    ? `/auth/callback?token=${encodeURIComponent(payload.token || '')}&redirect=${encodeURIComponent(payload.redirectPath || '/purchases')}`
+    : `/purchases`;
+
+  return `<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>ZenxusBay Sign In</title></head>
+  <body style="font-family:system-ui,sans-serif;background:#090D16;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;">
+    <div style="text-align:center;padding:24px;">
+      <p style="font-size:14px;">${payload.ok ? 'Authentication successful. Returning to ZenxusBay...' : 'Authentication could not be completed.'}</p>
+      <script>
+        (function(){
+          var data = ${jsonPayload};
+          if (window.opener) {
+            try { window.opener.postMessage(data, '*'); } catch (e) {}
+            window.close();
+          } else {
+            window.location.replace(${JSON.stringify(fallbackHref)});
+          }
+        })();
+      </script>
+    </div>
+  </body>
+</html>`;
 }
 
 export async function handleApiRequest(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
@@ -145,6 +224,357 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         seller: auth.seller ? formatSellerProfile(auth.seller) : null,
         store: ownedStore ? formatStoreRecord(ownedStore) : null,
       });
+      return true;
+    }
+
+    // 3a. OAuth (Google, GitHub, Discord), Telegram, Web3 Wallet, Password & TOTP 2FA
+    if (pathname.startsWith('/api/auth/oauth/') && pathname.endsWith('/start') && method === 'GET') {
+      const provider = pathname.slice('/api/auth/oauth/'.length, -'/start'.length).toLowerCase();
+      if (provider !== 'google' && provider !== 'github' && provider !== 'discord') {
+        sendJson(res, 400, { error: 'Unsupported OAuth provider' });
+        return true;
+      }
+      const redirectPath = sanitizeRedirectPath(parsedUrl.searchParams.get('redirect'));
+      const wantsJson = parsedUrl.searchParams.get('format') === 'json';
+      const baseUrl = getAppBaseUrl(req);
+      const callbackUri = `${baseUrl}/api/auth/oauth/${provider}/callback`;
+
+      const clientId =
+        provider === 'google'
+          ? process.env.GOOGLE_CLIENT_ID
+          : provider === 'github'
+          ? process.env.GITHUB_CLIENT_ID
+          : process.env.DISCORD_CLIENT_ID;
+
+      const state = signJwt({ provider, redirectPath, sandbox: !clientId }, DEV_JWT_SECRET, 600);
+
+      if (!clientId) {
+        const sandboxPath = `/api/auth/oauth/${provider}/callback?code=${encodeURIComponent(`sandbox_${provider}`)}&state=${encodeURIComponent(state)}`;
+        if (wantsJson) {
+          sendJson(res, 200, { mode: 'sandbox', sandboxCallbackUrl: `${sandboxPath}&format=json` });
+          return true;
+        }
+        res.statusCode = 302;
+        res.setHeader('Location', sandboxPath);
+        res.end();
+        return true;
+      }
+
+      let authUrl = '';
+      if (provider === 'google') {
+        const params = new URLSearchParams({
+          client_id: clientId,
+          redirect_uri: callbackUri,
+          response_type: 'code',
+          scope: 'openid email profile',
+          state,
+          prompt: 'select_account',
+        });
+        authUrl = `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
+      } else if (provider === 'github') {
+        const params = new URLSearchParams({
+          client_id: clientId,
+          redirect_uri: callbackUri,
+          scope: 'read:user user:email',
+          state,
+        });
+        authUrl = `https://github.com/login/oauth/authorize?${params.toString()}`;
+      } else {
+        const params = new URLSearchParams({
+          client_id: clientId,
+          redirect_uri: callbackUri,
+          response_type: 'code',
+          scope: 'identify email',
+          state,
+        });
+        authUrl = `https://discord.com/api/oauth2/authorize?${params.toString()}`;
+      }
+
+      if (wantsJson) {
+        sendJson(res, 200, { mode: 'oauth', url: authUrl });
+        return true;
+      }
+      res.statusCode = 302;
+      res.setHeader('Location', authUrl);
+      res.end();
+      return true;
+    }
+
+    if (
+      pathname.startsWith('/api/auth/oauth/') &&
+      (pathname.endsWith('/callback') || pathname.endsWith('/callback/')) &&
+      method === 'GET'
+    ) {
+      const cleanPath = pathname.endsWith('/') ? pathname.slice(0, -1) : pathname;
+      const provider = cleanPath.slice('/api/auth/oauth/'.length, -'/callback'.length).toLowerCase();
+      if (provider !== 'google' && provider !== 'github' && provider !== 'discord') {
+        sendJson(res, 400, { error: 'Unsupported OAuth provider' });
+        return true;
+      }
+      const wantsJson = parsedUrl.searchParams.get('format') === 'json';
+      const code = parsedUrl.searchParams.get('code') || '';
+      const stateRaw = parsedUrl.searchParams.get('state') || '';
+      const statePayload = verifyJwt(stateRaw, DEV_JWT_SECRET);
+
+      if (!statePayload || statePayload.provider !== provider) {
+        if (wantsJson) {
+          sendJson(res, 400, { error: 'Invalid or expired OAuth state' });
+          return true;
+        }
+        sendHtml(res, 400, renderOAuthPopupCallbackHtml({ ok: false, error: 'Invalid or expired OAuth state' }));
+        return true;
+      }
+
+      const redirectPath = sanitizeRedirectPath(
+        typeof statePayload.redirectPath === 'string' ? statePayload.redirectPath : '/purchases'
+      );
+
+      let email = '';
+      let displayName = '';
+
+      if (statePayload.sandbox === true && code.startsWith('sandbox_')) {
+        email = `${provider}.creator@zenxusbay.dev`;
+        displayName = `${provider[0].toUpperCase()}${provider.slice(1)} Creator`;
+      } else {
+        const baseUrl = getAppBaseUrl(req);
+        const callbackUri = `${baseUrl}/api/auth/oauth/${provider}/callback`;
+        try {
+          if (provider === 'google') {
+            const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+              body: new URLSearchParams({
+                code,
+                client_id: process.env.GOOGLE_CLIENT_ID || '',
+                client_secret: process.env.GOOGLE_CLIENT_SECRET || '',
+                redirect_uri: callbackUri,
+                grant_type: 'authorization_code',
+              }),
+            });
+            const tokenData = (await tokenRes.json()) as { access_token?: string };
+            if (!tokenData.access_token) throw new Error('Google token exchange failed');
+            const userRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+              headers: { Authorization: `Bearer ${tokenData.access_token}` },
+            });
+            const profile = (await userRes.json()) as { email?: string; email_verified?: boolean; name?: string };
+            if (!profile.email || profile.email_verified === false) {
+              throw new Error('Verified Google email required');
+            }
+            email = profile.email;
+            displayName = profile.name || '';
+          } else if (provider === 'github') {
+            const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
+              method: 'POST',
+              headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                client_id: process.env.GITHUB_CLIENT_ID || '',
+                client_secret: process.env.GITHUB_CLIENT_SECRET || '',
+                code,
+                redirect_uri: callbackUri,
+              }),
+            });
+            const tokenData = (await tokenRes.json()) as { access_token?: string };
+            if (!tokenData.access_token) throw new Error('GitHub token exchange failed');
+            const [userRes, emailsRes] = await Promise.all([
+              fetch('https://api.github.com/user', {
+                headers: {
+                  Authorization: `Bearer ${tokenData.access_token}`,
+                  'User-Agent': 'ZenxusBay-Auth',
+                },
+              }),
+              fetch('https://api.github.com/user/emails', {
+                headers: {
+                  Authorization: `Bearer ${tokenData.access_token}`,
+                  'User-Agent': 'ZenxusBay-Auth',
+                },
+              }),
+            ]);
+            const profile = (await userRes.json()) as { name?: string; login?: string; email?: string };
+            const emails = (await emailsRes.json()) as Array<{ email: string; primary?: boolean; verified?: boolean }>;
+            const primaryVerified =
+              (Array.isArray(emails) &&
+                (emails.find((e) => e.primary && e.verified) || emails.find((e) => e.verified))) ||
+              null;
+            email = primaryVerified?.email || profile.email || '';
+            displayName = profile.name || profile.login || '';
+          } else {
+            const tokenRes = await fetch('https://discord.com/api/oauth2/token', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+              body: new URLSearchParams({
+                client_id: process.env.DISCORD_CLIENT_ID || '',
+                client_secret: process.env.DISCORD_CLIENT_SECRET || '',
+                grant_type: 'authorization_code',
+                code,
+                redirect_uri: callbackUri,
+              }),
+            });
+            const tokenData = (await tokenRes.json()) as { access_token?: string };
+            if (!tokenData.access_token) throw new Error('Discord token exchange failed');
+            const userRes = await fetch('https://discord.com/api/users/@me', {
+              headers: { Authorization: `Bearer ${tokenData.access_token}` },
+            });
+            const profile = (await userRes.json()) as { email?: string; verified?: boolean; global_name?: string; username?: string };
+            if (!profile.email || profile.verified === false) {
+              throw new Error('Verified Discord email required');
+            }
+            email = profile.email;
+            displayName = profile.global_name || profile.username || '';
+          }
+        } catch (oauthErr) {
+          const msg = oauthErr instanceof Error ? oauthErr.message : 'OAuth verification failed';
+          if (wantsJson) {
+            sendJson(res, 401, { error: msg });
+            return true;
+          }
+          sendHtml(res, 401, renderOAuthPopupCallbackHtml({ ok: false, error: msg }));
+          return true;
+        }
+      }
+
+      const result = findOrCreateOAuthUserInStore(
+        store,
+        { provider, email, displayName },
+        DEV_JWT_SECRET
+      );
+      if (result.status !== 200) {
+        if (wantsJson) {
+          sendJson(res, result.status, result.body);
+          return true;
+        }
+        sendHtml(
+          res,
+          result.status,
+          renderOAuthPopupCallbackHtml({ ok: false, error: String(result.body.error || 'Auth failed') })
+        );
+        return true;
+      }
+
+      if (wantsJson) {
+        sendJson(res, 200, { ...result.body, redirectPath });
+        return true;
+      }
+      sendHtml(
+        res,
+        200,
+        renderOAuthPopupCallbackHtml({
+          ok: true,
+          token: String(result.body.token || ''),
+          redirectPath,
+        })
+      );
+      return true;
+    }
+
+    if (pathname === '/api/auth/telegram' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const botToken = process.env.TELEGRAM_BOT_TOKEN || '';
+      const result = await loginWithTelegramInStore(store, body, botToken, DEV_JWT_SECRET, {
+        allowSandbox: !botToken,
+      });
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    if (pathname === '/api/auth/wallet/nonce' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const domain = String(req.headers['x-forwarded-host'] || req.headers.host || MARKETPLACE_DOMAIN);
+      const result = createWalletNonceInStore(store, String(body.walletAddress || body.address || ''), domain);
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    if (pathname === '/api/auth/wallet/verify' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = verifyWalletSignatureInStore(
+        store,
+        {
+          walletAddress: String(body.walletAddress || body.address || ''),
+          nonce: String(body.nonce || ''),
+          signature: String(body.signature || ''),
+        },
+        DEV_JWT_SECRET
+      );
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    if (pathname === '/api/auth/login-password' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = await loginWithPasswordInStore(
+        store,
+        {
+          identifier: String(body.identifier || ''),
+          password: String(body.password || ''),
+        },
+        DEV_JWT_SECRET
+      );
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    if (pathname === '/api/auth/verify-2fa' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = await verify2faLoginInStore(
+        store,
+        {
+          tempToken: String(body.tempToken || ''),
+          code: String(body.code || ''),
+        },
+        DEV_JWT_SECRET
+      );
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    if (pathname === '/api/auth/security/set-password' && method === 'POST') {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const result = await setPasswordInStore(store, auth.user.id, {
+        currentPassword: typeof body.currentPassword === 'string' ? body.currentPassword : undefined,
+        newPassword: typeof body.newPassword === 'string' ? body.newPassword : '',
+        email: typeof body.email === 'string' ? body.email : undefined,
+      });
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    if (pathname === '/api/auth/security/2fa/setup' && method === 'POST') {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      const result = setup2faInStore(store, auth.user.id);
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    if (pathname === '/api/auth/security/2fa/confirm' && method === 'POST') {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const result = await confirm2faInStore(store, auth.user.id, String(body.code || ''));
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    if (pathname === '/api/auth/security/2fa/disable' && method === 'POST') {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const result = await disable2faInStore(store, auth.user.id, String(body.code || ''));
+      sendJson(res, result.status, result.body);
       return true;
     }
 
@@ -335,7 +765,9 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
 
       const hasToken = Boolean(accessToken && accessToken === tx.accessToken);
       const auth = hasToken ? null : authenticateRequest(req);
-      const hasJwtMatch = Boolean(auth && auth.user.email.toLowerCase() === tx.buyerEmail.toLowerCase());
+      const hasJwtMatch = Boolean(
+        auth && auth.user.email && auth.user.email.toLowerCase() === tx.buyerEmail.toLowerCase()
+      );
       if (!hasToken && !hasJwtMatch) {
         sendJson(res, 403, { error: 'Forbidden: valid access token or buyer authentication required' });
         return true;
@@ -372,10 +804,13 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         return true;
       }
       const orders: ReturnType<typeof toClientOrder>[] = [];
-      for (const tx of store.transactions.values()) {
-        if (tx.buyerEmail === auth.user.email.toLowerCase() && tx.status === 'finished') {
-          const product = store.products.find((p) => p.id === tx.productId);
-          orders.push(toClientOrder(store, tx, product));
+      const userEmail = auth.user.email ? auth.user.email.toLowerCase() : null;
+      if (userEmail) {
+        for (const tx of store.transactions.values()) {
+          if (tx.buyerEmail === userEmail && tx.status === 'finished') {
+            const product = store.products.find((p) => p.id === tx.productId);
+            orders.push(toClientOrder(store, tx, product));
+          }
         }
       }
       orders.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
@@ -424,6 +859,10 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         sendJson(res, 401, { error: 'Unauthorized: sign in to leave a verified review' });
         return true;
       }
+      if (!auth.user.email) {
+        sendJson(res, 400, { error: 'Link an email address in Security settings to review orders' });
+        return true;
+      }
       const body = await readJsonBody(req);
       const result = createReviewInStore(
         store,
@@ -440,7 +879,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       const body = await readJsonBody(req);
       const result = createReportInStore(store, {
         ...(body as Parameters<typeof createReportInStore>[1]),
-        reporter_email: auth ? auth.user.email : String(body.reporter_email || ''),
+        reporter_email: auth?.user.email ? auth.user.email : String(body.reporter_email || ''),
       });
       sendJson(res, result.status, result.body);
       return true;
@@ -545,10 +984,11 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         return true;
       }
       const body = await readJsonBody(req);
-      const result = withdrawFromStore(
+      const result = await withdrawWith2faInStore(
         store,
         auth.seller,
-        Number(body.amount_to_withdraw)
+        Number(body.amount_to_withdraw),
+        typeof body.totp_code === 'string' ? body.totp_code : undefined
       );
       sendJson(res, result.status, result.body);
       return true;

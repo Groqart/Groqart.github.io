@@ -4,6 +4,7 @@ import { ShieldCheck, Mail, X, ArrowRight, Loader2, AlertCircle, LogIn, CheckCir
 import { useMarketplace } from '../context/MarketplaceContext';
 import { SUPPORTED_CRYPTO } from '../utils/nowpaymentsLogic';
 import type { CryptoCurrency } from '../types/marketplace';
+import { useModalDismiss } from '../utils/useModalDismiss';
 
 export const CheckoutModal: React.FC = () => {
   const navigate = useNavigate();
@@ -36,6 +37,8 @@ export const CheckoutModal: React.FC = () => {
       }
     }
   }, [pendingCheckout, user?.email]);
+
+  const dismissHandlers = useModalDismiss(Boolean(pendingCheckout), () => setPendingCheckout(null));
 
   if (!pendingCheckout) return null;
 
@@ -90,7 +93,9 @@ export const CheckoutModal: React.FC = () => {
       role="dialog"
       aria-modal="true"
       aria-labelledby="checkout-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-md"
+      onMouseDown={dismissHandlers.onMouseDown}
+      onClick={dismissHandlers.onClick}
+      className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-md"
     >
       <div className="relative w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-800 dark:bg-[#111827] max-h-[92vh] overflow-y-auto">
         <div className="flex items-center justify-between border-b border-slate-200 pb-4 mb-4 dark:border-slate-800">

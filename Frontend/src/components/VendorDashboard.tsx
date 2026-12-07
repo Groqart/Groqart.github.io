@@ -23,19 +23,22 @@ import {
   LayoutGrid,
   Globe,
   CreditCard,
+  ShieldCheck,
 } from 'lucide-react';
 import type { Product, ProductStatus, VendorStats } from '../types/marketplace';
 import { VendorUploadModal } from './VendorUploadModal';
 import { VendorEditProductModal } from './VendorEditProductModal';
-import { AuthMagicLinkCard } from './AuthMagicLinkCard';
+import { AuthCard } from './AuthCard';
+import { SecuritySettingsPanel } from './SecuritySettingsPanel';
 import { StoreBuilderWorkspace } from './StoreBuilderWorkspace';
 import { StoreDomainsPanel, StoreGatewaySettingsPanel } from './StoreDomainsSettingsPanels';
 import { useMarketplace } from '../context/MarketplaceContext';
 import { API_BASE } from '../utils/apiBase';
 import { isValidCryptoWallet } from '../utils/storefrontLogic';
 import { getHardenedPriceHandlers } from '../utils/priceInput';
+import { useModalDismiss } from '../utils/useModalDismiss';
 
-type VendorTab = 'builder' | 'products' | 'domains' | 'payouts';
+type VendorTab = 'builder' | 'products' | 'domains' | 'payouts' | 'security';
 
 interface VendorDashboardProps {
   products: Product[];
@@ -82,7 +85,8 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
     tabParam === 'builder' ||
     tabParam === 'domains' ||
     tabParam === 'payouts' ||
-    tabParam === 'products'
+    tabParam === 'products' ||
+    tabParam === 'security'
       ? tabParam
       : vendorStore
       ? 'builder'
@@ -99,11 +103,15 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
   const [showPayoutModal, setShowPayoutModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Product | null>(null);
+  const payoutDismiss = useModalDismiss(showPayoutModal, () => setShowPayoutModal(false));
+  const settingsDismiss = useModalDismiss(showSettingsModal, () => setShowSettingsModal(false));
+  const deleteDismiss = useModalDismiss(Boolean(deleteTarget), () => setDeleteTarget(null));
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
   const [retryingWithdrawalId, setRetryingWithdrawalId] = useState<string | null>(null);
 
   const [payoutAmount, setPayoutAmount] = useState<number>(10);
+  const [withdrawTotpCode, setWithdrawTotpCode] = useState<string>('');
   const [payoutStatus, setPayoutStatus] = useState<string | null>(null);
   const [isWithdrawing, setIsWithdrawing] = useState(false);
 
@@ -131,7 +139,14 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
       setDisplayName(seller.displayName);
       setWalletAddress(seller.walletAddress);
     } else if (user) {
-      setDisplayName(user.displayName || user.email.split('@')[0]);
+      setDisplayName(
+        user.displayName ||
+          (user.email ? user.email.split('@')[0] : null) ||
+          (user.walletAddress ? `Creator-${user.walletAddress.slice(2, 6)}` : 'Creator')
+      );
+      if (user.walletAddress && !walletAddress) {
+        setWalletAddress(user.walletAddress);
+      }
     }
   }, [seller, user]);
 
@@ -201,6 +216,11 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
       return;
     }
 
+    if (user?.totpEnabled && !/^\d{6}$/.test(withdrawTotpCode.trim())) {
+      setPayoutStatus('Enter the 6-digit 2FA code from your authenticator app.');
+      return;
+    }
+
     setIsWithdrawing(true);
     try {
       const res = await fetch(`${API_BASE}/api/withdraw`, {
@@ -211,6 +231,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
         },
         body: JSON.stringify({
           amount_to_withdraw: payoutAmount,
+          totp_code: user?.totpEnabled ? withdrawTotpCode.trim() : undefined,
         }),
       });
       const data = await res.json();
@@ -220,6 +241,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
         return;
       }
       setShowPayoutModal(false);
+      setWithdrawTotpCode('');
       showToast(`USDC withdrawal submitted (Batch ${data.batchId})`);
       fetchVendorData();
     } catch {
@@ -297,12 +319,12 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
             Vendor Portal
           </h1>
           <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
-            Sign in with a Magic Link to publish digital assets, track crypto sales, and withdraw USDC on Base.
+            Sign in with your account, trusted provider, or Web3 wallet to publish digital assets, track crypto sales, and withdraw USDC on Base.
           </p>
         </div>
-        <AuthMagicLinkCard
+        <AuthCard
           title="Vendor Portal Sign In"
-          description="Use your creator email to sign in passwordlessly. New creators can complete store onboarding right after verifying."
+          description="Use your password, Google, GitHub, Discord, Telegram, or Web3 wallet. New creators can complete store onboarding right after signing in."
           redirectPath="/vendor"
         />
       </div>
@@ -319,7 +341,9 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
             </div>
             <div>
               <h1 className="text-lg font-bold text-slate-900 dark:text-white">Complete Vendor Onboarding</h1>
-              <p className="text-xs text-slate-500 dark:text-slate-400">Signed in as {user.email}</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Signed in as {user.email || user.walletAddress || user.displayName}
+              </p>
             </div>
           </div>
 
@@ -431,6 +455,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
             type="button"
             onClick={() => {
               setPayoutStatus(null);
+              setWithdrawTotpCode('');
               setShowPayoutModal(true);
             }}
             className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 hover:text-slate-950 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-slate-600 dark:hover:text-white transition cursor-pointer"
@@ -449,7 +474,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
         </div>
       </div>
 
-      {/* 4 Studio Tabs */}
+      {/* Studio Tabs */}
       <div
         role="tablist"
         aria-label="Vendor studio sections"
@@ -460,6 +485,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
           { id: 'products' as VendorTab, label: `Products (${vendorProducts.length})`, icon: Package },
           { id: 'domains' as VendorTab, label: 'Visibility & Domains', icon: Globe },
           { id: 'payouts' as VendorTab, label: 'Crypto Checkout & Payouts', icon: CreditCard },
+          { id: 'security' as VendorTab, label: 'Security & 2FA', icon: ShieldCheck },
         ].map((tab) => {
           const Icon = tab.icon;
           const active = activeTab === tab.id;
@@ -534,6 +560,9 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
 
       {/* Tab 4: Gateway Settings */}
       {activeTab === 'payouts' && <StoreGatewaySettingsPanel />}
+
+      {/* Tab 5: Account Security & 2FA */}
+      {activeTab === 'security' && <SecuritySettingsPanel />}
 
       {/* Vendor Inventory (Tab 2: Products) */}
       {(activeTab === 'products') && (
@@ -794,7 +823,9 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
           role="dialog"
           aria-modal="true"
           aria-labelledby="withdraw-modal-title"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-md"
+          onMouseDown={payoutDismiss.onMouseDown}
+          onClick={payoutDismiss.onClick}
+          className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-md"
         >
           <div className="relative w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-4">
@@ -845,6 +876,27 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
                 </span>
               </div>
 
+              {user.totpEnabled && (
+                <div>
+                  <label htmlFor="withdraw-totp" className="text-slate-300 font-semibold flex items-center gap-1.5 mb-1">
+                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                    <span>2FA Verification Code (6 digits)</span>
+                  </label>
+                  <input
+                    id="withdraw-totp"
+                    type="text"
+                    inputMode="numeric"
+                    pattern="[0-9]{6}"
+                    maxLength={6}
+                    required
+                    value={withdrawTotpCode}
+                    onChange={(e) => setWithdrawTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="000000"
+                    className="w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-center text-sm tracking-[0.35em] text-white focus:border-cyan-500 focus:outline-none"
+                  />
+                </div>
+              )}
+
               <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-800">
                 <button
                   type="button"
@@ -872,7 +924,9 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
           role="dialog"
           aria-modal="true"
           aria-labelledby="settings-modal-title"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-md"
+          onMouseDown={settingsDismiss.onMouseDown}
+          onClick={settingsDismiss.onClick}
+          className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-md"
         >
           <div className="relative w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-4">
@@ -953,7 +1007,9 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
           role="dialog"
           aria-modal="true"
           aria-labelledby="delete-modal-title"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-md"
+          onMouseDown={deleteDismiss.onMouseDown}
+          onClick={deleteDismiss.onClick}
+          className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-md"
         >
           <div className="relative w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-4">

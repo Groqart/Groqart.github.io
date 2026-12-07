@@ -12,7 +12,8 @@ import {
   XCircle,
 } from 'lucide-react';
 import { PurchasesVault } from '../components/PurchasesVault';
-import { AuthMagicLinkCard } from '../components/AuthMagicLinkCard';
+import { AuthCard } from '../components/AuthCard';
+import { SecuritySettingsPanel } from '../components/SecuritySettingsPanel';
 import { useMarketplace } from '../context/MarketplaceContext';
 import { API_BASE } from '../utils/apiBase';
 
@@ -40,6 +41,7 @@ export const PurchasesPage: React.FC = () => {
   const [orderStatus, setOrderStatus] = useState<OrderStatusPayload | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [isConfirmingSandbox, setIsConfirmingSandbox] = useState(false);
+  const [activeSection, setActiveSection] = useState<'library' | 'security'>('library');
 
   const checkOrderStatus = useCallback(async () => {
     if (!orderId) return false;
@@ -280,12 +282,48 @@ export const PurchasesPage: React.FC = () => {
           <p className="text-xs text-slate-400">Loading your library session...</p>
         </div>
       ) : user ? (
-        <PurchasesVault
-          orders={orders}
-          userEmail={user.email}
-          onBrowseMarketplace={() => navigate('/')}
-          onRefreshOrders={fetchOrders}
-        />
+        <div>
+          <div className="mx-auto max-w-5xl px-4 pt-6 sm:px-6">
+            <div className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white p-1 dark:border-slate-800 dark:bg-slate-900">
+              <button
+                type="button"
+                onClick={() => setActiveSection('library')}
+                className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                  activeSection === 'library'
+                    ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-950'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+                }`}
+              >
+                My Library
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveSection('security')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                  activeSection === 'security'
+                    ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-950'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+                }`}
+              >
+                <ShieldCheck className="h-3.5 w-3.5" />
+                <span>Account &amp; Security</span>
+              </button>
+            </div>
+          </div>
+
+          {activeSection === 'library' ? (
+            <PurchasesVault
+              orders={orders}
+              userEmail={user.email || user.walletAddress || user.displayName || 'Account'}
+              onBrowseMarketplace={() => navigate('/')}
+              onRefreshOrders={fetchOrders}
+            />
+          ) : (
+            <div className="mx-auto max-w-5xl px-4 py-8 sm:px-6">
+              <SecuritySettingsPanel />
+            </div>
+          )}
+        </div>
       ) : (
         <div className="mx-auto max-w-5xl px-4 py-10 sm:px-6">
           <div className="mb-6 text-center">
@@ -293,12 +331,12 @@ export const PurchasesPage: React.FC = () => {
               My Digital Library
             </h1>
             <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
-              Sign in with a passwordless Magic Link to access all past purchases and regenerate signed download links.
+              Sign in with your account, trusted provider, or Web3 wallet to access purchases and regenerate signed download links.
             </p>
           </div>
-          <AuthMagicLinkCard
+          <AuthCard
             title="Sign In to My Library"
-            description="Enter the email address you used at checkout. We will send a single-use Magic Link to unlock your downloads and license keys across any device."
+            description="Sign in with your password or choose a trusted provider (Google, GitHub, Discord, Telegram, or Web3 Wallet) to unlock your downloads and license keys."
             redirectPath="/purchases"
           />
         </div>

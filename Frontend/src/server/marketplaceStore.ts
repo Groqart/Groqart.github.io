@@ -25,9 +25,20 @@ import {
   isValidCryptoWallet,
   isValidCustomDomain,
   isValidStoreSlug,
+  MARKETPLACE_DOMAIN,
   normalizeLoginIdentifier,
   sanitizeDomainInput,
 } from '../utils/storefrontLogic';
+import {
+  buildTotpUri,
+  buildWeb3SignMessage,
+  generateTotpSecret,
+  hashPassword,
+  verifyPassword,
+  verifyTelegramLogin,
+  verifyTotpCode,
+  verifyWeb3PersonalSign,
+} from './authCrypto';
 
 export interface MagicTokenRecord {
   tokenHash: string;
@@ -111,10 +122,24 @@ export interface SellerInternal {
 
 export interface UserInternal {
   id: string;
-  email: string;
+  email: string | null;
+  passwordHash?: string | null;
+  walletAddress?: string | null;
+  telegramId?: string | null;
+  oauthProviders: string[];
+  totpSecret?: string | null;
+  totpEnabled: boolean;
+  pendingTotpSecret?: string | null;
   role: UserRole;
   displayName: string;
   createdAt: string;
+}
+
+export interface AuthNonceRecord {
+  nonce: string;
+  walletAddress: string;
+  message: string;
+  expiresAt: number;
 }
 
 export interface WithdrawalInternal extends WithdrawalRecord {
@@ -150,6 +175,7 @@ export interface StoreState {
   reports: ReportInternal[];
   withdrawals: WithdrawalInternal[];
   magicTokens: Map<string, MagicTokenRecord>;
+  authNonces: Map<string, AuthNonceRecord>;
   uploadedFiles: Map<string, { fileName: string; content: Buffer }>;
 }
 
@@ -244,6 +270,8 @@ export function createMarketplaceStore(): StoreState {
   users.set('admin_nexusbyte', {
     id: 'admin_nexusbyte',
     email: 'admin@nexusbyte.io',
+    oauthProviders: [],
+    totpEnabled: false,
     role: 'admin',
     displayName: 'ZenxusBay Admin',
     createdAt: new Date().toISOString(),
@@ -255,6 +283,8 @@ export function createMarketplaceStore(): StoreState {
       users.set(p.vendorId, {
         id: p.vendorId,
         email: `${p.vendorId}@nexusbyte.io`,
+        oauthProviders: [],
+        totpEnabled: false,
         role: 'vendor',
         displayName: p.vendorName,
         createdAt: now,
@@ -394,6 +424,7 @@ export function createMarketplaceStore(): StoreState {
     reports: [],
     withdrawals: [],
     magicTokens: new Map(),
+    authNonces: new Map(),
     uploadedFiles: new Map(),
   };
 }
@@ -529,6 +560,11 @@ export function formatAuthUser(u: UserInternal): AuthUser {
   return {
     id: u.id,
     email: u.email,
+    walletAddress: u.walletAddress || null,
+    telegramId: u.telegramId || null,
+    oauthProviders: u.oauthProviders || [],
+    hasPassword: Boolean(u.passwordHash),
+    totpEnabled: Boolean(u.totpEnabled),
     role: u.role,
     displayName: u.displayName,
     createdAt: u.createdAt,
@@ -630,6 +666,8 @@ export function verifyMagicTokenInStore(
     user = {
       id,
       email: record.email,
+      oauthProviders: [],
+      totpEnabled: false,
       role: 'buyer',
       displayName: record.email.split('@')[0],
       createdAt: new Date().toISOString(),
@@ -638,6 +676,7 @@ export function verifyMagicTokenInStore(
   }
 
   const seller = store.sellers.get(user.id) || null;
+  const ownedStore = findStoreByOwner(store, user.id);
   const jwt = signJwt({ sub: user.id, email: user.email, role: user.role }, jwtSecret);
 
   return {
@@ -646,6 +685,7 @@ export function verifyMagicTokenInStore(
       token: jwt,
       user: formatAuthUser(user),
       seller: seller ? formatSellerProfile(seller) : null,
+      store: ownedStore ? formatStoreRecord(ownedStore) : null,
     },
   };
 }
@@ -1003,7 +1043,7 @@ export function verifyVendorStoreDnsInStore(
       success: true,
       dnsVerified: true,
       sslStatus: 'active',
-      cnameTarget: 'shops.nexusbyte.de5.net',
+      cnameTarget: `shops.${MARKETPLACE_DOMAIN}`,
       canonicalUrl: `https://${existing.customDomain}`,
       store: formatStoreRecord(existing),
     },
@@ -2040,4 +2080,398 @@ export function retryWithdrawVerifyInStore(
     status: 200,
     body: { success: true, id: w.id, batchId: w.batchId, status: 'processing' },
   };
+}
+
+// ==========================================
+// OAUTH, TELEGRAM, WEB3 WALLET, PASSWORD & TOTP 2FA
+// ==========================================
+function buildAuthSessionResponse(store: StoreState, user: UserInternal, jwtSecret: string) {
+  const seller = store.sellers.get(user.id) || null;
+  const ownedStore = findStoreByOwner(store, user.id);
+  const jwt = signJwt({ sub: user.id, email: user.email, role: user.role }, jwtSecret);
+  return {
+    token: jwt,
+    user: formatAuthUser(user),
+    seller: seller ? formatSellerProfile(seller) : null,
+    store: ownedStore ? formatStoreRecord(ownedStore) : null,
+  };
+}
+
+export function findOrCreateOAuthUserInStore(
+  store: StoreState,
+  input: {
+    provider: 'google' | 'github' | 'discord';
+    email: string;
+    displayName?: string;
+  },
+  jwtSecret: string
+): { status: number; body: Record<string, unknown> } {
+  const email = String(input.email || '').trim().toLowerCase();
+  if (!EMAIL_RE.test(email)) {
+    return { status: 400, body: { error: 'Verified provider email is required' } };
+  }
+
+  let user: UserInternal | undefined;
+  for (const u of store.users.values()) {
+    if (u.email && u.email.toLowerCase() === email) {
+      user = u;
+      break;
+    }
+  }
+
+  if (!user) {
+    const id = `usr_${crypto.randomBytes(6).toString('hex')}`;
+    user = {
+      id,
+      email,
+      oauthProviders: [input.provider],
+      totpEnabled: false,
+      role: 'buyer',
+      displayName: (input.displayName || '').trim() || email.split('@')[0],
+      createdAt: new Date().toISOString(),
+    };
+    store.users.set(id, user);
+  } else {
+    if (!user.oauthProviders.includes(input.provider)) {
+      user.oauthProviders.push(input.provider);
+    }
+    if (!user.displayName && input.displayName) {
+      user.displayName = input.displayName.trim();
+    }
+  }
+
+  return { status: 200, body: buildAuthSessionResponse(store, user, jwtSecret) };
+}
+
+export async function loginWithTelegramInStore(
+  store: StoreState,
+  payload: Record<string, unknown>,
+  botToken: string,
+  jwtSecret: string,
+  options?: { allowSandbox?: boolean }
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  let telegramId = '';
+  let displayName = '';
+
+  if (botToken) {
+    const verified = await verifyTelegramLogin(payload, botToken);
+    if (!verified.ok || !verified.telegramId) {
+      return { status: 401, body: { error: verified.error || 'Invalid Telegram login' } };
+    }
+    telegramId = verified.telegramId;
+    displayName = verified.displayName || `tg_${telegramId}`;
+  } else if (options?.allowSandbox) {
+    telegramId = String(payload.id || '990011223').trim();
+    const first = String(payload.first_name || 'Telegram').trim();
+    const username = String(payload.username || 'sandbox_user').trim();
+    displayName = first || `@${username}`;
+  } else {
+    return { status: 503, body: { error: 'TELEGRAM_BOT_TOKEN is not configured' } };
+  }
+
+  let user: UserInternal | undefined;
+  for (const u of store.users.values()) {
+    if (u.telegramId === telegramId) {
+      user = u;
+      break;
+    }
+  }
+
+  if (!user) {
+    const id = `usr_${crypto.randomBytes(6).toString('hex')}`;
+    user = {
+      id,
+      email: null,
+      telegramId,
+      oauthProviders: ['telegram'],
+      totpEnabled: false,
+      role: 'buyer',
+      displayName,
+      createdAt: new Date().toISOString(),
+    };
+    store.users.set(id, user);
+  } else if (!user.oauthProviders.includes('telegram')) {
+    user.oauthProviders.push('telegram');
+  }
+
+  return { status: 200, body: buildAuthSessionResponse(store, user, jwtSecret) };
+}
+
+export function createWalletNonceInStore(
+  store: StoreState,
+  walletAddressRaw: string,
+  domain = MARKETPLACE_DOMAIN
+): { status: number; body: Record<string, unknown> } {
+  const walletAddress = String(walletAddressRaw || '').trim();
+  if (!/^0x[a-fA-F0-9]{40}$/.test(walletAddress)) {
+    return { status: 400, body: { error: 'Valid EVM wallet address (0x...) is required' } };
+  }
+
+  const now = Date.now();
+  for (const [k, v] of store.authNonces.entries()) {
+    if (v.expiresAt < now) store.authNonces.delete(k);
+  }
+
+  const nonce = crypto.randomBytes(16).toString('hex');
+  const message = buildWeb3SignMessage(walletAddress, nonce, domain || MARKETPLACE_DOMAIN);
+  store.authNonces.set(nonce, {
+    nonce,
+    walletAddress: walletAddress.toLowerCase(),
+    message,
+    expiresAt: now + 5 * 60 * 1000,
+  });
+
+  return { status: 200, body: { nonce, message } };
+}
+
+export function verifyWalletSignatureInStore(
+  store: StoreState,
+  input: { walletAddress?: string; nonce?: string; signature?: string },
+  jwtSecret: string
+): { status: number; body: Record<string, unknown> } {
+  const walletAddress = String(input.walletAddress || '').trim();
+  const nonce = String(input.nonce || '').trim();
+  const signature = String(input.signature || '').trim();
+
+  if (!/^0x[a-fA-F0-9]{40}$/.test(walletAddress) || !nonce || !signature) {
+    return { status: 400, body: { error: 'walletAddress, nonce, and signature are required' } };
+  }
+
+  const record = store.authNonces.get(nonce);
+  if (!record || record.expiresAt < Date.now() || record.walletAddress !== walletAddress.toLowerCase()) {
+    return { status: 401, body: { error: 'Invalid or expired wallet sign-in challenge' } };
+  }
+
+  // Consume nonce immediately to block replay attacks
+  store.authNonces.delete(nonce);
+
+  const valid = verifyWeb3PersonalSign(walletAddress, record.message, signature);
+  if (!valid) {
+    return { status: 401, body: { error: 'Invalid cryptographic wallet signature' } };
+  }
+
+  const normalizedAddr = walletAddress.toLowerCase();
+  let user: UserInternal | undefined;
+  for (const u of store.users.values()) {
+    if (u.walletAddress && u.walletAddress.toLowerCase() === normalizedAddr) {
+      user = u;
+      break;
+    }
+  }
+
+  if (!user) {
+    const id = `usr_${crypto.randomBytes(6).toString('hex')}`;
+    const shortAddr = `${walletAddress.slice(0, 6)}...${walletAddress.slice(-4)}`;
+    user = {
+      id,
+      email: null,
+      walletAddress: normalizedAddr,
+      oauthProviders: ['wallet'],
+      totpEnabled: false,
+      role: 'buyer',
+      displayName: shortAddr,
+      createdAt: new Date().toISOString(),
+    };
+    store.users.set(id, user);
+  } else if (!user.oauthProviders.includes('wallet')) {
+    user.oauthProviders.push('wallet');
+  }
+
+  return { status: 200, body: buildAuthSessionResponse(store, user, jwtSecret) };
+}
+
+export async function loginWithPasswordInStore(
+  store: StoreState,
+  input: { identifier?: string; password?: string },
+  jwtSecret: string
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const rawId = String(input.identifier || '').trim();
+  const password = String(input.password || '');
+  if (!rawId || !password) {
+    return { status: 400, body: { error: 'Email or wallet address and password are required' } };
+  }
+
+  const lower = rawId.toLowerCase();
+  const normalizedEmail = normalizeLoginIdentifier(rawId);
+  let matchedUser: UserInternal | undefined;
+
+  for (const u of store.users.values()) {
+    if (normalizedEmail.valid && u.email && u.email.toLowerCase() === normalizedEmail.email) {
+      matchedUser = u;
+      break;
+    }
+    if (u.walletAddress && u.walletAddress.toLowerCase() === lower) {
+      matchedUser = u;
+      break;
+    }
+  }
+
+  if (!matchedUser || !matchedUser.passwordHash) {
+    return { status: 401, body: { error: 'Invalid credentials or password not configured yet' } };
+  }
+
+  const ok = await verifyPassword(password, matchedUser.passwordHash);
+  if (!ok) {
+    return { status: 401, body: { error: 'Invalid credentials' } };
+  }
+
+  if (matchedUser.totpEnabled && matchedUser.totpSecret) {
+    const tempToken = signJwt({ sub: matchedUser.id, purpose: '2fa_pending' }, jwtSecret, 300);
+    return { status: 200, body: { requires2fa: true, tempToken } };
+  }
+
+  return { status: 200, body: buildAuthSessionResponse(store, matchedUser, jwtSecret) };
+}
+
+export async function verify2faLoginInStore(
+  store: StoreState,
+  input: { tempToken?: string; code?: string },
+  jwtSecret: string
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const tempToken = String(input.tempToken || '').trim();
+  const code = String(input.code || '').trim();
+  if (!tempToken || !code) {
+    return { status: 400, body: { error: 'tempToken and 6-digit authenticator code are required' } };
+  }
+
+  const payload = verifyJwt(tempToken, jwtSecret);
+  if (!payload || payload.purpose !== '2fa_pending' || typeof payload.sub !== 'string') {
+    return { status: 401, body: { error: '2FA session expired. Please sign in again.' } };
+  }
+
+  const user = store.users.get(payload.sub);
+  if (!user || !user.totpEnabled || !user.totpSecret) {
+    return { status: 401, body: { error: '2FA is not active on this account' } };
+  }
+
+  const valid = await verifyTotpCode(user.totpSecret, code);
+  if (!valid) {
+    return { status: 401, body: { error: 'Invalid 2FA verification code' } };
+  }
+
+  return { status: 200, body: buildAuthSessionResponse(store, user, jwtSecret) };
+}
+
+export async function setPasswordInStore(
+  store: StoreState,
+  userId: string,
+  input: { currentPassword?: string; newPassword?: string; email?: string }
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const user = store.users.get(userId);
+  if (!user) return { status: 401, body: { error: 'User not found' } };
+
+  const newPassword = String(input.newPassword || '');
+  if (newPassword.length < 8) {
+    return { status: 400, body: { error: 'Password must be at least 8 characters long' } };
+  }
+
+  if (user.passwordHash) {
+    const currentOk = await verifyPassword(String(input.currentPassword || ''), user.passwordHash);
+    if (!currentOk) {
+      return { status: 403, body: { error: 'Current password is incorrect' } };
+    }
+  }
+
+  if (typeof input.email === 'string' && input.email.trim()) {
+    const cleanEmail = input.email.trim().toLowerCase();
+    if (!EMAIL_RE.test(cleanEmail)) {
+      return { status: 400, body: { error: 'Enter a valid email address' } };
+    }
+    for (const other of store.users.values()) {
+      if (other.id !== user.id && other.email && other.email.toLowerCase() === cleanEmail) {
+        return { status: 409, body: { error: 'This email address is already linked to another account' } };
+      }
+    }
+    user.email = cleanEmail;
+  }
+
+  user.passwordHash = await hashPassword(newPassword);
+  return { status: 200, body: { success: true, user: formatAuthUser(user) } };
+}
+
+export function setup2faInStore(
+  store: StoreState,
+  userId: string
+): { status: number; body: Record<string, unknown> } {
+  const user = store.users.get(userId);
+  if (!user) return { status: 401, body: { error: 'User not found' } };
+
+  const secret = generateTotpSecret();
+  user.pendingTotpSecret = secret;
+  const label = user.email || user.walletAddress || user.displayName || user.id;
+  const otpauthUri = buildTotpUri(secret, label);
+
+  return { status: 200, body: { secret, otpauthUri } };
+}
+
+export async function confirm2faInStore(
+  store: StoreState,
+  userId: string,
+  codeRaw: string
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const user = store.users.get(userId);
+  if (!user) return { status: 401, body: { error: 'User not found' } };
+
+  const secret = user.pendingTotpSecret || user.totpSecret;
+  if (!secret) {
+    return { status: 400, body: { error: 'Initialize 2FA setup before confirming' } };
+  }
+
+  const valid = await verifyTotpCode(secret, codeRaw);
+  if (!valid) {
+    return { status: 400, body: { error: 'Invalid 6-digit verification code' } };
+  }
+
+  user.totpSecret = secret;
+  user.pendingTotpSecret = null;
+  user.totpEnabled = true;
+
+  return { status: 200, body: { success: true, user: formatAuthUser(user) } };
+}
+
+export async function disable2faInStore(
+  store: StoreState,
+  userId: string,
+  codeRaw: string
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const user = store.users.get(userId);
+  if (!user) return { status: 401, body: { error: 'User not found' } };
+  if (!user.totpEnabled || !user.totpSecret) {
+    return { status: 400, body: { error: '2FA is not currently enabled' } };
+  }
+
+  const valid = await verifyTotpCode(user.totpSecret, codeRaw);
+  if (!valid) {
+    return { status: 401, body: { error: 'Invalid 6-digit 2FA code' } };
+  }
+
+  user.totpEnabled = false;
+  user.totpSecret = null;
+  user.pendingTotpSecret = null;
+  return { status: 200, body: { success: true, user: formatAuthUser(user) } };
+}
+
+export async function withdrawWith2faInStore(
+  store: StoreState,
+  seller: SellerInternal,
+  amountRaw: number,
+  totpCode?: string
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const user = store.users.get(seller.id);
+  if (user?.totpEnabled && user.totpSecret) {
+    if (!totpCode || !String(totpCode).trim()) {
+      return {
+        status: 403,
+        body: { error: '2FA verification code is required to withdraw USDC', requires2fa: true },
+      };
+    }
+    const ok = await verifyTotpCode(user.totpSecret, totpCode);
+    if (!ok) {
+      return {
+        status: 403,
+        body: { error: 'Invalid 6-digit 2FA verification code', requires2fa: true },
+      };
+    }
+  }
+  return withdrawFromStore(store, seller, amountRaw);
 }

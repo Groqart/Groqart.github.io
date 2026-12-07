@@ -1,6 +1,7 @@
 import React from 'react';
 import { X, Trash2, ShieldCheck, Bookmark } from 'lucide-react';
 import type { Product } from '../types/marketplace';
+import { useModalDismiss } from '../utils/useModalDismiss';
 
 interface CartDrawerProps {
   isOpen: boolean;
@@ -19,6 +20,8 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
   onClearCart,
   onCheckoutProduct,
 }) => {
+  const dismissHandlers = useModalDismiss(isOpen, onClose);
+
   if (!isOpen) return null;
 
   return (
@@ -26,11 +29,13 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="saved-items-title"
-      className="fixed inset-0 z-50 flex justify-end bg-slate-950/60 backdrop-blur-sm"
+      onMouseDown={dismissHandlers.onMouseDown}
+      onClick={dismissHandlers.onClick}
+      className="fixed inset-x-0 top-0 bottom-[calc(4rem+env(safe-area-inset-bottom))] z-[55] md:inset-0 flex justify-end bg-slate-950/60 backdrop-blur-sm"
     >
-      <div className="relative w-full max-w-md h-full bg-white border-l border-slate-200 p-6 flex flex-col justify-between shadow-2xl dark:bg-[#111827] dark:border-slate-800">
-        <div>
-          <div className="flex items-center justify-between border-b border-slate-200 pb-4 mb-4 dark:border-slate-800">
+      <div className="relative w-full max-w-md h-full bg-white border-l border-slate-200 p-5 sm:p-6 flex flex-col justify-between shadow-2xl dark:bg-[#0D1322] dark:border-slate-800 overflow-hidden">
+        <div className="flex flex-col min-h-0 flex-1">
+          <div className="flex items-center justify-between border-b border-slate-200 pb-4 mb-4 dark:border-slate-800 shrink-0">
             <h3
               id="saved-items-title"
               className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2"
@@ -56,7 +61,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
               No saved items yet. Save any digital product from the catalog for quick checkout.
             </div>
           ) : (
-            <div className="space-y-3 max-h-[68vh] overflow-y-auto pr-1">
+            <div className="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1">
               {cart.map((item) => (
                 <div
                   key={item.id}
@@ -99,7 +104,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
         </div>
 
         {cart.length > 0 && (
-          <div className="border-t border-slate-200 pt-4 space-y-3 dark:border-slate-800">
+          <div className="border-t border-slate-200 pt-4 mt-4 space-y-3 dark:border-slate-800 shrink-0">
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
               Each digital asset settles individually via a dedicated NOWPayments hosted invoice.
             </p>

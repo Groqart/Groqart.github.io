@@ -10,6 +10,7 @@ import type {
 import { useMarketplace } from '../context/MarketplaceContext';
 import { API_BASE } from '../utils/apiBase';
 import { getHardenedPriceHandlers } from '../utils/priceInput';
+import { useModalDismiss } from '../utils/useModalDismiss';
 
 const BANNER_GRADIENTS = [
   { label: 'Cyan / Indigo', value: 'from-cyan-600 via-blue-600 to-indigo-700' },
@@ -53,6 +54,7 @@ export const VendorUploadModal: React.FC<VendorUploadModalProps> = ({
   const [uploadProgress, setUploadProgress] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const dismissHandlers = useModalDismiss(true, onClose);
 
   const isAutoPublished = Boolean(seller?.isTrusted || user?.role === 'admin');
 
@@ -222,7 +224,9 @@ export const VendorUploadModal: React.FC<VendorUploadModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="vendor-upload-title"
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-md overflow-y-auto"
+      onMouseDown={dismissHandlers.onMouseDown}
+      onClick={dismissHandlers.onClick}
+      className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-md overflow-y-auto"
     >
       <div className="relative w-full max-w-2xl rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl my-8 max-h-[92vh] overflow-y-auto">
         <div className="flex items-center justify-between border-b border-slate-800 pb-4">

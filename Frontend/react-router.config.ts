@@ -11,6 +11,7 @@ export default {
       "/purchases",
       "/vendor",
       "/auth/verify",
+      "/auth/callback",
       "/privacy-policy",
       "/terms-of-service",
       ...INITIAL_PRODUCTS.map((p) => `/product/${p.id}`),

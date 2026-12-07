@@ -1,14 +1,61 @@
+const USER_SELECT_COLS =
+  'id, email, password_hash, wallet_address, telegram_id, oauth_providers_json, totp_secret, totp_enabled, role, display_name, created_at';
+
+function getAppDomain(env) {
+  return String(env.APP_DOMAIN || 'nexusbyte.de5.net').trim().toLowerCase();
+}
+
+function getAllowedOriginsList(env) {
+  const domain = getAppDomain(env);
+  const raw = String(env.ALLOWED_ORIGIN || `https://${domain}`);
+  const list = raw
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  if (list.length === 0) list.push(`https://${domain}`);
+  return list;
+}
+
+function getSiteBase(request, env) {
+  const appUrl = String(env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (appUrl) return appUrl;
+  const list = getAllowedOriginsList(env);
+  if (env.ALLOWED_ORIGIN && list[0]) return list[0];
+  if (env.APP_DOMAIN) return `https://${getAppDomain(env)}`;
+  if (request) {
+    try {
+      return new URL(request.url).origin;
+    } catch {
+      // ignore
+    }
+  }
+  return list[0] || 'https://nexusbyte.de5.net';
+}
+
 function getCorsHeaders(request, env) {
   const origin = request.headers.get('Origin') || '';
-  const allowed = env.ALLOWED_ORIGIN || 'https://nexusbyte.de5.net';
-  const isAllowed =
-    origin === allowed ||
-    origin.endsWith('.pages.dev') ||
-    origin.startsWith('http://localhost:') ||
-    origin.startsWith('http://127.0.0.1:');
+  const allowedList = getAllowedOriginsList(env);
+  const primaryAllowed = allowedList[0];
+  const appDomain = getAppDomain(env);
+
+  let isAllowed = allowedList.includes(origin);
+  if (!isAllowed && origin) {
+    try {
+      const originHost = new URL(origin).hostname.toLowerCase();
+      isAllowed =
+        originHost === appDomain ||
+        originHost.endsWith(`.${appDomain}`) ||
+        originHost.endsWith('.pages.dev') ||
+        originHost.endsWith('.run.app') ||
+        origin.startsWith('http://localhost:') ||
+        origin.startsWith('http://127.0.0.1:');
+    } catch {
+      isAllowed = false;
+    }
+  }
 
   return {
-    'Access-Control-Allow-Origin': isAllowed ? origin : allowed,
+    'Access-Control-Allow-Origin': isAllowed ? origin : primaryAllowed,
     'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-marketplace-token',
   };
@@ -18,6 +65,13 @@ function jsonResponse(data, status = 200, corsHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
     headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+  });
+}
+
+function htmlResponse(html, status = 200, corsHeaders = {}) {
+  return new Response(html, {
+    status,
+    headers: { ...corsHeaders, 'Content-Type': 'text/html; charset=utf-8' },
   });
 }
 
@@ -124,10 +178,10 @@ export default {
     try {
       // Dynamic SEO Sitemap
       if ((url.pathname === '/api/sitemap.xml' || url.pathname === '/sitemap.xml') && request.method === 'GET') {
-        return await handleSitemap(env, cors);
+        return await handleSitemap(request, env, cors);
       }
 
-      // Auth (Magic Links + Stateless JWT)
+      // Auth (Magic Links + OAuth + Telegram + Web3 Wallet + Password + 2FA)
       if (url.pathname === '/api/auth/request-link' && request.method === 'POST') {
         return await handleAuthRequestLink(request, env, cors);
       }
@@ -136,6 +190,46 @@ export default {
       }
       if (url.pathname === '/api/auth/me' && request.method === 'GET') {
         return await handleAuthMe(request, env, cors);
+      }
+      if (url.pathname.startsWith('/api/auth/oauth/') && url.pathname.endsWith('/start') && request.method === 'GET') {
+        const provider = url.pathname.slice('/api/auth/oauth/'.length, -'/start'.length).toLowerCase();
+        return await handleOAuthStart(provider, request, env, cors);
+      }
+      if (
+        url.pathname.startsWith('/api/auth/oauth/') &&
+        (url.pathname.endsWith('/callback') || url.pathname.endsWith('/callback/')) &&
+        request.method === 'GET'
+      ) {
+        const cleanPath = url.pathname.endsWith('/') ? url.pathname.slice(0, -1) : url.pathname;
+        const provider = cleanPath.slice('/api/auth/oauth/'.length, -'/callback'.length).toLowerCase();
+        return await handleOAuthCallback(provider, request, env, cors);
+      }
+      if (url.pathname === '/api/auth/telegram' && request.method === 'POST') {
+        return await handleTelegramLogin(request, env, cors);
+      }
+      if (url.pathname === '/api/auth/wallet/nonce' && request.method === 'POST') {
+        return await handleWalletNonce(request, env, cors);
+      }
+      if (url.pathname === '/api/auth/wallet/verify' && request.method === 'POST') {
+        return await handleWalletVerify(request, env, cors);
+      }
+      if (url.pathname === '/api/auth/login-password' && request.method === 'POST') {
+        return await handleLoginPassword(request, env, cors);
+      }
+      if (url.pathname === '/api/auth/verify-2fa' && request.method === 'POST') {
+        return await handleVerify2fa(request, env, cors);
+      }
+      if (url.pathname === '/api/auth/security/set-password' && request.method === 'POST') {
+        return await handleSecuritySetPassword(request, env, cors);
+      }
+      if (url.pathname === '/api/auth/security/2fa/setup' && request.method === 'POST') {
+        return await handleSecurity2faSetup(request, env, cors);
+      }
+      if (url.pathname === '/api/auth/security/2fa/confirm' && request.method === 'POST') {
+        return await handleSecurity2faConfirm(request, env, cors);
+      }
+      if (url.pathname === '/api/auth/security/2fa/disable' && request.method === 'POST') {
+        return await handleSecurity2faDisable(request, env, cors);
       }
 
       // Public Catalog & Product Detail
@@ -235,8 +329,8 @@ export default {
 // ==========================================
 // DYNAMIC SITEMAP
 // ==========================================
-async function handleSitemap(env, cors) {
-  const siteBase = (env.ALLOWED_ORIGIN || 'https://nexusbyte.de5.net').replace(/\/$/, '');
+async function handleSitemap(request, env, cors) {
+  const siteBase = getSiteBase(request, env);
   const { results } = await env.DB.prepare(
     "SELECT id, slug, created_at FROM products WHERE status = 'published' ORDER BY created_at DESC"
   ).all();
@@ -310,7 +404,7 @@ async function handleAuthRequestLink(request, env, cors) {
     .bind(tokenHash, email, 'login', expiresAt)
     .run();
 
-  const siteBase = (env.ALLOWED_ORIGIN || 'https://nexusbyte.de5.net').replace(/\/$/, '');
+  const siteBase = getSiteBase(request, env);
   const verifyUrl = `${siteBase}/auth/verify?token=${encodeURIComponent(rawToken)}&redirect=${encodeURIComponent(redirectPath)}`;
 
   if (env.RESEND_API_KEY) {
@@ -367,7 +461,7 @@ async function handleAuthVerify(request, env, cors) {
     return jsonResponse({ error: 'Magic link token has already been used' }, 401, cors);
   }
 
-  let user = await env.DB.prepare('SELECT id, email, role, display_name, created_at FROM users WHERE email = ?')
+  let user = await env.DB.prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE email = ?`)
     .bind(record.email)
     .first();
 
@@ -378,7 +472,7 @@ async function handleAuthVerify(request, env, cors) {
       .bind(newId, record.email, 'buyer', defaultName)
       .run();
 
-    user = await env.DB.prepare('SELECT id, email, role, display_name, created_at FROM users WHERE id = ?')
+    user = await env.DB.prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
       .bind(newId)
       .first();
   }
@@ -421,6 +515,623 @@ async function handleAuthMe(request, env, cors) {
   );
 }
 
+function renderOAuthPopupCallbackHtml(payload) {
+  const jsonPayload = JSON.stringify(
+    payload.ok
+      ? {
+          type: 'OAUTH_AUTH_SUCCESS',
+          token: payload.token,
+          redirectPath: payload.redirectPath || '/purchases',
+        }
+      : {
+          type: 'OAUTH_AUTH_ERROR',
+          error: payload.error || 'OAuth authentication failed',
+        }
+  );
+  const fallbackHref = payload.ok
+    ? `/auth/callback?token=${encodeURIComponent(payload.token || '')}&redirect=${encodeURIComponent(payload.redirectPath || '/purchases')}`
+    : '/purchases';
+
+  return `<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>ZenxusBay Sign In</title></head>
+  <body style="font-family:system-ui,sans-serif;background:#090D16;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;">
+    <div style="text-align:center;padding:24px;">
+      <p style="font-size:14px;">${payload.ok ? 'Authentication successful. Returning to ZenxusBay...' : 'Authentication could not be completed.'}</p>
+      <script>
+        (function(){
+          var data = ${jsonPayload};
+          if (window.opener) {
+            try { window.opener.postMessage(data, '*'); } catch (e) {}
+            window.close();
+          } else {
+            window.location.replace(${JSON.stringify(fallbackHref)});
+          }
+        })();
+      </script>
+    </div>
+  </body>
+</html>`;
+}
+
+async function buildSessionResponsePayload(user, env) {
+  const sellerRow = await env.DB.prepare(
+    'SELECT id, display_name, wallet_address, balance_cents, is_trusted, created_at FROM sellers WHERE id = ?'
+  )
+    .bind(user.id)
+    .first();
+
+  const token = await signJwt(
+    { sub: user.id, email: user.email || undefined, role: user.role },
+    env.JWT_SECRET,
+    7 * 24 * 3600
+  );
+
+  return {
+    token,
+    user: formatUser(user),
+    seller: sellerRow ? formatSeller(sellerRow) : null,
+  };
+}
+
+async function handleOAuthStart(provider, request, env, cors) {
+  if (!env.JWT_SECRET) {
+    return jsonResponse({ error: 'Server auth configuration missing (JWT_SECRET)' }, 500, cors);
+  }
+  if (provider !== 'google' && provider !== 'github' && provider !== 'discord') {
+    return jsonResponse({ error: 'Unsupported OAuth provider' }, 400, cors);
+  }
+  const url = new URL(request.url);
+  const redirectPath = sanitizeRedirectPath(url.searchParams.get('redirect'));
+  const wantsJson = url.searchParams.get('format') === 'json';
+  const baseUrl = new URL(request.url).origin;
+  const callbackUri = `${baseUrl}/api/auth/oauth/${provider}/callback`;
+
+  const clientId =
+    provider === 'google'
+      ? env.GOOGLE_CLIENT_ID
+      : provider === 'github'
+      ? env.GITHUB_CLIENT_ID
+      : env.DISCORD_CLIENT_ID;
+
+  const state = await signJwt({ provider, redirectPath, sandbox: !clientId }, env.JWT_SECRET, 600);
+
+  if (!clientId) {
+    const sandboxPath = `/api/auth/oauth/${provider}/callback?code=${encodeURIComponent(`sandbox_${provider}`)}&state=${encodeURIComponent(state)}`;
+    if (wantsJson) {
+      return jsonResponse({ mode: 'sandbox', sandboxCallbackUrl: `${sandboxPath}&format=json` }, 200, cors);
+    }
+    return Response.redirect(`${baseUrl}${sandboxPath}`, 302);
+  }
+
+  let authUrl = '';
+  if (provider === 'google') {
+    const params = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: callbackUri,
+      response_type: 'code',
+      scope: 'openid email profile',
+      state,
+      prompt: 'select_account',
+    });
+    authUrl = `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
+  } else if (provider === 'github') {
+    const params = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: callbackUri,
+      scope: 'read:user user:email',
+      state,
+    });
+    authUrl = `https://github.com/login/oauth/authorize?${params.toString()}`;
+  } else {
+    const params = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: callbackUri,
+      response_type: 'code',
+      scope: 'identify email',
+      state,
+    });
+    authUrl = `https://discord.com/api/oauth2/authorize?${params.toString()}`;
+  }
+
+  if (wantsJson) {
+    return jsonResponse({ mode: 'oauth', url: authUrl }, 200, cors);
+  }
+  return Response.redirect(authUrl, 302);
+}
+
+async function handleOAuthCallback(provider, request, env, cors) {
+  if (!env.JWT_SECRET) {
+    return jsonResponse({ error: 'Server auth configuration missing (JWT_SECRET)' }, 500, cors);
+  }
+  if (provider !== 'google' && provider !== 'github' && provider !== 'discord') {
+    return jsonResponse({ error: 'Unsupported OAuth provider' }, 400, cors);
+  }
+  const url = new URL(request.url);
+  const wantsJson = url.searchParams.get('format') === 'json';
+  const code = url.searchParams.get('code') || '';
+  const stateRaw = url.searchParams.get('state') || '';
+  const statePayload = await verifyJwt(stateRaw, env.JWT_SECRET);
+
+  if (!statePayload || statePayload.provider !== provider) {
+    if (wantsJson) return jsonResponse({ error: 'Invalid or expired OAuth state' }, 400, cors);
+    return htmlResponse(renderOAuthPopupCallbackHtml({ ok: false, error: 'Invalid or expired OAuth state' }), 400, cors);
+  }
+
+  const redirectPath = sanitizeRedirectPath(
+    typeof statePayload.redirectPath === 'string' ? statePayload.redirectPath : '/purchases'
+  );
+  const baseUrl = new URL(request.url).origin;
+  const callbackUri = `${baseUrl}/api/auth/oauth/${provider}/callback`;
+
+  let email = '';
+  let displayName = '';
+
+  if (statePayload.sandbox === true && code.startsWith('sandbox_')) {
+    email = `${provider}.creator@zenxusbay.dev`;
+    displayName = `${provider[0].toUpperCase()}${provider.slice(1)} Creator`;
+  } else {
+    try {
+      if (provider === 'google') {
+        const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            code,
+            client_id: env.GOOGLE_CLIENT_ID || '',
+            client_secret: env.GOOGLE_CLIENT_SECRET || '',
+            redirect_uri: callbackUri,
+            grant_type: 'authorization_code',
+          }),
+        });
+        const tokenData = await tokenRes.json();
+        if (!tokenData.access_token) throw new Error('Google token exchange failed');
+        const userRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+          headers: { Authorization: `Bearer ${tokenData.access_token}` },
+        });
+        const profile = await userRes.json();
+        if (!profile.email || profile.email_verified === false) {
+          throw new Error('Verified Google email required');
+        }
+        email = String(profile.email).trim().toLowerCase();
+        displayName = String(profile.name || '').trim();
+      } else if (provider === 'github') {
+        const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
+          method: 'POST',
+          headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            client_id: env.GITHUB_CLIENT_ID || '',
+            client_secret: env.GITHUB_CLIENT_SECRET || '',
+            code,
+            redirect_uri: callbackUri,
+          }),
+        });
+        const tokenData = await tokenRes.json();
+        if (!tokenData.access_token) throw new Error('GitHub token exchange failed');
+        const [userRes, emailsRes] = await Promise.all([
+          fetch('https://api.github.com/user', {
+            headers: { Authorization: `Bearer ${tokenData.access_token}`, 'User-Agent': 'ZenxusBay-Auth' },
+          }),
+          fetch('https://api.github.com/user/emails', {
+            headers: { Authorization: `Bearer ${tokenData.access_token}`, 'User-Agent': 'ZenxusBay-Auth' },
+          }),
+        ]);
+        const profile = await userRes.json();
+        const emails = await emailsRes.json();
+        const primaryVerified =
+          (Array.isArray(emails) &&
+            (emails.find((e) => e.primary && e.verified) || emails.find((e) => e.verified))) ||
+          null;
+        email = String(primaryVerified?.email || profile.email || '').trim().toLowerCase();
+        displayName = String(profile.name || profile.login || '').trim();
+      } else {
+        const tokenRes = await fetch('https://discord.com/api/oauth2/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            client_id: env.DISCORD_CLIENT_ID || '',
+            client_secret: env.DISCORD_CLIENT_SECRET || '',
+            grant_type: 'authorization_code',
+            code,
+            redirect_uri: callbackUri,
+          }),
+        });
+        const tokenData = await tokenRes.json();
+        if (!tokenData.access_token) throw new Error('Discord token exchange failed');
+        const userRes = await fetch('https://discord.com/api/users/@me', {
+          headers: { Authorization: `Bearer ${tokenData.access_token}` },
+        });
+        const profile = await userRes.json();
+        if (!profile.email || profile.verified === false) {
+          throw new Error('Verified Discord email required');
+        }
+        email = String(profile.email).trim().toLowerCase();
+        displayName = String(profile.global_name || profile.username || '').trim();
+      }
+    } catch (oauthErr) {
+      const msg = oauthErr?.message || 'OAuth verification failed';
+      if (wantsJson) return jsonResponse({ error: msg }, 401, cors);
+      return htmlResponse(renderOAuthPopupCallbackHtml({ ok: false, error: msg }), 401, cors);
+    }
+  }
+
+  if (!EMAIL_RE.test(email)) {
+    const msg = 'Verified email is required from OAuth provider';
+    if (wantsJson) return jsonResponse({ error: msg }, 400, cors);
+    return htmlResponse(renderOAuthPopupCallbackHtml({ ok: false, error: msg }), 400, cors);
+  }
+
+  let user = await env.DB.prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE email = ?`)
+    .bind(email)
+    .first();
+
+  if (!user) {
+    const newId = `usr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const finalName = displayName || email.split('@')[0];
+    await env.DB.prepare(
+      'INSERT INTO users (id, email, oauth_providers_json, role, display_name) VALUES (?, ?, ?, ?, ?)'
+    )
+      .bind(newId, email, JSON.stringify([provider]), 'buyer', finalName)
+      .run();
+    user = await env.DB.prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
+      .bind(newId)
+      .first();
+  } else {
+    const providers = safeParseJsonArray(user.oauth_providers_json, []);
+    if (!providers.includes(provider)) {
+      providers.push(provider);
+      await env.DB.prepare('UPDATE users SET oauth_providers_json = ? WHERE id = ?')
+        .bind(JSON.stringify(providers), user.id)
+        .run();
+      user.oauth_providers_json = JSON.stringify(providers);
+    }
+  }
+
+  const sessionPayload = await buildSessionResponsePayload(user, env);
+  if (wantsJson) {
+    return jsonResponse({ ...sessionPayload, redirectPath }, 200, cors);
+  }
+  return htmlResponse(
+    renderOAuthPopupCallbackHtml({
+      ok: true,
+      token: sessionPayload.token,
+      redirectPath,
+    }),
+    200,
+    cors
+  );
+}
+
+async function handleTelegramLogin(request, env, cors) {
+  if (!env.JWT_SECRET) {
+    return jsonResponse({ error: 'Server auth configuration missing (JWT_SECRET)' }, 500, cors);
+  }
+  const body = await request.json().catch(() => ({}));
+  const botToken = String(env.TELEGRAM_BOT_TOKEN || '').trim();
+  const verification = await verifyTelegramLogin(body, botToken);
+  if (!verification.ok || !verification.telegramId) {
+    return jsonResponse({ error: verification.error || 'Telegram verification failed' }, 401, cors);
+  }
+
+  let user = await env.DB.prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE telegram_id = ?`)
+    .bind(verification.telegramId)
+    .first();
+
+  if (!user) {
+    const newId = `usr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    await env.DB.prepare(
+      'INSERT INTO users (id, email, telegram_id, oauth_providers_json, role, display_name) VALUES (?, NULL, ?, ?, ?, ?)'
+    )
+      .bind(
+        newId,
+        verification.telegramId,
+        JSON.stringify(['telegram']),
+        'buyer',
+        verification.displayName || `tg_${verification.telegramId}`
+      )
+      .run();
+    user = await env.DB.prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
+      .bind(newId)
+      .first();
+  } else {
+    const providers = safeParseJsonArray(user.oauth_providers_json, []);
+    if (!providers.includes('telegram')) {
+      providers.push('telegram');
+      await env.DB.prepare('UPDATE users SET oauth_providers_json = ? WHERE id = ?')
+        .bind(JSON.stringify(providers), user.id)
+        .run();
+      user.oauth_providers_json = JSON.stringify(providers);
+    }
+  }
+
+  return jsonResponse(await buildSessionResponsePayload(user, env), 200, cors);
+}
+
+async function handleWalletNonce(request, env, cors) {
+  const body = await request.json().catch(() => ({}));
+  const walletAddress = String(body.walletAddress || body.address || '').trim();
+  if (!EVM_ADDRESS_RE.test(walletAddress)) {
+    return jsonResponse({ error: 'Valid EVM wallet address (0x...) is required' }, 400, cors);
+  }
+  const normalizedAddress = walletAddress.toLowerCase();
+  const raw = new Uint8Array(16);
+  crypto.getRandomValues(raw);
+  const nonce = bytesToHex(raw);
+  const expiresAt = Date.now() + 5 * 60 * 1000;
+
+  await env.DB.prepare('DELETE FROM auth_nonces WHERE expires_at < ?').bind(Date.now()).run();
+  await env.DB.prepare(
+    'INSERT INTO auth_nonces (nonce, wallet_address, expires_at) VALUES (?, ?, ?)'
+  )
+    .bind(nonce, normalizedAddress, expiresAt)
+    .run();
+
+  const domain = getAppDomain(env);
+  const message = buildWeb3SignMessage(normalizedAddress, nonce, domain);
+  return jsonResponse({ nonce, message, expiresAt }, 200, cors);
+}
+
+async function handleWalletVerify(request, env, cors) {
+  if (!env.JWT_SECRET) {
+    return jsonResponse({ error: 'Server auth configuration missing (JWT_SECRET)' }, 500, cors);
+  }
+  const body = await request.json().catch(() => ({}));
+  const walletAddress = String(body.walletAddress || body.address || '').trim();
+  const nonce = String(body.nonce || '').trim();
+  const signature = String(body.signature || '').trim();
+
+  if (!EVM_ADDRESS_RE.test(walletAddress) || !nonce || !signature) {
+    return jsonResponse({ error: 'walletAddress, nonce, and signature are required' }, 400, cors);
+  }
+
+  const normalizedAddress = walletAddress.toLowerCase();
+  const record = await env.DB.prepare(
+    'SELECT nonce, wallet_address, expires_at FROM auth_nonces WHERE nonce = ?'
+  )
+    .bind(nonce)
+    .first();
+
+  if (!record || Number(record.expires_at) < Date.now() || String(record.wallet_address).toLowerCase() !== normalizedAddress) {
+    return jsonResponse({ error: 'Invalid or expired wallet sign-in challenge' }, 401, cors);
+  }
+
+  // Consume nonce atomically to prevent replay attacks
+  const consumed = await env.DB.prepare('DELETE FROM auth_nonces WHERE nonce = ? AND wallet_address = ?')
+    .bind(nonce, record.wallet_address)
+    .run();
+
+  if (!consumed.meta || consumed.meta.changes !== 1) {
+    return jsonResponse({ error: 'Wallet sign-in challenge already consumed' }, 401, cors);
+  }
+
+  const domain = getAppDomain(env);
+  const message = buildWeb3SignMessage(normalizedAddress, nonce, domain);
+  if (!verifyWeb3PersonalSign(normalizedAddress, message, signature)) {
+    return jsonResponse({ error: 'Invalid wallet cryptographic signature' }, 401, cors);
+  }
+
+  let user = await env.DB.prepare(
+    `SELECT ${USER_SELECT_COLS} FROM users WHERE LOWER(wallet_address) = ?`
+  )
+    .bind(normalizedAddress)
+    .first();
+
+  if (!user) {
+    const newId = `usr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const shortAddr = `${normalizedAddress.slice(0, 6)}...${normalizedAddress.slice(-4)}`;
+    await env.DB.prepare(
+      'INSERT INTO users (id, email, wallet_address, oauth_providers_json, role, display_name) VALUES (?, NULL, ?, ?, ?, ?)'
+    )
+      .bind(newId, normalizedAddress, JSON.stringify(['wallet']), 'buyer', shortAddr)
+      .run();
+    user = await env.DB.prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
+      .bind(newId)
+      .first();
+  } else {
+    const providers = safeParseJsonArray(user.oauth_providers_json, []);
+    if (!providers.includes('wallet')) {
+      providers.push('wallet');
+      await env.DB.prepare('UPDATE users SET oauth_providers_json = ? WHERE id = ?')
+        .bind(JSON.stringify(providers), user.id)
+        .run();
+      user.oauth_providers_json = JSON.stringify(providers);
+    }
+  }
+
+  return jsonResponse(await buildSessionResponsePayload(user, env), 200, cors);
+}
+
+async function handleLoginPassword(request, env, cors) {
+  if (!env.JWT_SECRET) {
+    return jsonResponse({ error: 'Server auth configuration missing (JWT_SECRET)' }, 500, cors);
+  }
+  const body = await request.json().catch(() => ({}));
+  const identifier = String(body.identifier || '').trim().toLowerCase();
+  const password = String(body.password || '');
+
+  if (!identifier || !password) {
+    return jsonResponse({ error: 'Email or wallet address and password are required' }, 400, cors);
+  }
+
+  let user = null;
+  if (EVM_ADDRESS_RE.test(identifier)) {
+    user = await env.DB.prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE LOWER(wallet_address) = ?`)
+      .bind(identifier)
+      .first();
+  } else {
+    user = await env.DB.prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE LOWER(email) = ?`)
+      .bind(identifier)
+      .first();
+  }
+
+  if (!user || !user.password_hash) {
+    return jsonResponse(
+      { error: 'Invalid credentials or password not yet configured for this account' },
+      401,
+      cors
+    );
+  }
+
+  const valid = await verifyPassword(password, user.password_hash);
+  if (!valid) {
+    return jsonResponse({ error: 'Invalid credentials' }, 401, cors);
+  }
+
+  if (Boolean(user.totp_enabled) && user.totp_secret) {
+    const tempToken = await signJwt(
+      { sub: user.id, purpose: '2fa_pending' },
+      env.JWT_SECRET,
+      5 * 60
+    );
+    return jsonResponse({ requires2fa: true, tempToken }, 200, cors);
+  }
+
+  return jsonResponse(await buildSessionResponsePayload(user, env), 200, cors);
+}
+
+async function handleVerify2fa(request, env, cors) {
+  if (!env.JWT_SECRET) {
+    return jsonResponse({ error: 'Server auth configuration missing (JWT_SECRET)' }, 500, cors);
+  }
+  const body = await request.json().catch(() => ({}));
+  const tempToken = String(body.tempToken || '').trim();
+  const code = String(body.code || '').trim();
+
+  if (!tempToken || !code) {
+    return jsonResponse({ error: 'tempToken and 6-digit code are required' }, 400, cors);
+  }
+
+  const payload = await verifyJwt(tempToken, env.JWT_SECRET);
+  if (!payload || payload.purpose !== '2fa_pending' || typeof payload.sub !== 'string') {
+    return jsonResponse({ error: 'Invalid or expired 2FA session token' }, 401, cors);
+  }
+
+  const user = await env.DB.prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
+    .bind(payload.sub)
+    .first();
+  if (!user || !Boolean(user.totp_enabled) || !user.totp_secret) {
+    return jsonResponse({ error: '2FA is not active on this account' }, 400, cors);
+  }
+
+  const ok = await verifyTotpCode(user.totp_secret, code);
+  if (!ok) {
+    return jsonResponse({ error: 'Invalid 6-digit authenticator code' }, 401, cors);
+  }
+
+  return jsonResponse(await buildSessionResponsePayload(user, env), 200, cors);
+}
+
+async function handleSecuritySetPassword(request, env, cors) {
+  const auth = await requireAuth(request, env);
+  if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401, cors);
+
+  const body = await request.json().catch(() => ({}));
+  const newPassword = String(body.newPassword || '');
+  const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+  const cleanEmail = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+
+  if (newPassword.length < 8) {
+    return jsonResponse({ error: 'New password must be at least 8 characters' }, 400, cors);
+  }
+
+  if (auth.user.password_hash) {
+    if (!currentPassword || !(await verifyPassword(currentPassword, auth.user.password_hash))) {
+      return jsonResponse({ error: 'Current password is incorrect' }, 401, cors);
+    }
+  }
+
+  let nextEmail = auth.user.email || null;
+  if (cleanEmail) {
+    if (!EMAIL_RE.test(cleanEmail)) {
+      return jsonResponse({ error: 'Valid email address is required' }, 400, cors);
+    }
+    const existing = await env.DB.prepare('SELECT id FROM users WHERE LOWER(email) = ? AND id != ?')
+      .bind(cleanEmail, auth.user.id)
+      .first();
+    if (existing) {
+      return jsonResponse({ error: 'This email is already linked to another account' }, 409, cors);
+    }
+    nextEmail = cleanEmail;
+  }
+
+  const newHash = await hashPassword(newPassword);
+  await env.DB.prepare('UPDATE users SET password_hash = ?, email = ? WHERE id = ?')
+    .bind(newHash, nextEmail, auth.user.id)
+    .run();
+
+  const updated = await env.DB.prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
+    .bind(auth.user.id)
+    .first();
+
+  return jsonResponse({ success: true, user: formatUser(updated) }, 200, cors);
+}
+
+async function handleSecurity2faSetup(request, env, cors) {
+  const auth = await requireAuth(request, env);
+  if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401, cors);
+
+  const secret = generateTotpSecret(20);
+  await env.DB.prepare('UPDATE users SET totp_secret = ?, totp_enabled = 0 WHERE id = ?')
+    .bind(secret, auth.user.id)
+    .run();
+
+  const label = auth.user.email || auth.user.wallet_address || auth.user.display_name || auth.user.id;
+  const otpauthUri = buildTotpUri(secret, label, env.APP_NAME || 'ZenxusBay');
+  return jsonResponse({ secret, otpauthUri }, 200, cors);
+}
+
+async function handleSecurity2faConfirm(request, env, cors) {
+  const auth = await requireAuth(request, env);
+  if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401, cors);
+
+  const body = await request.json().catch(() => ({}));
+  const code = String(body.code || '').trim();
+  if (!auth.user.totp_secret) {
+    return jsonResponse({ error: 'Start 2FA setup first before confirming' }, 400, cors);
+  }
+
+  const valid = await verifyTotpCode(auth.user.totp_secret, code);
+  if (!valid) {
+    return jsonResponse({ error: 'Invalid 6-digit authenticator code' }, 401, cors);
+  }
+
+  await env.DB.prepare('UPDATE users SET totp_enabled = 1 WHERE id = ?')
+    .bind(auth.user.id)
+    .run();
+
+  const updated = await env.DB.prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
+    .bind(auth.user.id)
+    .first();
+
+  return jsonResponse({ success: true, user: formatUser(updated) }, 200, cors);
+}
+
+async function handleSecurity2faDisable(request, env, cors) {
+  const auth = await requireAuth(request, env);
+  if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401, cors);
+
+  const body = await request.json().catch(() => ({}));
+  const code = String(body.code || '').trim();
+  if (!Boolean(auth.user.totp_enabled) || !auth.user.totp_secret) {
+    return jsonResponse({ error: '2FA is not currently enabled' }, 400, cors);
+  }
+
+  const valid = await verifyTotpCode(auth.user.totp_secret, code);
+  if (!valid) {
+    return jsonResponse({ error: 'Invalid 6-digit authenticator code' }, 401, cors);
+  }
+
+  await env.DB.prepare('UPDATE users SET totp_enabled = 0, totp_secret = NULL WHERE id = ?')
+    .bind(auth.user.id)
+    .run();
+
+  const updated = await env.DB.prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
+    .bind(auth.user.id)
+    .first();
+
+  return jsonResponse({ success: true, user: formatUser(updated) }, 200, cors);
+}
+
 async function requireAuth(request, env) {
   if (!env.JWT_SECRET) return null;
   const header = request.headers.get('Authorization') || '';
@@ -429,9 +1140,9 @@ async function requireAuth(request, env) {
   if (!token) return null;
 
   const payload = await verifyJwt(token, env.JWT_SECRET);
-  if (!payload || !payload.sub) return null;
+  if (!payload || !payload.sub || payload.purpose === '2fa_pending') return null;
 
-  const user = await env.DB.prepare('SELECT id, email, role, display_name, created_at FROM users WHERE id = ?')
+  const user = await env.DB.prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
     .bind(String(payload.sub))
     .first();
   if (!user) return null;
@@ -468,11 +1179,21 @@ async function requireAdmin(request, env, cors) {
 }
 
 function formatUser(user) {
+  const fallbackName =
+    (user.email ? String(user.email).split('@')[0] : null) ||
+    (user.wallet_address ? `${user.wallet_address.slice(0, 6)}...${user.wallet_address.slice(-4)}` : null) ||
+    (user.telegram_id ? `tg_${user.telegram_id}` : null) ||
+    user.id;
   return {
     id: user.id,
-    email: user.email,
+    email: user.email || null,
+    walletAddress: user.wallet_address || null,
+    telegramId: user.telegram_id || null,
+    oauthProviders: safeParseJsonArray(user.oauth_providers_json, []),
+    hasPassword: Boolean(user.password_hash),
+    totpEnabled: Boolean(user.totp_enabled),
     role: user.role,
-    displayName: user.display_name || user.email.split('@')[0],
+    displayName: user.display_name || fallbackName,
     createdAt: user.created_at,
   };
 }
@@ -928,7 +1649,7 @@ async function notifyBuyersOfUpdate(env, productId, title, version, changelogNot
     .bind(productId)
     .all();
 
-  const siteBase = (env.ALLOWED_ORIGIN || 'https://nexusbyte.de5.net').replace(/\/$/, '');
+  const siteBase = getSiteBase(null, env);
   for (const row of results || []) {
     await sendResendEmail(env, {
       to: row.buyer_email,
@@ -1090,7 +1811,7 @@ async function handleCreatePayment(request, env, cors) {
   const sellerShareCents = Math.round(totalCents * 0.95);
   const platformShareCents = totalCents - sellerShareCents;
   const totalAmount = centsToUsd(totalCents);
-  const siteBase = (env.ALLOWED_ORIGIN || 'https://nexusbyte.de5.net').replace(/\/$/, '');
+  const siteBase = getSiteBase(request, env);
 
   let estimatedAmount = null;
   if (payCurrency && env.NOWPAYMENTS_API_KEY) {
@@ -1283,7 +2004,7 @@ async function sendOrderNotifications(env, tx, licenseKey, product) {
     .bind(tx.seller_id)
     .first();
 
-  const siteBase = (env.ALLOWED_ORIGIN || 'https://nexusbyte.de5.net').replace(/\/$/, '');
+  const siteBase = getSiteBase(null, env);
   const vaultUrl = `${siteBase}/purchases?order_id=${encodeURIComponent(tx.order_id)}&token=${encodeURIComponent(tx.access_token)}`;
   const productTitle = product?.title || 'Digital Product';
 
@@ -1351,7 +2072,9 @@ async function handleOrderStatus(request, env, cors) {
   let hasBuyerAuth = false;
   if (!hasValidToken) {
     const auth = await requireAuth(request, env);
-    hasBuyerAuth = Boolean(auth && auth.user.email.toLowerCase() === tx.buyer_email.toLowerCase());
+    hasBuyerAuth = Boolean(
+      auth && auth.user.email && auth.user.email.toLowerCase() === tx.buyer_email.toLowerCase()
+    );
   }
 
   if (!hasValidToken && !hasBuyerAuth) {
@@ -1405,6 +2128,10 @@ async function handleMyOrders(request, env, cors) {
   const auth = await requireAuth(request, env);
   if (!auth) {
     return jsonResponse({ error: 'Unauthorized: sign in to access your library' }, 401, cors);
+  }
+
+  if (!auth.user.email) {
+    return jsonResponse({ orders: [] }, 200, cors);
   }
 
   const { results } = await env.DB.prepare(
@@ -1561,12 +2288,21 @@ async function handleCreateReview(request, env, cors) {
     return jsonResponse({ error: 'Review comment must be between 5 and 1000 characters' }, 400, cors);
   }
 
+  if (!auth.user.email) {
+    return jsonResponse(
+      { error: 'Link your checkout email in Account & Security before leaving a verified review' },
+      403,
+      cors
+    );
+  }
+
+  const buyerEmailLower = auth.user.email.toLowerCase();
   let tx;
   if (orderId) {
     tx = await env.DB.prepare(
       "SELECT order_id, product_id, buyer_email FROM transactions WHERE order_id = ? AND product_id = ? AND buyer_email = ? AND status = 'finished'"
     )
-      .bind(orderId, productId, auth.user.email.toLowerCase())
+      .bind(orderId, productId, buyerEmailLower)
       .first();
   } else {
     tx = await env.DB.prepare(
@@ -1576,7 +2312,7 @@ async function handleCreateReview(request, env, cors) {
        WHERE t.product_id = ? AND t.buyer_email = ? AND t.status = 'finished' AND r.id IS NULL
        ORDER BY t.created_at DESC LIMIT 1`
     )
-      .bind(productId, auth.user.email.toLowerCase())
+      .bind(productId, buyerEmailLower)
       .first();
   }
 
@@ -1599,7 +2335,7 @@ async function handleCreateReview(request, env, cors) {
   await env.DB.prepare(
     'INSERT INTO reviews (id, product_id, order_id, buyer_email, rating, comment) VALUES (?, ?, ?, ?, ?, ?)'
   )
-    .bind(reviewId, productId, tx.order_id, auth.user.email.toLowerCase(), rating, comment)
+    .bind(reviewId, productId, tx.order_id, buyerEmailLower, rating, comment)
     .run();
 
   return jsonResponse(
@@ -1626,7 +2362,7 @@ async function handleCreateReport(request, env, cors) {
   const productId = String(body.product_id || '').trim();
   const reason = String(body.reason || '').trim();
   const details = String(body.details || '').trim();
-  const reporterEmail = auth
+  const reporterEmail = auth?.user.email
     ? auth.user.email.toLowerCase()
     : String(body.reporter_email || '').trim().toLowerCase();
 
@@ -1690,7 +2426,7 @@ async function handleVendorOnboarding(request, env, cors) {
       .run();
   }
 
-  const updatedUser = await env.DB.prepare('SELECT id, email, role, display_name, created_at FROM users WHERE id = ?')
+  const updatedUser = await env.DB.prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
     .bind(auth.user.id)
     .first();
   const updatedSeller = await env.DB.prepare(
@@ -1821,6 +2557,22 @@ async function handleWithdraw(request, env, cors) {
   }
 
   const body = await request.json().catch(() => ({}));
+
+  if (Boolean(auth.user.totp_enabled) && auth.user.totp_secret) {
+    const code = String(body.totp_code || body.code || '').trim();
+    if (!code) {
+      return jsonResponse(
+        { error: '2FA verification code is required to withdraw USDC', requires2fa: true },
+        403,
+        cors
+      );
+    }
+    const validTotp = await verifyTotpCode(auth.user.totp_secret, code);
+    if (!validTotp) {
+      return jsonResponse({ error: 'Invalid 2FA verification code' }, 403, cors);
+    }
+  }
+
   const amountCents = usdToCents(body.amount_to_withdraw);
 
   if (!Number.isFinite(amountCents) || amountCents < 500) {
@@ -2360,11 +3112,117 @@ async function verifySignature(payload, signature, secret) {
   }
 }
 
-async function generateTOTP(secret) {
-  const base32chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+const PBKDF2_ITERATIONS = 100000;
+const HEX_RE = /^[0-9a-fA-F]+$/;
+
+function bytesToHex(bytes) {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+function hexToBytes(hex) {
+  const clean = hex.startsWith('0x') || hex.startsWith('0X') ? hex.slice(2) : hex;
+  if (!clean || clean.length % 2 !== 0 || !HEX_RE.test(clean)) {
+    throw new Error('Invalid hex string');
+  }
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function timingSafeEqualBytes(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+function timingSafeEqualStrings(a, b) {
+  const enc = new TextEncoder();
+  const ab = enc.encode(a);
+  const bb = enc.encode(b);
+  if (ab.length !== bb.length) {
+    let dummy = 1;
+    for (let i = 0; i < ab.length; i++) dummy |= ab[i] ^ ab[i];
+    return dummy === 0 && false;
+  }
+  return timingSafeEqualBytes(ab, bb);
+}
+
+async function hashPassword(password) {
+  if (typeof password !== 'string' || password.length < 8) {
+    throw new Error('Password must be at least 8 characters');
+  }
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
+    keyMaterial,
+    256
+  );
+  return `${bytesToHex(salt)}:${bytesToHex(new Uint8Array(bits))}`;
+}
+
+async function verifyPassword(password, storedHash) {
+  if (!password || !storedHash || !storedHash.includes(':')) return false;
+  const [saltHex, expectedHex] = storedHash.split(':');
+  if (!saltHex || !expectedHex) return false;
+  try {
+    const salt = hexToBytes(saltHex);
+    const expectedBytes = hexToBytes(expectedHex);
+    const keyMaterial = await crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(password),
+      'PBKDF2',
+      false,
+      ['deriveBits']
+    );
+    const bits = await crypto.subtle.deriveBits(
+      { name: 'PBKDF2', salt, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
+      keyMaterial,
+      expectedBytes.length * 8
+    );
+    return timingSafeEqualBytes(new Uint8Array(bits), expectedBytes);
+  } catch {
+    return false;
+  }
+}
+
+function generateTotpSecret(byteLength = 20) {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
   let bits = '';
-  for (let i = 0; i < secret.length; i++) {
-    const val = base32chars.indexOf(secret.charAt(i).toUpperCase());
+  for (let i = 0; i < bytes.length; i++) {
+    bits += bytes[i].toString(2).padStart(8, '0');
+  }
+  let secret = '';
+  for (let i = 0; i < bits.length; i += 5) {
+    const chunk = bits.slice(i, i + 5).padEnd(5, '0');
+    secret += BASE32_ALPHABET[parseInt(chunk, 2)];
+  }
+  return secret;
+}
+
+function base32Decode(secret) {
+  const clean = String(secret || '').toUpperCase().replace(/[^A-Z2-7]/g, '');
+  let bits = '';
+  for (let i = 0; i < clean.length; i++) {
+    const val = BASE32_ALPHABET.indexOf(clean[i]);
     if (val === -1) continue;
     bits += val.toString(2).padStart(5, '0');
   }
@@ -2372,12 +3230,24 @@ async function generateTOTP(secret) {
   for (let i = 0; i < bytes.length; i++) {
     bytes[i] = parseInt(bits.slice(i * 8, i * 8 + 8), 2);
   }
-  const time = Math.floor(Date.now() / 1000 / 30);
+  return bytes;
+}
+
+function buildTotpUri(secret, accountLabel, issuer = 'ZenxusBay') {
+  const cleanIssuer = encodeURIComponent(issuer);
+  const cleanLabel = encodeURIComponent(accountLabel || 'user');
+  return `otpauth://totp/${cleanIssuer}:${cleanLabel}?secret=${encodeURIComponent(secret)}&issuer=${cleanIssuer}&algorithm=SHA1&digits=6&period=30`;
+}
+
+async function generateTotpCodeAt(secret, stepOffset = 0, nowMs = Date.now()) {
+  const keyBytes = base32Decode(secret);
+  const counter = Math.floor(nowMs / 1000 / 30) + stepOffset;
   const timeBuffer = new ArrayBuffer(8);
   const timeView = new DataView(timeBuffer);
-  timeView.setUint32(4, time, false);
+  timeView.setUint32(0, Math.floor(counter / 0x100000000), false);
+  timeView.setUint32(4, counter >>> 0, false);
 
-  const cryptoKey = await crypto.subtle.importKey('raw', bytes, { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
+  const cryptoKey = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
   const signatureBuffer = await crypto.subtle.sign('HMAC', cryptoKey, timeBuffer);
   const sigBytes = new Uint8Array(signatureBuffer);
   const offset = sigBytes[sigBytes.length - 1] & 0xf;
@@ -2387,4 +3257,279 @@ async function generateTOTP(secret) {
     ((sigBytes[offset + 2] & 0xff) << 8) |
     (sigBytes[offset + 3] & 0xff);
   return (binary % 1000000).toString().padStart(6, '0');
+}
+
+async function generateTOTP(secret) {
+  return generateTotpCodeAt(secret, 0, Date.now());
+}
+
+async function verifyTotpCode(secret, codeRaw, window = 1, nowMs = Date.now()) {
+  const code = String(codeRaw || '').replace(/\s+/g, '');
+  if (!/^\d{6}$/.test(code) || !secret) return false;
+  let matched = false;
+  for (let offset = -window; offset <= window; offset++) {
+    const candidate = await generateTotpCodeAt(secret, offset, nowMs);
+    if (timingSafeEqualStrings(candidate, code)) {
+      matched = true;
+    }
+  }
+  return matched;
+}
+
+async function verifyTelegramLogin(payload, botToken, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!botToken) {
+    return { ok: false, error: 'TELEGRAM_BOT_TOKEN is not configured' };
+  }
+  const hash = String(payload.hash || '').trim().toLowerCase();
+  const id = String(payload.id || '').trim();
+  const authDate = Number(payload.auth_date);
+
+  if (!id || !hash || !Number.isFinite(authDate)) {
+    return { ok: false, error: 'Missing required Telegram auth fields' };
+  }
+  if (Math.abs(nowSec - authDate) > 300) {
+    return { ok: false, error: 'Telegram authorization expired (older than 5 minutes)' };
+  }
+
+  const entries = Object.entries(payload)
+    .filter(([k, v]) => k !== 'hash' && v !== undefined && v !== null && String(v) !== '')
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}=${String(v)}`);
+
+  const dataCheckString = entries.join('\n');
+  const secretKeyBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(botToken));
+  const hmacKey = await crypto.subtle.importKey('raw', secretKeyBuf, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', hmacKey, new TextEncoder().encode(dataCheckString)));
+  const expectedHex = bytesToHex(sig);
+  if (!timingSafeEqualStrings(expectedHex, hash)) {
+    return { ok: false, error: 'Invalid Telegram signature' };
+  }
+
+  const firstName = String(payload.first_name || '').trim();
+  const lastName = String(payload.last_name || '').trim();
+  const username = String(payload.username || '').trim();
+  const displayName = [firstName, lastName].filter(Boolean).join(' ') || (username ? `@${username}` : `tg_${id}`);
+  return { ok: true, telegramId: id, displayName };
+}
+
+const KECCAK_RC = [
+  0x0000000000000001n, 0x0000000000008082n, 0x800000000000808an, 0x8000000080008000n,
+  0x000000000000808bn, 0x0000000080000001n, 0x8000000080008081n, 0x8000000000008009n,
+  0x000000000000008an, 0x0000000000000088n, 0x0000000080008009n, 0x000000008000000an,
+  0x000000008000808bn, 0x800000000000008bn, 0x8000000000008089n, 0x8000000000008003n,
+  0x8000000000008002n, 0x8000000000000080n, 0x000000000000800an, 0x800000008000000an,
+  0x8000000080008081n, 0x8000000000008080n, 0x0000000080000001n, 0x8000000080008008n,
+];
+const KECCAK_ROTC = [0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14];
+const KECCAK_PILN = [0, 6, 12, 18, 24, 3, 9, 10, 16, 22, 1, 7, 13, 19, 20, 4, 5, 11, 17, 23, 2, 8, 14, 15, 21];
+const MASK64 = 0xffffffffffffffffn;
+
+function rotl64(x, n) {
+  if (n === 0) return x;
+  return ((x << BigInt(n)) | (x >> BigInt(64 - n))) & MASK64;
+}
+
+function keccakF1600(state) {
+  const b = new Array(25).fill(0n);
+  const c = new Array(5).fill(0n);
+  for (let round = 0; round < 24; round++) {
+    for (let x = 0; x < 5; x++) {
+      c[x] = state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20];
+    }
+    for (let x = 0; x < 5; x++) {
+      const d = c[(x + 4) % 5] ^ rotl64(c[(x + 1) % 5], 1);
+      for (let y = 0; y < 25; y += 5) state[x + y] ^= d;
+    }
+    for (let i = 0; i < 25; i++) {
+      b[i] = rotl64(state[KECCAK_PILN[i]], KECCAK_ROTC[i]);
+    }
+    for (let y = 0; y < 25; y += 5) {
+      for (let x = 0; x < 5; x++) {
+        state[y + x] = b[y + x] ^ ((~b[y + ((x + 1) % 5)] & MASK64) & b[y + ((x + 2) % 5)]);
+      }
+    }
+    state[0] ^= KECCAK_RC[round];
+  }
+}
+
+function keccak256(input) {
+  const rate = 136;
+  const paddedLen = Math.ceil((input.length + 1) / rate) * rate;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(input);
+  padded[input.length] ^= 0x01;
+  padded[paddedLen - 1] ^= 0x80;
+  const state = new Array(25).fill(0n);
+  const view = new DataView(padded.buffer, padded.byteOffset, padded.byteLength);
+  for (let offset = 0; offset < padded.length; offset += rate) {
+    for (let i = 0; i < rate / 8; i++) {
+      const lo = BigInt(view.getUint32(offset + i * 8, true));
+      const hi = BigInt(view.getUint32(offset + i * 8 + 4, true));
+      state[i] ^= lo | (hi << 32n);
+    }
+    keccakF1600(state);
+  }
+  const out = new Uint8Array(32);
+  const outView = new DataView(out.buffer);
+  for (let i = 0; i < 4; i++) {
+    const lane = state[i];
+    outView.setUint32(i * 8, Number(lane & 0xffffffffn), true);
+    outView.setUint32(i * 8 + 4, Number((lane >> 32n) & 0xffffffffn), true);
+  }
+  return out;
+}
+
+const SECP_P = 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn;
+const SECP_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+const SECP_GX = 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n;
+const SECP_GY = 0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8n;
+
+function ecMod(a, m) {
+  const r = a % m;
+  return r >= 0n ? r : r + m;
+}
+function ecModPow(base, exp, m) {
+  let res = 1n;
+  let b = ecMod(base, m);
+  let e = exp;
+  while (e > 0n) {
+    if (e & 1n) res = ecMod(res * b, m);
+    b = ecMod(b * b, m);
+    e >>= 1n;
+  }
+  return res;
+}
+function ecModInv(a, m) {
+  let lm = 1n;
+  let hm = 0n;
+  let low = ecMod(a, m);
+  let high = m;
+  while (low > 1n) {
+    const ratio = high / low;
+    const nm = hm - lm * ratio;
+    const nw = high - low * ratio;
+    hm = lm;
+    high = low;
+    lm = nm;
+    low = nw;
+  }
+  return ecMod(lm, m);
+}
+function jacDouble(p) {
+  if (p.z === 0n || p.y === 0n) return { x: 0n, y: 1n, z: 0n };
+  const A = ecMod(p.x * p.x, SECP_P);
+  const B = ecMod(p.y * p.y, SECP_P);
+  const C = ecMod(B * B, SECP_P);
+  const D = ecMod(2n * (ecMod((p.x + B) * (p.x + B), SECP_P) - A - C), SECP_P);
+  const E = ecMod(3n * A, SECP_P);
+  const F = ecMod(E * E, SECP_P);
+  const X3 = ecMod(F - 2n * D, SECP_P);
+  const Y3 = ecMod(E * (D - X3) - 8n * C, SECP_P);
+  const Z3 = ecMod(2n * p.y * p.z, SECP_P);
+  return { x: X3, y: Y3, z: Z3 };
+}
+function jacAdd(p, q) {
+  if (p.z === 0n) return q;
+  if (q.z === 0n) return p;
+  const Z1Z1 = ecMod(p.z * p.z, SECP_P);
+  const Z2Z2 = ecMod(q.z * q.z, SECP_P);
+  const U1 = ecMod(p.x * Z2Z2, SECP_P);
+  const U2 = ecMod(q.x * Z1Z1, SECP_P);
+  const S1 = ecMod(p.y * q.z * Z2Z2, SECP_P);
+  const S2 = ecMod(q.y * p.z * Z1Z1, SECP_P);
+  if (U1 === U2) {
+    if (S1 === S2) return jacDouble(p);
+    return { x: 0n, y: 1n, z: 0n };
+  }
+  const H = ecMod(U2 - U1, SECP_P);
+  const I = ecMod(4n * H * H, SECP_P);
+  const J = ecMod(H * I, SECP_P);
+  const r = ecMod(2n * (S2 - S1), SECP_P);
+  const V = ecMod(U1 * I, SECP_P);
+  const X3 = ecMod(r * r - J - 2n * V, SECP_P);
+  const Y3 = ecMod(r * (V - X3) - 2n * S1 * J, SECP_P);
+  const Z3 = ecMod(((p.z + q.z) * (p.z + q.z) - Z1Z1 - Z2Z2) * H, SECP_P);
+  return { x: X3, y: Y3, z: Z3 };
+}
+function jacMul(p, scalar) {
+  let k = ecMod(scalar, SECP_N);
+  let acc = { x: 0n, y: 1n, z: 0n };
+  let cur = p;
+  while (k > 0n) {
+    if (k & 1n) acc = jacAdd(acc, cur);
+    cur = jacDouble(cur);
+    k >>= 1n;
+  }
+  return acc;
+}
+function toAffine(p) {
+  if (p.z === 0n) return null;
+  const zInv = ecModInv(p.z, SECP_P);
+  const zInv2 = ecMod(zInv * zInv, SECP_P);
+  const zInv3 = ecMod(zInv2 * zInv, SECP_P);
+  return { x: ecMod(p.x * zInv2, SECP_P), y: ecMod(p.y * zInv3, SECP_P) };
+}
+function bigIntToBytes32(val) {
+  return hexToBytes(val.toString(16).padStart(64, '0'));
+}
+function bytesToBigInt(bytes) {
+  return BigInt('0x' + bytesToHex(bytes));
+}
+function ethereumPersonalMessageHash(message) {
+  const msgBytes = new TextEncoder().encode(message);
+  const prefixBytes = new TextEncoder().encode(`\x19Ethereum Signed Message:\n${msgBytes.length}`);
+  const combined = new Uint8Array(prefixBytes.length + msgBytes.length);
+  combined.set(prefixBytes, 0);
+  combined.set(msgBytes, prefixBytes.length);
+  return keccak256(combined);
+}
+function recoverPersonalSignAddress(message, signatureHex) {
+  try {
+    const sigBytes = hexToBytes(signatureHex);
+    if (sigBytes.length !== 65) return null;
+    const r = bytesToBigInt(sigBytes.slice(0, 32));
+    const s = bytesToBigInt(sigBytes.slice(32, 64));
+    let v = sigBytes[64];
+    if (v === 0 || v === 1) v += 27;
+    if (v !== 27 && v !== 28) return null;
+    if (r <= 0n || r >= SECP_N || s <= 0n || s >= SECP_N) return null;
+    const recoveryId = v - 27;
+    const x = r;
+    if (x >= SECP_P) return null;
+    const alpha = ecMod(ecModPow(x, 3n, SECP_P) + 7n, SECP_P);
+    const beta = ecModPow(alpha, (SECP_P + 1n) / 4n, SECP_P);
+    if (ecMod(beta * beta, SECP_P) !== alpha) return null;
+    const y = (beta & 1n) === BigInt(recoveryId & 1) ? beta : SECP_P - beta;
+    const R = { x, y, z: 1n };
+    const e = bytesToBigInt(ethereumPersonalMessageHash(message));
+    const rInv = ecModInv(r, SECP_N);
+    const u1 = ecMod(SECP_N - ecMod(e * rInv, SECP_N), SECP_N);
+    const u2 = ecMod(s * rInv, SECP_N);
+    const G = { x: SECP_GX, y: SECP_GY, z: 1n };
+    const Q = toAffine(jacAdd(jacMul(G, u1), jacMul(R, u2)));
+    if (!Q) return null;
+    const pubBytes = new Uint8Array(64);
+    pubBytes.set(bigIntToBytes32(Q.x), 0);
+    pubBytes.set(bigIntToBytes32(Q.y), 32);
+    const hash = keccak256(pubBytes);
+    return '0x' + bytesToHex(hash.slice(12));
+  } catch {
+    return null;
+  }
+}
+function verifyWeb3PersonalSign(expectedAddress, message, signatureHex) {
+  if (!EVM_ADDRESS_RE.test(String(expectedAddress || '').trim())) return false;
+  const recovered = recoverPersonalSignAddress(message, signatureHex);
+  if (!recovered) return false;
+  return recovered.toLowerCase() === expectedAddress.trim().toLowerCase();
+}
+function buildWeb3SignMessage(walletAddress, nonce, domain) {
+  return [
+    `${domain} wants you to sign in with your Ethereum account:`,
+    walletAddress,
+    '',
+    'Sign this one-time cryptographic challenge to authenticate your session. No gas fee or transaction is triggered.',
+    '',
+    `Nonce: ${nonce}`,
+  ].join('\n');
 }

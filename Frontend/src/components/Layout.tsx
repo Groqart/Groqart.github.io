@@ -162,7 +162,9 @@ export const Layout: React.FC<{ children?: React.ReactNode }> = ({ children }) =
       {/* Mobile Bottom Navigation Bar */}
       <MobileBottomNav
         cartCount={cart.length}
-        openCart={() => setIsCartOpen(true)}
+        isCartOpen={isCartOpen}
+        onToggleCart={() => setIsCartOpen(!isCartOpen)}
+        onCloseCart={() => setIsCartOpen(false)}
         vendorStoreSlug={vendorStore?.slug || null}
         setCurrentRole={setCurrentRole}
         onOpenCreateStore={() => setIsCreateStoreOpen(true)}

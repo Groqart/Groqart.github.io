@@ -2,7 +2,12 @@ export type UserRole = 'buyer' | 'vendor' | 'admin';
 
 export interface AuthUser {
   id: string;
-  email: string;
+  email: string | null;
+  walletAddress?: string | null;
+  telegramId?: string | null;
+  oauthProviders?: string[];
+  hasPassword?: boolean;
+  totpEnabled?: boolean;
   role: UserRole;
   displayName: string;
   createdAt: string;

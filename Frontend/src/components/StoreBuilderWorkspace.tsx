@@ -21,6 +21,7 @@ import type {
   StoreThemeConfig,
 } from '../types/marketplace';
 import { StorefrontRenderer } from './StorefrontRenderer';
+import { MARKETPLACE_DOMAIN } from '../utils/storefrontLogic';
 
 const ACCENT_SWATCHES = ['#0EA5E9', '#06B6D4', '#10B981', '#8B5CF6', '#F59E0B', '#EC4899'];
 
@@ -64,7 +65,7 @@ export const StoreBuilderWorkspace: React.FC<StoreBuilderWorkspaceProps> = ({
         </h2>
         <p className="text-xs text-slate-600 dark:text-slate-300 max-w-md mx-auto leading-relaxed">
           Reserve your custom handle (<code className="font-mono">/@yourstore</code>), standalone subdomain (
-          <code className="font-mono">yourstore.nexusbyte.de5.net</code>), pick a template, and connect your crypto payout wallet in 3 steps.
+          <code className="font-mono">yourstore.{MARKETPLACE_DOMAIN}</code>), pick a template, and connect your crypto payout wallet in 3 steps.
         </p>
         <button
           type="button"
@@ -141,7 +142,7 @@ export const StoreBuilderWorkspace: React.FC<StoreBuilderWorkspaceProps> = ({
             to={`/s/${vendorStore.slug}`}
             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-emerald-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-emerald-300"
           >
-            <span>{vendorStore.slug}.nexusbyte.de5.net</span>
+            <span>{vendorStore.slug}.{MARKETPLACE_DOMAIN}</span>
             <ExternalLink className="h-3 w-3" />
           </Link>
         </div>

@@ -18,8 +18,12 @@ import {
   type ResolvedTheme,
   type ThemePreference,
 } from '../utils/catalogLogic';
-import { normalizeLoginIdentifier } from '../utils/storefrontLogic';
+import { MARKETPLACE_DOMAIN, normalizeLoginIdentifier } from '../utils/storefrontLogic';
 import { API_BASE } from '../utils/apiBase';
+import {
+  privateKeyToAddress,
+  signPersonalMessageWithPrivateKey,
+} from '../server/authCrypto';
 
 const AUTH_TOKEN_KEY = 'nexusbyte_auth_token';
 const BUYER_EMAIL_KEY = 'nexusbyte_buyer_email';
@@ -83,6 +87,35 @@ interface MarketplaceContextType {
     redirectPath?: string
   ) => Promise<{ ok: boolean; error?: string; devVerifyUrl?: string }>;
   verifyMagicToken: (token: string) => Promise<{ ok: boolean; error?: string }>;
+  completeSessionWithToken: (token: string) => Promise<{ ok: boolean; error?: string }>;
+  loginWithPassword: (
+    identifier: string,
+    password: string
+  ) => Promise<{ ok: boolean; requires2fa?: boolean; tempToken?: string; error?: string }>;
+  verify2faLogin: (tempToken: string, code: string) => Promise<{ ok: boolean; error?: string }>;
+  loginWithOAuth: (
+    provider: 'google' | 'github' | 'discord',
+    redirectPath?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  loginWithTelegram: (
+    payload: Record<string, unknown>
+  ) => Promise<{ ok: boolean; error?: string }>;
+  loginWithWallet: (options?: {
+    useSandboxWallet?: boolean;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  setAccountPassword: (input: {
+    currentPassword?: string;
+    newPassword: string;
+    email?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  setupTwoFactor: () => Promise<{
+    ok: boolean;
+    secret?: string;
+    otpauthUri?: string;
+    error?: string;
+  }>;
+  confirmTwoFactor: (code: string) => Promise<{ ok: boolean; error?: string }>;
+  disableTwoFactor: (code: string) => Promise<{ ok: boolean; error?: string }>;
   completeVendorOnboarding: (
     displayName: string,
     walletAddress: string
@@ -374,6 +407,74 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
     }
   };
 
+  const applyAuthenticatedSession = useCallback(
+    async (
+      token: string,
+      payload?: { user?: AuthUser | null; seller?: SellerProfile | null; store?: StoreRecord | null }
+    ) => {
+      if (typeof window !== 'undefined') {
+        localStorage.setItem(AUTH_TOKEN_KEY, token);
+      }
+      setAuthToken(token);
+
+      if (payload?.user) {
+        setUser(payload.user);
+        setSeller(payload.seller || null);
+        if (payload.store !== undefined) {
+          setVendorStore(payload.store || null);
+        }
+        if (payload.user.role === 'admin') {
+          setCurrentRole('admin');
+        } else if (payload.seller) {
+          setCurrentRole('vendor');
+        }
+      }
+
+      try {
+        const meRes = await fetch(`${API_BASE}/api/auth/me`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (meRes.ok) {
+          const meData = await meRes.json();
+          setUser(meData.user || payload?.user || null);
+          setSeller(meData.seller || payload?.seller || null);
+          setVendorStore(meData.store || null);
+          if (meData.user?.role === 'admin') {
+            setCurrentRole('admin');
+          } else if (meData.seller) {
+            setCurrentRole('vendor');
+          }
+        }
+      } catch {
+        // keep initial payload
+      }
+      await fetchOrdersWithToken(token);
+    },
+    [fetchOrdersWithToken]
+  );
+
+  const completeSessionWithToken = useCallback(
+    async (token: string) => {
+      const clean = String(token || '').trim();
+      if (!clean) return { ok: false, error: 'Missing authentication token' };
+      try {
+        const meRes = await fetch(`${API_BASE}/api/auth/me`, {
+          headers: { Authorization: `Bearer ${clean}` },
+        });
+        const meData = await meRes.json().catch(() => ({}));
+        if (!meRes.ok || !meData.user) {
+          return { ok: false, error: meData.error || 'Invalid or expired session token' };
+        }
+        await applyAuthenticatedSession(clean, meData);
+        showToast(`Signed in as ${meData.user.displayName || meData.user.email || 'user'}`);
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Network error completing sign-in' };
+      }
+    },
+    [applyAuthenticatedSession, showToast]
+  );
+
   const verifyMagicToken = async (token: string) => {
     try {
       const res = await fetch(`${API_BASE}/api/auth/verify`, {
@@ -385,29 +486,322 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
       if (!res.ok || !data.token) {
         return { ok: false, error: data.error || 'Invalid or expired magic link' };
       }
-      if (typeof window !== 'undefined') {
-        localStorage.setItem(AUTH_TOKEN_KEY, data.token);
-      }
-      setAuthToken(data.token);
-      setUser(data.user || null);
-      setSeller(data.seller || null);
-      if (data.user?.role === 'admin') {
-        setCurrentRole('admin');
-      } else if (data.seller) {
-        setCurrentRole('vendor');
-      }
-      const meRes = await fetch(`${API_BASE}/api/auth/me`, {
-        headers: { Authorization: `Bearer ${data.token}` },
-      });
-      if (meRes.ok) {
-        const meData = await meRes.json();
-        setVendorStore(meData.store || null);
-      }
-      await fetchOrdersWithToken(data.token);
-      showToast(`Signed in as ${data.user?.email || 'user'}`);
+      await applyAuthenticatedSession(data.token, data);
+      showToast(`Signed in as ${data.user?.email || data.user?.displayName || 'user'}`);
       return { ok: true };
     } catch {
       return { ok: false, error: 'Network error verifying magic link' };
+    }
+  };
+
+  const loginWithPassword: MarketplaceContextType['loginWithPassword'] = async (
+    identifier,
+    password
+  ) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/auth/login-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: identifier.trim(), password }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'Sign-in failed' };
+      }
+      if (data.requires2fa && data.tempToken) {
+        return { ok: true, requires2fa: true, tempToken: data.tempToken };
+      }
+      if (!data.token) {
+        return { ok: false, error: 'Missing session token in response' };
+      }
+      await applyAuthenticatedSession(data.token, data);
+      showToast(`Welcome back, ${data.user?.displayName || data.user?.email || 'user'}`);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error during password sign-in' };
+    }
+  };
+
+  const verify2faLogin: MarketplaceContextType['verify2faLogin'] = async (tempToken, code) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/auth/verify-2fa`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tempToken, code: code.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.token) {
+        return { ok: false, error: data.error || 'Invalid 2FA verification code' };
+      }
+      await applyAuthenticatedSession(data.token, data);
+      showToast(`Signed in as ${data.user?.displayName || data.user?.email || 'user'}`);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error verifying 2FA code' };
+    }
+  };
+
+  const loginWithOAuth: MarketplaceContextType['loginWithOAuth'] = async (
+    provider,
+    redirectPath = '/purchases'
+  ) => {
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/auth/oauth/${provider}/start?redirect=${encodeURIComponent(redirectPath)}&format=json`
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        return { ok: false, error: data.error || `Failed to start ${provider} sign-in` };
+      }
+
+      if (data.mode === 'sandbox' && data.sandboxCallbackUrl) {
+        const cbRes = await fetch(`${API_BASE}${data.sandboxCallbackUrl}`);
+        const cbData = await cbRes.json();
+        if (!cbRes.ok || !cbData.token) {
+          return { ok: false, error: cbData.error || 'Sandbox OAuth sign-in failed' };
+        }
+        await applyAuthenticatedSession(cbData.token, cbData);
+        showToast(`Signed in via ${provider[0].toUpperCase()}${provider.slice(1)}`);
+        return { ok: true };
+      }
+
+      if (!data.url) {
+        return { ok: false, error: 'OAuth authorization URL unavailable' };
+      }
+
+      return await new Promise<{ ok: boolean; error?: string }>((resolve) => {
+        const popup = window.open(data.url, 'oauth_popup', 'width=600,height=700');
+        if (!popup) {
+          resolve({
+            ok: false,
+            error: 'Popup was blocked by your browser. Please allow popups for this site.',
+          });
+          return;
+        }
+
+        let settled = false;
+        const cleanup = () => {
+          window.removeEventListener('message', onMessage);
+          clearInterval(pollTimer);
+        };
+
+        const onMessage = async (event: MessageEvent) => {
+          const origin = event.origin || '';
+          const isTrustedOrigin =
+            origin === window.location.origin ||
+            origin.endsWith('.run.app') ||
+            origin.endsWith('.pages.dev') ||
+            origin.endsWith(`.${MARKETPLACE_DOMAIN}`) ||
+            origin.includes(MARKETPLACE_DOMAIN) ||
+            origin.includes('localhost') ||
+            origin.includes('127.0.0.1') ||
+            (API_BASE && origin.startsWith(API_BASE));
+          if (!isTrustedOrigin) return;
+
+          if (event.data?.type === 'OAUTH_AUTH_SUCCESS' && event.data?.token) {
+            settled = true;
+            cleanup();
+            const sessionRes = await completeSessionWithToken(String(event.data.token));
+            resolve(sessionRes);
+          } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+            settled = true;
+            cleanup();
+            resolve({ ok: false, error: event.data.error || 'OAuth authentication failed' });
+          }
+        };
+
+        window.addEventListener('message', onMessage);
+        const pollTimer = setInterval(() => {
+          if (popup.closed && !settled) {
+            cleanup();
+            resolve({ ok: false, error: 'OAuth sign-in window was closed before completing' });
+          }
+        }, 400);
+      });
+    } catch {
+      return { ok: false, error: `Network error starting ${provider} sign-in` };
+    }
+  };
+
+  const loginWithTelegram: MarketplaceContextType['loginWithTelegram'] = async (payload) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/auth/telegram`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.token) {
+        return { ok: false, error: data.error || 'Telegram sign-in failed' };
+      }
+      await applyAuthenticatedSession(data.token, data);
+      showToast(`Signed in via Telegram (${data.user?.displayName || 'User'})`);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error during Telegram sign-in' };
+    }
+  };
+
+  const loginWithWallet: MarketplaceContextType['loginWithWallet'] = async (options) => {
+    try {
+      const ethereum = (
+        window as unknown as {
+          ethereum?: {
+            request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
+          };
+        }
+      ).ethereum;
+
+      let walletAddress = '';
+      let sandboxPrivKey: string | null = null;
+
+      if (ethereum && !options?.useSandboxWallet) {
+        const accounts = (await ethereum.request({ method: 'eth_requestAccounts' })) as string[];
+        if (!Array.isArray(accounts) || !accounts[0]) {
+          return { ok: false, error: 'No wallet account selected' };
+        }
+        walletAddress = accounts[0];
+      } else if (options?.useSandboxWallet || !ethereum) {
+        if (!options?.useSandboxWallet && !ethereum) {
+          return {
+            ok: false,
+            error: 'No Web3 wallet extension (MetaMask / Rabby) detected in this browser.',
+          };
+        }
+        const keyBytes = new Uint8Array(32);
+        crypto.getRandomValues(keyBytes);
+        sandboxPrivKey = Array.from(keyBytes)
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join('');
+        walletAddress = privateKeyToAddress(sandboxPrivKey);
+      }
+
+      const nonceRes = await fetch(`${API_BASE}/api/auth/wallet/nonce`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ walletAddress }),
+      });
+      const nonceData = await nonceRes.json();
+      if (!nonceRes.ok || !nonceData.nonce || !nonceData.message) {
+        return { ok: false, error: nonceData.error || 'Failed to generate wallet sign-in challenge' };
+      }
+
+      let signature = '';
+      if (sandboxPrivKey) {
+        signature = await signPersonalMessageWithPrivateKey(sandboxPrivKey, nonceData.message);
+      } else if (ethereum) {
+        signature = (await ethereum.request({
+          method: 'personal_sign',
+          params: [nonceData.message, walletAddress],
+        })) as string;
+      }
+
+      const verifyRes = await fetch(`${API_BASE}/api/auth/wallet/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          walletAddress,
+          nonce: nonceData.nonce,
+          signature,
+        }),
+      });
+      const verifyData = await verifyRes.json();
+      if (!verifyRes.ok || !verifyData.token) {
+        return { ok: false, error: verifyData.error || 'Wallet signature verification failed' };
+      }
+
+      await applyAuthenticatedSession(verifyData.token, verifyData);
+      showToast(`Wallet connected (${walletAddress.slice(0, 6)}...${walletAddress.slice(-4)})`);
+      return { ok: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Wallet connection canceled or failed';
+      return { ok: false, error: msg };
+    }
+  };
+
+  const setAccountPassword: MarketplaceContextType['setAccountPassword'] = async (input) => {
+    if (!authToken) return { ok: false, error: 'Please sign in first' };
+    try {
+      const res = await fetch(`${API_BASE}/api/auth/security/set-password`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify(input),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'Failed to update password' };
+      }
+      if (data.user) setUser(data.user);
+      showToast('Password & login settings saved');
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error saving password' };
+    }
+  };
+
+  const setupTwoFactor: MarketplaceContextType['setupTwoFactor'] = async () => {
+    if (!authToken) return { ok: false, error: 'Please sign in first' };
+    try {
+      const res = await fetch(`${API_BASE}/api/auth/security/2fa/setup`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const data = await res.json();
+      if (!res.ok || !data.secret || !data.otpauthUri) {
+        return { ok: false, error: data.error || 'Could not initialize 2FA setup' };
+      }
+      return { ok: true, secret: data.secret, otpauthUri: data.otpauthUri };
+    } catch {
+      return { ok: false, error: 'Network error initializing 2FA' };
+    }
+  };
+
+  const confirmTwoFactor: MarketplaceContextType['confirmTwoFactor'] = async (code) => {
+    if (!authToken) return { ok: false, error: 'Please sign in first' };
+    try {
+      const res = await fetch(`${API_BASE}/api/auth/security/2fa/confirm`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ code: code.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'Invalid 6-digit verification code' };
+      }
+      if (data.user) setUser(data.user);
+      showToast('Two-factor authentication (2FA) enabled');
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error confirming 2FA' };
+    }
+  };
+
+  const disableTwoFactor: MarketplaceContextType['disableTwoFactor'] = async (code) => {
+    if (!authToken) return { ok: false, error: 'Please sign in first' };
+    try {
+      const res = await fetch(`${API_BASE}/api/auth/security/2fa/disable`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ code: code.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'Invalid 6-digit verification code' };
+      }
+      if (data.user) setUser(data.user);
+      showToast('Two-factor authentication disabled');
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error disabling 2FA' };
     }
   };
 
@@ -597,6 +991,16 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
         createPaymentCheckout,
         requestMagicLink,
         verifyMagicToken,
+        completeSessionWithToken,
+        loginWithPassword,
+        verify2faLogin,
+        loginWithOAuth,
+        loginWithTelegram,
+        loginWithWallet,
+        setAccountPassword,
+        setupTwoFactor,
+        confirmTwoFactor,
+        disableTwoFactor,
         completeVendorOnboarding,
         createStore,
         updateVendorStore,

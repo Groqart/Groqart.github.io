@@ -12,7 +12,6 @@ import {
   ArrowRight,
   ArrowLeft,
   Loader2,
-  KeyRound,
 } from 'lucide-react';
 import { useMarketplace } from '../context/MarketplaceContext';
 import {
@@ -24,6 +23,8 @@ import {
 } from '../utils/storefrontLogic';
 import type { PaymentGatewayId, StoreTemplateId } from '../types/marketplace';
 import { API_BASE } from '../utils/apiBase';
+import { AuthCard } from './AuthCard';
+import { useModalDismiss } from '../utils/useModalDismiss';
 
 const ACCENT_SWATCHES = ['#0EA5E9', '#06B6D4', '#10B981', '#8B5CF6', '#F59E0B', '#EC4899'];
 
@@ -36,8 +37,6 @@ export const CreateStoreModal: React.FC = () => {
     isCreateStoreOpen,
     setIsCreateStoreOpen,
     createStore,
-    requestMagicLink,
-    verifyMagicToken,
   } = useMarketplace();
 
   const [step, setStep] = useState<1 | 2 | 3>(1);
@@ -59,17 +58,11 @@ export const CreateStoreModal: React.FC = () => {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isLaunching, setIsLaunching] = useState(false);
 
-  // Inline auth for guest clicking + Store
-  const [loginInput, setLoginInput] = useState('');
-  const [isSendingLink, setIsSendingLink] = useState(false);
-  const [devToken, setDevToken] = useState<string | null>(null);
-  const [authError, setAuthError] = useState<string | null>(null);
+  const dismissHandlers = useModalDismiss(isCreateStoreOpen, () => setIsCreateStoreOpen(false));
 
   useEffect(() => {
     if (isCreateStoreOpen) {
       setErrorMsg(null);
-      setAuthError(null);
-      setDevToken(null);
       setStep(1);
       if (vendorStore) {
         setName(vendorStore.name);
@@ -148,37 +141,6 @@ export const CreateStoreModal: React.FC = () => {
     }
   };
 
-  const handleInlineAuth = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAuthError(null);
-    setIsSendingLink(true);
-    const res = await requestMagicLink(loginInput, '/vendor?tab=builder');
-    setIsSendingLink(false);
-    if (!res.ok) {
-      setAuthError(res.error || 'Could not start sign-in');
-      return;
-    }
-    if (res.devVerifyUrl) {
-      const m = res.devVerifyUrl.match(/token=([^&]+)/);
-      if (m?.[1]) {
-        setDevToken(decodeURIComponent(m[1]));
-      }
-    }
-  };
-
-  const handleInstantSandboxVerify = async () => {
-    if (!devToken) return;
-    setAuthError(null);
-    setIsSendingLink(true);
-    const res = await verifyMagicToken(devToken);
-    setIsSendingLink(false);
-    if (!res.ok) {
-      setAuthError(res.error || 'Verification failed');
-      return;
-    }
-    setDevToken(null);
-  };
-
   const canGoStep2 =
     name.trim().length >= 2 &&
     isValidStoreSlug(slug.trim().toLowerCase()) &&
@@ -228,113 +190,68 @@ export const CreateStoreModal: React.FC = () => {
       role="dialog"
       aria-modal="true"
       aria-labelledby="create-store-wizard-title"
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-md overflow-y-auto"
+      onMouseDown={dismissHandlers.onMouseDown}
+      onClick={dismissHandlers.onClick}
+      className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-md overflow-y-auto"
     >
-      <div className="relative w-full max-w-2xl rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-800 dark:bg-[#111827] my-8 max-h-[92vh] overflow-y-auto">
-        {/* Header */}
-        <div className="flex items-center justify-between border-b border-slate-200 pb-4 mb-5 dark:border-slate-800">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-cyan-50 border border-cyan-200 text-cyan-600 dark:bg-cyan-500/10 dark:border-cyan-500/30 dark:text-cyan-400">
-              <Store className="h-5 w-5" />
-            </div>
-            <div>
-              <h2
-                id="create-store-wizard-title"
-                className="font-display text-lg font-bold text-slate-900 dark:text-white"
-              >
-                {vendorStore ? 'Reconfigure Storefront' : 'Create Your Storefront'}
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Launch an embedded{' '}
-                <span translate="no" className="notranslate font-medium">
-                  ZenxusBay
-                </span>{' '}
-                shop + standalone website in 3 steps
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => setIsCreateStoreOpen(false)}
-            aria-label="Close create store wizard"
-            className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white cursor-pointer"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-
-        {/* Inline Auth Gate if unauthenticated */}
+      <div
+        className={`relative w-full ${
+          !user ? 'max-w-md' : 'max-w-2xl'
+        } rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 shadow-2xl dark:border-slate-800 dark:bg-[#0D1322] my-8 max-h-[92vh] overflow-y-auto`}
+      >
         {!user ? (
-          <div className="space-y-4 py-2 text-xs">
-            <div className="rounded-xl border border-cyan-200 bg-cyan-50/70 p-4 dark:border-cyan-500/30 dark:bg-cyan-950/30">
-              <div className="flex items-center gap-2 font-bold text-cyan-900 dark:text-cyan-200 mb-1">
-                <Sparkles className="h-4 w-4" />
-                <span>Sign in first to reserve your store address</span>
-              </div>
-              <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                Enter your email or type <code className="font-mono font-bold">admin</code> for quick sandbox access.
-              </p>
-            </div>
-
-            {authError && (
-              <div className="flex items-center gap-2 rounded-xl border border-rose-300 bg-rose-50 p-3 text-rose-700 dark:border-rose-500/40 dark:bg-rose-950/40 dark:text-rose-300">
-                <AlertCircle className="h-4 w-4 shrink-0" />
-                <span>{authError}</span>
-              </div>
-            )}
-
-            {devToken ? (
-              <div className="rounded-xl border border-emerald-300 bg-emerald-50 p-4 space-y-3 dark:border-emerald-500/30 dark:bg-emerald-950/30">
-                <div className="flex items-center gap-2 font-bold text-emerald-700 dark:text-emerald-300">
-                  <CheckCircle2 className="h-4 w-4" />
-                  <span>Magic link generated in sandbox mode</span>
-                </div>
-                <button
-                  type="button"
-                  disabled={isSendingLink}
-                  onClick={handleInstantSandboxVerify}
-                  className="inline-flex items-center gap-2 rounded-xl bg-[#0EA5E9] px-4 py-2.5 text-xs font-bold text-white hover:bg-[#0284C7] cursor-pointer"
-                >
-                  {isSendingLink ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <KeyRound className="h-4 w-4" />
-                  )}
-                  <span>Sign In &amp; Continue Store Setup</span>
-                </button>
-              </div>
-            ) : (
-              <form onSubmit={handleInlineAuth} className="space-y-3">
-                <div>
-                  <label
-                    htmlFor="wizard-login-input"
-                    className="block font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
-                  >
-                    Email or Test Login (&quot;admin&quot;)
-                  </label>
-                  <input
-                    id="wizard-login-input"
-                    type="text"
-                    required
-                    value={loginInput}
-                    onChange={(e) => setLoginInput(e.target.value)}
-                    placeholder="you@example.com or admin"
-                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-800 dark:bg-slate-950 dark:text-white"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  disabled={isSendingLink}
-                  className="w-full flex items-center justify-center gap-2 rounded-xl bg-[#0EA5E9] py-2.5 text-xs font-bold text-white hover:bg-[#0284C7] transition cursor-pointer"
-                >
-                  {isSendingLink ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowRight className="h-4 w-4" />}
-                  <span>Continue</span>
-                </button>
-              </form>
-            )}
-          </div>
+          <AuthCard
+            embedded
+            icon="sparkles"
+            titleId="create-store-wizard-title"
+            title="Sign in to reserve your store"
+            subtitle="Password, OAuth, Telegram & Web3 Wallet"
+            description="Sign in with your password, connect Google / GitHub / Discord / Telegram / Wallet, or use a one-time email link."
+            redirectPath="/vendor?tab=builder"
+            topRightAction={
+              <button
+                type="button"
+                onClick={() => setIsCreateStoreOpen(false)}
+                aria-label="Close create store wizard"
+                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            }
+          />
         ) : (
           <>
+            {/* Header */}
+            <div className="flex items-center justify-between border-b border-slate-200 pb-4 mb-5 dark:border-slate-800">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-cyan-50 border border-cyan-200 text-cyan-600 dark:bg-cyan-500/10 dark:border-cyan-500/30 dark:text-cyan-400">
+                  <Store className="h-5 w-5" />
+                </div>
+                <div className="min-w-0">
+                  <h2
+                    id="create-store-wizard-title"
+                    className="font-display text-lg font-bold text-slate-900 dark:text-white leading-snug"
+                  >
+                    {vendorStore ? 'Reconfigure Storefront' : 'Create Your Storefront'}
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Launch an embedded{' '}
+                    <span translate="no" className="notranslate font-medium">
+                      ZenxusBay
+                    </span>{' '}
+                    shop + standalone website in 3 steps
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsCreateStoreOpen(false)}
+                aria-label="Close create store wizard"
+                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white cursor-pointer shrink-0"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
             {/* 3-Step Indicator */}
             <div className="grid grid-cols-3 gap-2 mb-6 text-xs">
               {[

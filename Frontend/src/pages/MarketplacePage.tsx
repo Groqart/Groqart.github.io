@@ -35,6 +35,24 @@ export const MarketplacePage: React.FC = () => {
 
   const [isFilterOpen, setIsFilterOpen] = useState(false);
   const filterPopoverRef = useRef<HTMLDivElement>(null);
+  const autoBuyProductRef = useRef<string | null>(null);
+
+  const buyProductId = searchParams.get('buy');
+  useEffect(() => {
+    if (!buyProductId || products.length === 0 || autoBuyProductRef.current === buyProductId) return;
+    const target = products.find((p) => p.id === buyProductId || p.slug === buyProductId);
+    if (!target) return;
+    autoBuyProductRef.current = buyProductId;
+    initiateBuy(target, 'USDT');
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete('buy');
+        return next;
+      },
+      { replace: true }
+    );
+  }, [buyProductId, products, initiateBuy, setSearchParams]);
 
   const selectedCategory = (searchParams.get('category') as ProductCategory) || 'All';
   const searchQuery = searchParams.get('q') || '';

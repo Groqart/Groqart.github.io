@@ -143,6 +143,15 @@ export interface Product {
 
 export type StoreTemplateId = 'minimal_grid' | 'featured_hero' | 'developer_portfolio';
 
+export type DigitalTemplateId =
+  | 'dev-saas'
+  | 'ui-assets'
+  | 'ai-pack'
+  | 'license-keys'
+  | 'creator-flagship';
+
+export type DigitalTemplateMode = DigitalTemplateId | 'blank';
+
 export type StoreSectionId = 'hero' | 'featured' | 'catalog' | 'about' | 'socials';
 
 export type PaymentGatewayId = 'nowpayments' | 'cryptomus' | 'walletconnect';
@@ -155,6 +164,7 @@ export interface StoreSectionConfig {
 
 export interface StoreThemeConfig {
   template: StoreTemplateId;
+  templateId?: DigitalTemplateMode;
   logoUrl: string;
   faviconUrl: string;
   accentColor: string;

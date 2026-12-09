@@ -179,3 +179,16 @@ CREATE INDEX IF NOT EXISTS idx_reviews_product_id ON reviews(product_id);
 CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status);
 CREATE INDEX IF NOT EXISTS idx_withdrawals_seller_id ON withdrawals(seller_id);
 CREATE INDEX IF NOT EXISTS idx_magic_tokens_email ON magic_tokens(email);
+
+CREATE TABLE IF NOT EXISTS storefront_builds (
+  store_slug TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  template_id TEXT NOT NULL,
+  doc_json TEXT NOT NULL,
+  published_html TEXT,
+  published_at TEXT,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_storefront_builds_owner ON storefront_builds(owner_id);
+

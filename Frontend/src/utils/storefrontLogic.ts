@@ -1,4 +1,6 @@
 import type {
+  DigitalTemplateId,
+  DigitalTemplateMode,
   StoreSectionConfig,
   StoreTemplateId,
   StoreThemeConfig,
@@ -199,16 +201,76 @@ export const STORE_TEMPLATE_PRESETS: StoreTemplatePreset[] = [
   },
 ];
 
+export interface DigitalTemplatePresetMeta {
+  id: DigitalTemplateId;
+  name: string;
+  tagline: string;
+  accentColor: string;
+  defaultTheme: 'light' | 'dark';
+  legacyTemplate: StoreTemplateId;
+}
+
+export const DIGITAL_TEMPLATES: DigitalTemplatePresetMeta[] = [
+  {
+    id: 'dev-saas',
+    name: 'Dev SaaS & Scripts',
+    tagline: 'Dark Tech layout built for developer boilerplates, CLI tools & APIs.',
+    accentColor: '#3B82F6',
+    defaultTheme: 'dark',
+    legacyTemplate: 'developer_portfolio',
+  },
+  {
+    id: 'ui-assets',
+    name: 'UI Kits & Design Assets',
+    tagline: 'Crisp Swiss Minimal grid highlighting component packs & Figma systems.',
+    accentColor: '#18181B',
+    defaultTheme: 'light',
+    legacyTemplate: 'minimal_grid',
+  },
+  {
+    id: 'ai-pack',
+    name: 'AI Prompts & Workflows',
+    tagline: 'High-contrast workspace theme for agent workflows, prompts & datasets.',
+    accentColor: '#FF3E00',
+    defaultTheme: 'dark',
+    legacyTemplate: 'featured_hero',
+  },
+  {
+    id: 'license-keys',
+    name: 'License Keys & Access',
+    tagline: 'Conversion-focused storefront for instant software serial keys & seats.',
+    accentColor: '#2563EB',
+    defaultTheme: 'light',
+    legacyTemplate: 'minimal_grid',
+  },
+  {
+    id: 'creator-flagship',
+    name: 'Creator Flagship',
+    tagline: 'Editorial studio storefront showcasing your signature digital releases.',
+    accentColor: '#78350F',
+    defaultTheme: 'dark',
+    legacyTemplate: 'featured_hero',
+  },
+];
+
+export function mapDigitalTemplateToLegacy(mode?: DigitalTemplateMode | string): StoreTemplateId {
+  if (mode === 'blank') return 'minimal_grid';
+  const match = DIGITAL_TEMPLATES.find((t) => t.id === mode);
+  return match ? match.legacyTemplate : 'featured_hero';
+}
+
 export function createDefaultThemeConfig(
   storeName: string,
   templateId: StoreTemplateId = 'featured_hero',
-  accentOverride?: string
+  accentOverride?: string,
+  builderTemplateId?: DigitalTemplateMode
 ): StoreThemeConfig {
   const preset =
     STORE_TEMPLATE_PRESETS.find((p) => p.id === templateId) || STORE_TEMPLATE_PRESETS[1];
   const cleanName = String(storeName || 'Creator Studio').trim();
   return {
     template: preset.id,
+    templateId: builderTemplateId,
     logoUrl: '',
     faviconUrl: '',
     accentColor: accentOverride || preset.accentColor,

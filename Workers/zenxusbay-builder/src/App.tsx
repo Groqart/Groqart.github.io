@@ -1,0 +1,1885 @@
+  const commitDoc = useCallback((updater: (prev: StoreDocument) => StoreDocument) => {
+    setHistory((prev) => pushHistory(prev, updater(prev.present)));
+    setSyncStatus('saving');
+    if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
+    syncTimerRef.current = window.setTimeout(() => setSyncStatus('saved'), 450);
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    setHistory((prev) => undoHistory(prev));
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    setHistory((prev) => redoHistory(prev));
+  }, []);
+
+  const handleDuplicateCard = useCallback(
+    (cardId: string) => {
+      const res = duplicateCardNode(doc, cardId);
+      commitDoc(() => res.doc);
+      setSelectedId(res.newCardId);
+      showToast(locale === 'ru' ? 'Карточка товара дублирована' : 'Duplicated product card');
+    },
+    [commitDoc, doc, locale, showToast],
+  );
+
+  const handleDeleteCard = useCallback(
+    (cardId: string) => {
+      const gridChildren = doc.nodes['page-grid']?.childrenIds ?? [];
+      if (gridChildren.length <= 1) {
+        showToast(
+          locale === 'ru'
+            ? 'В сетке должна оставаться минимум 1 карточка'
+            : 'Item Grid requires at least 1 card',
+        );
+        return;
+      }
+      const res = deleteCardNode(doc, cardId);
+      commitDoc(() => res.doc);
+      setSelectedId(res.nextSelectedId);
+      showToast(locale === 'ru' ? 'Карточка удалена из сетки' : 'Removed card from grid');
+    },
+    [commitDoc, doc, locale, showToast],
+  );
+
+  const handleMoveCard = useCallback(
+    (cardId: string, dir: 'prev' | 'next' | 'top') => {
+      commitDoc((prev) => moveCardNode(prev, cardId, dir));
+    },
+    [commitDoc],
+  );
+
+  const handleWorkspaceLayoutChange = useCallback(
+    (preset: WorkspaceLayoutPreset) => {
+      setWorkspaceLayout(preset);
+      if (preset === 'default') {
+        setLeftSidebarCollapsed(false);
+        setRightSidebarCollapsed(false);
+        setBottomDockOpen(false);
+        setIdeFullscreen(false);
+      } else if (preset === 'plugin-dev') {
+        setLeftSidebarCollapsed(false);
+        setRightSidebarCollapsed(false);
+        setBottomDockOpen(true);
+        setBottomDockTab('ide');
+        setBottomDockHeight((h) => Math.max(h, 340));
+        setIdeFullscreen(false);
+        setIdeState((prev) => {
+          if (prev) return prev;
+          const fallbackPlugin = userPlugins[0] ?? SYSTEM_PLUGINS[0];
+          return fallbackPlugin ? { pluginId: fallbackPlugin.id } : null;
+        });
+      } else if (preset === 'clean-canvas') {
+        setLeftSidebarCollapsed(true);
+        setRightSidebarCollapsed(true);
+        setBottomDockOpen(false);
+        setIdeFullscreen(false);
+      }
+      showToast(locale === 'ru' ? `Режим макета: ${preset}` : `Switched layout: ${preset}`);
+    },
+    [locale, showToast, userPlugins],
+  );
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isInput =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable ||
+          Boolean(target.closest('.monaco-editor')));
+
+      if (e.key === 'Escape') {
+        setWizardOpen(false);
+        setOnboardingTourActive(false);
+        setPublishOpen(false);
+        setAiAuditOpen(false);
+        setAiSettingsOpen(false);
+        setCsvImportOpen(false);
+        setShortcutsOpen(false);
+        setContentDrawerOpen(false);
+        setIdeFullscreen(false);
+        setCartOpen(false);
+        if (canvasMode === 'preview') setCanvasMode('design');
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.code === 'Space') {
+        e.preventDefault();
+        setContentDrawerOpen((v) => !v);
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.code === 'Backquote') {
+        e.preventDefault();
+        setBottomDockOpen((wasOpen) => {
+          if (!wasOpen) {
+            setBottomDockTab('output-log');
+            return true;
+          }
+          if (bottomDockTab !== 'output-log') {
+            setBottomDockTab('output-log');
+            return true;
+          }
+          return false;
+        });
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'b' && !isInput) {
+        e.preventDefault();
+        setLeftSidebarCollapsed((v) => !v);
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'i' && !isInput) {
+        e.preventDefault();
+        setRightSidebarCollapsed((v) => !v);
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        handleWorkspaceLayoutChange(workspaceLayout === 'clean-canvas' ? 'default' : 'clean-canvas');
+        return;
+      }
+
+      if (isInput || ideFullscreen || contentDrawerOpen) return;
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'd') {
+        if (doc.cards[selectedId]) {
+          e.preventDefault();
+          handleDuplicateCard(selectedId);
+        }
+        return;
+      }
+
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (doc.cards[selectedId]) {
+          e.preventDefault();
+          handleDeleteCard(selectedId);
+        }
+        return;
+      }
+
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        if (doc.cards[selectedId]) {
+          e.preventDefault();
+          handleMoveCard(selectedId, e.key === 'ArrowLeft' ? 'prev' : 'next');
+        }
+        return;
+      }
+
+      if (e.key === '?') {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    bottomDockTab,
+    canvasMode,
+    contentDrawerOpen,
+    doc.cards,
+    handleDeleteCard,
+    handleDuplicateCard,
+    handleMoveCard,
+    handleRedo,
+    handleUndo,
+    handleWorkspaceLayoutChange,
+    ideFullscreen,
+    selectedId,
+    workspaceLayout,
+  ]);
+
+  const handleComplexityChange = useCallback(
+    (nextMode: EditorComplexity) => {
+      setComplexity(nextMode);
+      if (nextMode === 'lite' && bottomDockTab !== 'data-table') {
+        setBottomDockTab('data-table');
+      }
+    },
+    [bottomDockTab],
+  );
+
+  const handlePageChange = (nextPage: PageTemplateId) => {
+    setActivePage(nextPage);
+    setSelectedFreeformElementId(null);
+    if (nextPage === 'pdp') {
+      setSelectedId('pdp-template');
+    } else if (nextPage === 'checkout') {
+      setSelectedId('checkout-template');
+    } else if (nextPage === 'home') {
+      if (selectedId === 'pdp-template' || selectedId === 'checkout-template') {
+        const firstCard = doc.nodes['page-grid']?.childrenIds[0];
+        setSelectedId(firstCard || 'page-grid');
+      }
+    } else {
+      const customOrder = getPageOrderForPage(doc, nextPage);
+      setSelectedId(customOrder[0] || 'global-header');
+    }
+  };
+
+  const handleCreatePage = (title: string) => {
+    const res = createCustomPage(doc, title);
+    commitDoc(() => res.doc);
+    setActivePage(res.pageId);
+    const firstNode = getPageOrderForPage(res.doc, res.pageId)[0];
+    if (firstNode) setSelectedId(firstNode);
+    setSelectedFreeformElementId(null);
+    showToast(
+      locale === 'ru'
+        ? `Страница «${title.trim() || 'Новая страница'}» создана`
+        : `Created page "${title.trim() || 'New Page'}"`,
+    );
+  };
+
+  const handleDeletePage = (pageId: string) => {
+    const res = deleteCustomPage(doc, pageId);
+    commitDoc(() => res.doc);
+    if (activePage === pageId) {
+      setActivePage(res.fallbackPageId);
+      const firstCard = res.doc.nodes['page-grid']?.childrenIds[0];
+      setSelectedId(firstCard || 'page-grid');
+    }
+    setSelectedFreeformElementId(null);
+    showToast(locale === 'ru' ? 'Страница удалена' : 'Page deleted');
+  };
+
+  const handleSelectNode = (nodeId: string) => {
+    setSelectedId(nodeId);
+    if (doc.nodes[nodeId]?.kind !== 'freeform-section') {
+      setSelectedFreeformElementId(null);
+    }
+    if (nodeId === 'pdp-template') {
+      setActivePage('pdp');
+    } else if (nodeId === 'checkout-template') {
+      setActivePage('checkout');
+    } else {
+      const ownerCustomPage = Object.values(doc.pages ?? {}).find(
+        (p) => !p.isSystemTemplate && p.pageOrder.includes(nodeId),
+      );
+      if (ownerCustomPage) {
+        setActivePage(ownerCustomPage.id);
+      } else if (
+        nodeId.startsWith('page-') ||
+        nodeId.startsWith('card-') ||
+        doc.pageOrder.includes(nodeId)
+      ) {
+        setActivePage('home');
+      }
+    }
+    if (canvasMode === 'preview') setCanvasMode('design');
+  };
+
+  const handleReorderCards = (sourceCardId: string, targetCardId: string) => {
+    commitDoc((prev) => reorderCardToIndex(prev, sourceCardId, targetCardId));
+    showToast(locale === 'ru' ? 'Порядок карточек обновлён' : 'Reordered grid card');
+  };
+
+  const handleReorderSection = (sourceSectionId: string, targetSectionId: string) => {
+    if (activePage === 'home') {
+      commitDoc((prev) => reorderPageSection(prev, sourceSectionId, targetSectionId));
+    } else {
+      commitDoc((prev) => {
+        const currentOrder = [...getPageOrderForPage(prev, activePage)];
+        const fromIdx = currentOrder.indexOf(sourceSectionId);
+        const toIdx = currentOrder.indexOf(targetSectionId);
+        if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return prev;
+        const [moved] = currentOrder.splice(fromIdx, 1);
+        currentOrder.splice(toIdx, 0, moved);
+        return setPageOrderForPage(prev, activePage, currentOrder);
+      });
+    }
+    showToast(locale === 'ru' ? 'Порядок секций обновлён' : 'Reordered page section');
+  };
+
+  const handleMoveSection = (sectionId: string, direction: 'up' | 'down') => {
+    if (activePage === 'home') {
+      commitDoc((prev) => movePageSection(prev, sectionId, direction));
+    } else {
+      commitDoc((prev) => {
+        const currentOrder = [...getPageOrderForPage(prev, activePage)];
+        const idx = currentOrder.indexOf(sectionId);
+        if (idx === -1) return prev;
+        const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+        if (targetIdx < 0 || targetIdx >= currentOrder.length) return prev;
+        const [moved] = currentOrder.splice(idx, 1);
+        currentOrder.splice(targetIdx, 0, moved);
+        return setPageOrderForPage(prev, activePage, currentOrder);
+      });
+    }
+    showToast(locale === 'ru' ? 'Секция перемещена' : 'Moved page section');
+  };
+
+  const mountNodeOnTargetPage = (
+    prevDoc: StoreDocument,
+    nodeId: string,
+    targetPage: PageTemplateId,
+    insertIndex?: number,
+  ): StoreDocument => {
+    const resolvedPage: PageTemplateId =
+      targetPage === 'pdp' || targetPage === 'checkout' ? 'home' : targetPage;
+    const order = getPageOrderForPage(prevDoc, resolvedPage).filter((id) => id !== nodeId);
+    const bounded =
+      typeof insertIndex === 'number'
+        ? Math.max(0, Math.min(order.length, insertIndex))
+        : order.length;
+    order.splice(bounded, 0, nodeId);
+    return setPageOrderForPage(prevDoc, resolvedPage, order);
+  };
+
+  const insertPluginOnActivePage = (
+    plugin: StorePlugin,
+    insertIndex?: number,
+  ): { nextDoc: StoreDocument; nodeId: string; targetPage: PageTemplateId } => {
+    const targetPage: PageTemplateId =
+      activePage === 'pdp' || activePage === 'checkout' ? 'home' : activePage;
+    const res = insertCustomPluginSection(
+      doc,
+      plugin,
+      targetPage === 'home' ? insertIndex : undefined,
+    );
+    if (targetPage === 'home') {
+      return { nextDoc: res.doc, nodeId: res.nodeId, targetPage };
+    }
+    const cleanHomeOrder = doc.pageOrder;
+    const restoredDoc: StoreDocument = {
+      ...res.doc,
+      pageOrder: cleanHomeOrder,
+      pages: res.doc.pages
+        ? {
+            ...res.doc.pages,
+            home: res.doc.pages.home
+              ? { ...res.doc.pages.home, pageOrder: cleanHomeOrder }
+              : res.doc.pages.home,
+          }
+        : res.doc.pages,
+    };
+    return {
+      nextDoc: mountNodeOnTargetPage(restoredDoc, res.nodeId, targetPage, insertIndex),
+      nodeId: res.nodeId,
+      targetPage,
+    };
+  };
+
+  const handleInsertFreeformSection = (insertIndex?: number) => {
+    const targetPage: PageTemplateId =
+      activePage === 'pdp' || activePage === 'checkout' ? 'home' : activePage;
+    const sectionId = `freeform-${Date.now().toString(36)}`;
+    const sectionConfig = createDefaultFreeformSection(
+      sectionId,
+      locale === 'ru' ? 'Zero Block (Свободный холст)' : 'Zero Block Canvas',
+    );
+    commitDoc((prev) => {
+      const withNode: StoreDocument = {
+        ...prev,
+        nodes: {
+          ...prev.nodes,
+          [sectionId]: {
+            id: sectionId,
+            name: sectionConfig.title,
+            kind: 'freeform-section',
+            scope: 'page',
+            visible: true,
+            locked: false,
+            parentId: 'root-store',
+            childrenIds: [],
+          },
+        },
+        freeformSections: {
+          ...(prev.freeformSections ?? {}),
+          [sectionId]: sectionConfig,
+        },
+      };
+      return mountNodeOnTargetPage(withNode, sectionId, targetPage, insertIndex);
+    });
+    setActivePage(targetPage);
+    setSelectedId(sectionId);
+    setSelectedFreeformElementId(sectionConfig.elements[0]?.id ?? null);
+    showToast(
+      locale === 'ru' ? 'Секция Zero Block добавлена' : 'Added Zero Block freeform canvas',
+    );
+  };
+
+  const handleInsertIconToFreeform = (
+    iconName: string,
+    color: string,
+    strokeWidth: number,
+  ) => {
+    const targetPage: PageTemplateId =
+      activePage === 'pdp' || activePage === 'checkout' ? 'home' : activePage;
+    const pageOrder = getPageOrderForPage(doc, targetPage);
+    const existingFreeformId =
+      doc.nodes[selectedId]?.kind === 'freeform-section' && doc.freeformSections?.[selectedId]
+        ? selectedId
+        : pageOrder.find(
+            (id) => doc.nodes[id]?.kind === 'freeform-section' && doc.freeformSections?.[id],
+          );
+
+    if (existingFreeformId && doc.freeformSections?.[existingFreeformId]) {
+      const currentSection = doc.freeformSections[existingFreeformId];
+      const maxZ = currentSection.elements.reduce((m, el) => Math.max(m, el.zIndex), 0);
+      const iconEl = createFreeformElement('icon', maxZ + 1, { iconName, color, strokeWidth });
+      commitDoc((prev) => {
+        const sec = prev.freeformSections?.[existingFreeformId];
+        if (!sec) return prev;
+        return {
+          ...prev,
+          freeformSections: {
+            ...(prev.freeformSections ?? {}),
+            [existingFreeformId]: { ...sec, elements: [...sec.elements, iconEl] },
+          },
+        };
+      });
+      setActivePage(targetPage);
+      setSelectedId(existingFreeformId);
+      setSelectedFreeformElementId(iconEl.id);
+      return;
+    }
+
+    const sectionId = `freeform-${Date.now().toString(36)}`;
+    const baseSection = createDefaultFreeformSection(
+      sectionId,
+      locale === 'ru' ? 'Zero Block (Свободный холст)' : 'Zero Block Canvas',
+    );
+    const maxZ = baseSection.elements.reduce((m, el) => Math.max(m, el.zIndex), 0);
+    const iconEl = createFreeformElement('icon', maxZ + 1, { iconName, color, strokeWidth });
+    const sectionConfig = { ...baseSection, elements: [...baseSection.elements, iconEl] };
+    commitDoc((prev) => {
+      const withNode: StoreDocument = {
+        ...prev,
+        nodes: {
+          ...prev.nodes,
+          [sectionId]: {
+            id: sectionId,
+            name: sectionConfig.title,
+            kind: 'freeform-section',
+            scope: 'page',
+            visible: true,
+            locked: false,
+            parentId: 'root-store',
+            childrenIds: [],
+          },
+        },
+        freeformSections: {
+          ...(prev.freeformSections ?? {}),
+          [sectionId]: sectionConfig,
+        },
+      };
+      return mountNodeOnTargetPage(withNode, sectionId, targetPage);
+    });
+    setActivePage(targetPage);
+    setSelectedId(sectionId);
+    setSelectedFreeformElementId(iconEl.id);
+  };
+
+  const handleInsertSkuCard = (
+    sku: ProductSku,
+    preset: SmartCardPreset = 'marketplace',
+    insertIndex?: number,
+  ) => {
+    const res = addCardFromSku(doc, sku, preset, insertIndex);
+    commitDoc(() => res.doc);
+    setSelectedId(res.newCardId);
+    setSelectedFreeformElementId(null);
+    setActivePage('home');
+    showToast(locale === 'ru' ? `${sku.title} добавлен в сетку` : `Added ${sku.title} to grid`);
+  };
+
+  const handleDropSkuAtCard = (skuId: string, targetCardId?: string) => {
+    const sku = catalog.find((item) => item.id === skuId);
+    if (!sku) return;
+    const gridChildren = doc.nodes['page-grid']?.childrenIds ?? [];
+    const insertIdx = targetCardId
+      ? Math.max(0, gridChildren.indexOf(targetCardId))
+      : undefined;
+    handleInsertSkuCard(sku, 'marketplace', insertIdx);
+  };
+
+  const handleBindSkuToSelected = (sku: ProductSku) => {
+    const card = doc.cards[selectedId];
+    if (!card) {
+      handleInsertSkuCard(sku);
+      return;
+    }
+    commitDoc((prev) => ({
+      ...prev,
+      cards: {
+        ...prev.cards,
+        [selectedId]: { ...prev.cards[selectedId], skuId: sku.id },
+      },
+      nodes: {
+        ...prev.nodes,
+        [selectedId]: { ...prev.nodes[selectedId], name: sku.title },
+      },
+    }));
+    showToast(
+      locale === 'ru' ? `Товар ${sku.sku} привязан к карточке` : `Bound ${sku.sku} to selected card`,
+    );
+  };
+
+  const handleSwapCardSku = (cardId: string, nextSkuId: string) => {
+    const sku = catalog.find((item) => item.id === nextSkuId);
+    if (!sku || !doc.cards[cardId]) return;
+    commitDoc((prev) => ({
+      ...prev,
+      cards: {
+        ...prev.cards,
+        [cardId]: { ...prev.cards[cardId], skuId: sku.id },
+      },
+      nodes: {
+        ...prev.nodes,
+        [cardId]: { ...prev.nodes[cardId], name: sku.title },
+      },
+    }));
+    showToast(locale === 'ru' ? `Товар заменён на ${sku.title}` : `Swapped card SKU to ${sku.title}`);
+  };
+
+  const handleToggleWishlist = (skuId: string) => {
+    const exists = wishlist.includes(skuId);
+    setWishlist((prev) => (exists ? prev.filter((id) => id !== skuId) : [...prev, skuId]));
+  };
+
+  const handleApplyBlockTemplate = (templateId: string) => {
+    if (templateId === 'blk-freeform') return handleInsertFreeformSection();
+    if (templateId === 'blk-card') return handleInsertSkuCard(catalog[0], 'marketplace');
+    if (templateId === 'blk-quick-order') {
+      return handleInsertSkuCard(catalog[2] ?? catalog[0], 'quick-order');
+    }
+    if (templateId === 'blk-editorial-card') {
+      return handleInsertSkuCard(catalog[1] ?? catalog[0], 'editorial');
+    }
+    if (templateId === 'blk-promo-ticker') {
+      commitDoc((prev) => ({
+        ...prev,
+        nodes: {
+          ...prev.nodes,
+          'global-promo-ticker': { ...prev.nodes['global-promo-ticker'], visible: true },
+        },
+      }));
+      setSelectedId('global-promo-ticker');
+      return;
+    }
+    if (templateId === 'blk-trust-badges') {
+      commitDoc((prev) => ({
+        ...prev,
+        nodes: {
+          ...prev.nodes,
+          'page-trust-badges': { ...prev.nodes['page-trust-badges'], visible: true },
+        },
+      }));
+      setActivePage('home');
+      setSelectedId('page-trust-badges');
+      return;
+    }
+    if (templateId === 'blk-featured-collection') {
+      commitDoc((prev) => ({
+        ...prev,
+        nodes: {
+          ...prev.nodes,
+          'page-featured-collection': {
+            ...prev.nodes['page-featured-collection'],
+            visible: true,
+          },
+        },
+      }));
+      setActivePage('home');
+      setSelectedId('page-featured-collection');
+      return;
+    }
+
+    const sectionPluginMap: Record<string, StorePlugin> = {
+      'blk-testimonials': SYSTEM_TESTIMONIALS_GRID_PLUGIN,
+      'blk-faq': SYSTEM_FAQ_ACCORDION_PLUGIN,
+      'blk-flash-banner': SYSTEM_FLASH_BANNER_PLUGIN,
+      'blk-lookbook': SYSTEM_LOOKBOOK_BANNER_PLUGIN,
+      'blk-pricing-table': SYSTEM_PRICING_TABLE_PLUGIN,
+      'blk-steps-timeline': SYSTEM_STEPS_TIMELINE_PLUGIN,
+      'blk-lead-form': SYSTEM_LEAD_FORM_PLUGIN,
+      'blk-interactive-map': SYSTEM_INTERACTIVE_MAP_PLUGIN,
+      'blk-text-media-split': SYSTEM_TEXT_MEDIA_SPLIT_PLUGIN,
+    };
+    const matched = sectionPluginMap[templateId];
+    if (matched) {
+      const inserted = insertPluginOnActivePage(matched);
+      commitDoc(() => inserted.nextDoc);
+      setActivePage(inserted.targetPage);
+      setSelectedId(inserted.nodeId);
+      setSelectedFreeformElementId(null);
+      showToast(locale === 'ru' ? `Добавлен блок «${matched.name}»` : `Added ${matched.name} section`);
+    }
+  };
+
+  const handleDropBlockAtSectionIndex = (blockId: string, insertIndex: number) => {
+    if (blockId === 'blk-freeform') return handleInsertFreeformSection(insertIndex);
+    if (blockId === 'blk-card') return handleInsertSkuCard(catalog[0], 'marketplace');
+    if (blockId === 'blk-quick-order') {
+      return handleInsertSkuCard(catalog[2] ?? catalog[0], 'quick-order');
+    }
+    if (blockId === 'blk-editorial-card') {
+      return handleInsertSkuCard(catalog[1] ?? catalog[0], 'editorial');
+    }
+    if (blockId === 'blk-promo-ticker') {
+      commitDoc((prev) => insertSectionAt(prev, 'global-promo-ticker', insertIndex));
+      setSelectedId('global-promo-ticker');
+      return;
+    }
+    if (blockId === 'blk-trust-badges') {
+      commitDoc((prev) => insertSectionAt(prev, 'page-trust-badges', insertIndex));
+      setActivePage('home');
+      setSelectedId('page-trust-badges');
+      return;
+    }
+    if (blockId === 'blk-featured-collection') {
+      commitDoc((prev) => insertSectionAt(prev, 'page-featured-collection', insertIndex));
+      setActivePage('home');
+      setSelectedId('page-featured-collection');
+      return;
+    }
+
+    const sectionPluginMap: Record<string, StorePlugin> = {
+      'blk-testimonials': SYSTEM_TESTIMONIALS_GRID_PLUGIN,
+      'blk-faq': SYSTEM_FAQ_ACCORDION_PLUGIN,
+      'blk-flash-banner': SYSTEM_FLASH_BANNER_PLUGIN,
+      'blk-lookbook': SYSTEM_LOOKBOOK_BANNER_PLUGIN,
+      'blk-pricing-table': SYSTEM_PRICING_TABLE_PLUGIN,
+      'blk-steps-timeline': SYSTEM_STEPS_TIMELINE_PLUGIN,
+      'blk-lead-form': SYSTEM_LEAD_FORM_PLUGIN,
+      'blk-interactive-map': SYSTEM_INTERACTIVE_MAP_PLUGIN,
+      'blk-text-media-split': SYSTEM_TEXT_MEDIA_SPLIT_PLUGIN,
+    };
+    const matched = sectionPluginMap[blockId];
+    if (matched) {
+      const inserted = insertPluginOnActivePage(matched, insertIndex);
+      commitDoc(() => inserted.nextDoc);
+      setActivePage(inserted.targetPage);
+      setSelectedId(inserted.nodeId);
+      setSelectedFreeformElementId(null);
+    }
+  };
+
+  const handleApplyGlobalTokenColor = (swatch: ColorSwatch) => {
+    const isLight = swatch.hex === '#F4F4F5' || swatch.hex === '#C6B9A6';
+    commitDoc((prev) => ({
+      ...prev,
+      themeTokens: {
+        ...prev.themeTokens,
+        primaryAction: swatch.hex,
+        primaryActionText: isLight ? '#18181B' : '#FFFFFF',
+      },
+    }));
+    showToast(locale === 'ru' ? `Цвет ${swatch.name} применён` : `Applied ${swatch.name}`);
+  };
+
+  const handleUpdateThemeTokens = (patch: Partial<ThemeTokens>) => {
+    commitDoc((prev) => ({ ...prev, themeTokens: { ...prev.themeTokens, ...patch } }));
+  };
+
+  const handleApplyThemePreset = (presetId: ThemePresetId) => {
+    const preset = getThemePresetById(presetId);
+    commitDoc((prev) => applyThemePresetToDocument(prev, presetId));
+    showToast(
+      locale === 'ru'
+        ? `Дизайн-система «${preset.nameRu}» применена`
+        : `Applied "${preset.name}" design system`,
+    );
+  };
+
+  const handleApplyHeroImage = (imageUrl: string) => {
+    commitDoc((prev) => ({ ...prev, hero: { ...prev.hero, heroImageUrl: imageUrl } }));
+    setActivePage('home');
+    setSelectedId('page-hero');
+  };
+
+  const handleApplyLookbookImage = (imageUrl: string) => {
+    const existingLookbook = Object.values(doc.nodes).find(
+      (n) => n.pluginId === 'sys-lookbook-banner',
+    );
+    if (existingLookbook) {
+      commitDoc((prev) => ({
+        ...prev,
+        nodes: {
+          ...prev.nodes,
+          [existingLookbook.id]: {
+            ...prev.nodes[existingLookbook.id],
+            visible: true,
+            pluginProps: { ...(prev.nodes[existingLookbook.id].pluginProps ?? {}), imageUrl },
+          },
+        },
+      }));
+      setActivePage('home');
+      setSelectedId(existingLookbook.id);
+    } else {
+      const inserted = insertCustomPluginSection(doc, SYSTEM_LOOKBOOK_BANNER_PLUGIN);
+      commitDoc(() => ({
+        ...inserted.doc,
+        nodes: {
+          ...inserted.doc.nodes,
+          [inserted.nodeId]: {
+            ...inserted.doc.nodes[inserted.nodeId],
+            pluginProps: {
+              ...(inserted.doc.nodes[inserted.nodeId].pluginProps ?? {}),
+              imageUrl,
+            },
+          },
+        },
+      }));
+      setActivePage('home');
+      setSelectedId(inserted.nodeId);
+    }
+  };
+
+  const handleCopyCardStyle = (cardId: string) => {
+    const card = doc.cards[cardId];
+    if (!card) return;
+    setCopiedCardStyle(extractCardStyleSnapshot(card));
+    showToast(locale === 'ru' ? 'Стиль карточки скопирован' : 'Copied card style');
+  };
+
+  const handlePasteCardStyle = (cardId: string) => {
+    const card = doc.cards[cardId];
+    if (!card || !copiedCardStyle) return;
+    commitDoc((prev) => ({
+      ...prev,
+      cards: {
+        ...prev.cards,
+        [cardId]: applyCardStyleSnapshot(prev.cards[cardId], copiedCardStyle),
+      },
+    }));
+    showToast(locale === 'ru' ? 'Стиль карточки применён' : 'Pasted card style');
+  };
+
+  const handleSelectTemplate = async (mode: DigitalTemplateMode) => {
+    if (!storeInfo) return;
+    setTemplateSwitching(true);
+    try {
+      const res = await fetch('/builder/api/apply-template', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAuthHeaders(),
+        },
+        body: JSON.stringify({
+          slug: storeInfo.slug,
+          templateId: mode,
+          publishNow: true,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.error || `Failed to apply template (${res.status})`);
+      }
+
+      const nextDoc = migrateStoreDocument(data.doc);
+      const nextCatalog =
+        Array.isArray(data.catalog) && data.catalog.length > 0 ? data.catalog : catalog;
+      setTemplateId(mode);
+      setCatalog(nextCatalog);
+      setIsPlaceholderCatalog(
+        nextCatalog.length === 0 || nextCatalog.every((sku: ProductSku) => sku.isPlaceholder),
+      );
+      setHistory(createHistory(nextDoc));
+      const firstCard = nextDoc.nodes['page-grid']?.childrenIds[0];
+      setSelectedId(firstCard || 'page-grid');
+      setSelectedFreeformElementId(null);
+      setActivePage('home');
+      setWizardOpen(false);
+      if (!onboardingCompleted) {
+        setOnboardingCompleted(true);
+        setOnboardingTourActive(true);
+      }
+      showToast(
+        locale === 'ru'
+          ? `Шаблон «${mode}» применён поверх живого каталога`
+          : `Applied "${mode}" template`,
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to apply template');
+    } finally {
+      setTemplateSwitching(false);
+    }
+  };
+
+  const handleQuickAiCopy = async () => {
+    showToast(locale === 'ru' ? 'Улучшаем тексты и офферы...' : 'Upgrading copy & offers...');
+    try {
+      const response = await callUnifiedAi(
+        {
+          systemPrompt:
+            'You are a digital goods conversion copywriter. Return strictly JSON with keys: headline, subtitle, ctaLabel, buttonLabel.',
+          maxTokens: 600,
+          messages: [
+            {
+              role: 'user',
+              content: `Language: ${locale === 'ru' ? 'Russian' : 'English'}. Brand: ${doc.header.brandName}. Headline: "${doc.hero.headline}". Subtitle: "${doc.hero.subtitle}".`,
+            },
+          ],
+        },
+        byokConfig,
+        { allowServerFallback: true, storeSlug: storeInfo?.slug },
+      );
+      const parsed = (response.json ?? extractJsonFromText(response.text)) as
+        | { headline?: string; subtitle?: string; ctaLabel?: string; buttonLabel?: string }
+        | undefined;
+      if (parsed?.headline) {
+        commitDoc((prev) => {
+          const next = structuredClone(prev);
+          next.hero.headline = parsed.headline || next.hero.headline;
+          next.hero.subtitle = parsed.subtitle || next.hero.subtitle;
+          next.hero.ctaLabel = parsed.ctaLabel || next.hero.ctaLabel;
+          if (parsed.buttonLabel) {
+            for (const cid of Object.keys(next.cards)) {
+              next.cards[cid].buttonLabel = parsed.buttonLabel;
+            }
+          }
+          return next;
+        });
+        showToast(locale === 'ru' ? 'AI обновил тексты и CTA' : 'AI upgraded Hero & CTA copy');
+        return;
+      }
+      throw new Error('Invalid response');
+    } catch {
+      commitDoc((prev) => applyAiCopyUpgradeFallback(prev, locale));
+      showToast(locale === 'ru' ? 'Тексты и офферы улучшены' : 'Upgraded copy & offers');
+    }
+  };
+
+  const handleQuickAiPalette = async () => {
+    showToast(locale === 'ru' ? 'Подбираем гармоничную палитру...' : 'Harmonizing palette...');
+    try {
+      const response = await callUnifiedAi(
+        {
+          systemPrompt:
+            'Pick a theme preset ID from: "swiss-minimal", "dark-tech", "soft-luxury", "high-contrast-brutalism". Return JSON: {"themePresetId": "..."}.',
+          maxTokens: 200,
+          messages: [
+            {
+              role: 'user',
+              content: `Brand: ${doc.header.brandName}. Current: ${doc.themeTokens.themePresetId ?? 'swiss-minimal'}.`,
+            },
+          ],
+        },
+        byokConfig,
+        { allowServerFallback: true, storeSlug: storeInfo?.slug },
+      );
+      const parsed = (response.json ?? extractJsonFromText(response.text)) as
+        | { themePresetId?: ThemePresetId }
+        | undefined;
+      if (parsed?.themePresetId) {
+        handleApplyThemePreset(parsed.themePresetId);
+        return;
+      }
+      throw new Error('Invalid palette');
+    } catch {
+      commitDoc((prev) => applyAiPaletteHarmonizeFallback(prev));
+      showToast(locale === 'ru' ? 'Палитра обновлена' : 'Applied harmonized palette');
+    }
+  };
+
+  const handleQuickAiStyleBlock = async () => {
+    showToast(locale === 'ru' ? 'Собираем блок под ваш стиль...' : 'Generating style block...');
+    try {
+      const response = await callUnifiedAi(
+        {
+          systemPrompt:
+            'Return strictly JSON for a clean Store Engine React plugin: {"name": string, "description": string, "sourceCode": string}. sourceCode must export default function Block({ props }) using useThemeTokens() and Tailwind classes.',
+          maxTokens: 1600,
+          messages: [
+            {
+              role: 'user',
+              content: `Language: ${locale === 'ru' ? 'Russian' : 'English'}. Brand: ${doc.header.brandName}. Primary color: ${doc.themeTokens.primaryAction}.`,
+            },
+          ],
+        },
+        byokConfig,
+        { allowServerFallback: true, storeSlug: storeInfo?.slug },
+      );
+      const parsed = (response.json ?? extractJsonFromText(response.text)) as
+        | { name?: string; description?: string; sourceCode?: string }
+        | undefined;
+      if (parsed?.sourceCode && parsed.sourceCode.includes('export default')) {
+        handleInstallGeneratedPlugin(
+          {
+            id: `ai-style-block-${Date.now().toString(36)}`,
+            name: parsed.name || (locale === 'ru' ? 'AI Стиль-блок' : 'AI Style Block'),
+            version: '1.0.0',
+            author: 'AI Designer',
+            description: parsed.description || 'Generated style-matched section.',
+            category: 'Marketing',
+            targetKind: 'section',
+            basePluginId: null,
+            isSystem: false,
+            isPublic: false,
+            propsSchema: [],
+            sourceCode: parsed.sourceCode,
+          },
+          false,
+        );
+        return;
+      }
+      throw new Error('Invalid plugin');
+    } catch {
+      handleInstallGeneratedPlugin(generateStyleMatchedFallbackPlugin(doc, locale), false);
+    }
+  };
+
+  const handleAddCustomMedia = (asset: CustomMediaAsset) => {
+    setCustomMedia((prev) => [asset, ...prev]);
+    showToast(locale === 'ru' ? `${asset.name} добавлен` : `Added ${asset.name}`);
+  };
+
+  const handleApplyMediaToSelectedSku = (imageUrl: string) => {
+    const targetSkuId = doc.cards[selectedId]?.skuId ?? catalog[0]?.id;
+    if (!targetSkuId) return;
+    setCatalog((prev) =>
+      prev.map((sku) => (sku.id === targetSkuId ? { ...sku, customImageUrl: imageUrl } : sku)),
+    );
+    showToast(locale === 'ru' ? 'Обложка применена к товару' : 'Applied media to bound SKU');
+  };
+
+  const handleQuickOptimizeCard = (
+    cardId: string,
+    action: 'pin-top' | 'quick-buy' | 'enable-badge',
+  ) => {
+    if (action === 'pin-top') {
+      commitDoc((prev) => moveCardNode(prev, cardId, 'top'));
+      showToast(locale === 'ru' ? 'Карточка закреплена вверху' : 'Pinned card to top');
+      return;
+    }
+    if (action === 'quick-buy') {
+      commitDoc((prev) => ({
+        ...prev,
+        cards: {
+          ...prev.cards,
+          [cardId]: applySmartCardPreset(prev.cards[cardId], 'quick-order'),
+        },
+      }));
+      return;
+    }
+    commitDoc((prev) => ({
+      ...prev,
+      cards: {
+        ...prev.cards,
+        [cardId]: { ...prev.cards[cardId], showSaleBadge: true },
+      },
+    }));
+  };
+
+  const handleAddToCart = (sku: ProductSku, size?: string, variantId?: string) => {
+    const resolvedSize = size ?? sku.sizes[0] ?? 'License';
+    setCart((prev) => {
+      const existing = prev.find(
+        (i) =>
+          i.skuId === sku.id &&
+          i.size === resolvedSize &&
+          (i.variantId ?? '') === (variantId ?? ''),
+      );
+      if (existing) {
+        return prev.map((i) =>
+          i.skuId === sku.id &&
+          i.size === resolvedSize &&
+          (i.variantId ?? '') === (variantId ?? '')
+            ? { ...i, quantity: i.quantity + 1 }
+            : i,
+        );
+      }
+      return [...prev, { skuId: sku.id, variantId, size: resolvedSize, quantity: 1 }];
+    });
+    showToast(locale === 'ru' ? `Добавлено: ${sku.title}` : `Added ${sku.title}`);
+  };
+
+  const handleUpdateCartQty = (skuId: string, size: string, delta: number, variantId?: string) => {
+    setCart((prev) =>
+      prev
+        .map((i) =>
+          i.skuId === skuId && i.size === size && (i.variantId ?? '') === (variantId ?? '')
+            ? { ...i, quantity: i.quantity + delta }
+            : i,
+        )
+        .filter((i) => i.quantity > 0),
+    );
+  };
+
+  const handleRemoveCartItem = (skuId: string, size: string, variantId?: string) => {
+    setCart((prev) =>
+      prev.filter(
+        (i) =>
+          !(i.skuId === skuId && i.size === size && (i.variantId ?? '') === (variantId ?? '')),
+      ),
+    );
+  };
+
+  const handleLoadSnapshot = (id: string) => {
+    const snap = snapshots.find((s) => s.id === id);
+    if (!snap) return;
+    const migrated = syncGridCardsWithCatalog(migrateStoreDocument(structuredClone(snap.doc)), catalog);
+    commitDoc(() => migrated);
+    setActiveSnapshotId(id);
+  };
+
+  const handleSaveNewSnapshot = (name: string) => {
+    const newSnap: CampaignSnapshot = {
+      id: `snap-${Date.now().toString(36)}`,
+      name,
+      updatedAt: new Date().toISOString().slice(0, 10),
+      doc: structuredClone(doc),
+    };
+    setSnapshots((prev) => [newSnap, ...prev]);
+    setActiveSnapshotId(newSnap.id);
+    showToast(locale === 'ru' ? `Снимок «${name}» сохранён` : `Saved snapshot "${name}"`);
+  };
+
+  const handleImportCsvSkus = (imported: ProductSku[]) => {
+    setCatalog((prev) => {
+      const existingCodes = new Set(prev.map((s) => s.sku.toLowerCase()));
+      const fresh = imported.filter((s) => !existingCodes.has(s.sku.toLowerCase()));
+      return [...fresh, ...prev];
+    });
+    setIsPlaceholderCatalog(false);
+    showToast(`Imported ${imported.length} digital items`);
+  };
+
+  const handleApplyHeroSuggestion = (
+    heroSuggestion: AiMerchandisingAuditResult['heroSuggestion'],
+  ) => {
+    commitDoc((prev) => ({
+      ...prev,
+      hero: {
+        ...prev.hero,
+        headline: heroSuggestion.headline,
+        subtitle: heroSuggestion.subtitle,
+        ctaLabel: heroSuggestion.ctaLabel,
+      },
+    }));
+  };
+
+  const handleApplyCardRecommendation = (rec: AiAuditRecommendation) => {
+    commitDoc((prev) => {
+      let next = prev;
+      const existingCard = next.cards[rec.cardId];
+      if (existingCard) {
+        let updatedCard = applySmartCardPreset(existingCard, rec.recommendedPreset);
+        if (rec.enableBadge) updatedCard = { ...updatedCard, showSaleBadge: true };
+        if (rec.replacementSkuId) {
+          const replacement = catalog.find((s) => s.id === rec.replacementSkuId);
+          if (replacement) updatedCard = { ...updatedCard, skuId: replacement.id };
+        }
+        next = { ...next, cards: { ...next.cards, [rec.cardId]: updatedCard } };
+        if (rec.moveToTop) next = moveCardNode(next, rec.cardId, 'top');
+      }
+      return next;
+    });
+  };
+
+  const handleApplyAllAudit = (auditResult: AiMerchandisingAuditResult) => {
+    commitDoc((prev) => applyAiRecommendationsToDoc(prev, auditResult, catalog));
+    showToast(locale === 'ru' ? 'Оптимизации применены' : 'Applied AI optimizations');
+  };
+
+  const handleCreateSnapshotFromAi = (auditResult: AiMerchandisingAuditResult) => {
+    const optimizedDoc = applyAiRecommendationsToDoc(doc, auditResult, catalog);
+    const aiSnap: CampaignSnapshot = {
+      id: `snap-ai-${Date.now().toString(36)}`,
+      name: `AI · ${new Date().toTimeString().slice(0, 5)}`,
+      updatedAt: new Date().toISOString().slice(0, 10),
+      doc: optimizedDoc,
+    };
+    setSnapshots((prev) => [aiSnap, ...prev]);
+    setAbSnapshotAId(activeSnapshotId);
+    setAbSnapshotBId(aiSnap.id);
+    setSplitMode('ab');
+    setSplitView(true);
+    setActiveSnapshotId(aiSnap.id);
+    commitDoc(() => optimizedDoc);
+    setAiAuditOpen(false);
+  };
+
+  const handleUpdateWebhooks = (patch: Partial<WebhookConfig>) => {
+    commitDoc((prev) => ({ ...prev, webhooks: { ...prev.webhooks, ...patch } }));
+  };
+
+  const handleOpenPluginIde = (pluginId: string, targetNodeId?: string) => {
+    setIdeState({ pluginId, targetNodeId });
+    setBottomDockTab('ide');
+    setBottomDockOpen(true);
+  };
+
+  const handleCreateNewPlugin = () => {
+    const blank = createBlankPluginTemplate(storeInfo?.name || 'Creator', storeInfo?.ownerId);
+    setUserPlugins((prev) => [blank, ...prev]);
+    const inserted = insertCustomPluginSection(doc, blank);
+    commitDoc(() => inserted.doc);
+    setActivePage('home');
+    setSelectedId(inserted.nodeId);
+    setIdeState({ pluginId: blank.id, targetNodeId: inserted.nodeId });
+    setBottomDockTab('ide');
+    setBottomDockOpen(true);
+  };
+
+  const handleForkPlugin = (pluginOrId: StorePlugin | string, targetNodeId?: string) => {
+    const source = typeof pluginOrId === 'string' ? pluginRegistry[pluginOrId] : pluginOrId;
+    if (!source) return;
+    const forked = forkPlugin(source, storeInfo?.name || 'Creator', storeInfo?.ownerId);
+    setUserPlugins((prev) => [forked, ...prev]);
+    const resolvedTarget =
+      targetNodeId || (doc.nodes[selectedId]?.pluginId === source.id ? selectedId : undefined);
+    if (resolvedTarget && doc.cards[resolvedTarget]) {
+      commitDoc((prev) => bindPluginToCardNode(prev, resolvedTarget, forked));
+      setSelectedId(resolvedTarget);
+    } else if (resolvedTarget && doc.nodes[resolvedTarget]) {
+      commitDoc((prev) => ({
+        ...prev,
+        nodes: {
+          ...prev.nodes,
+          [resolvedTarget]: {
+            ...prev.nodes[resolvedTarget],
+            pluginId: forked.id,
+            pluginProps: {
+              ...extractDefaultPropsFromSchema(forked.propsSchema),
+              ...(prev.nodes[resolvedTarget].pluginProps ?? {}),
+            },
+          },
+        },
+      }));
+      setSelectedId(resolvedTarget);
+    }
+    setIdeState({ pluginId: forked.id, targetNodeId: resolvedTarget });
+    setBottomDockTab('ide');
+    setBottomDockOpen(true);
+  };
+
+  const handleUpdateSku = (skuId: string, patch: Partial<ProductSku>) => {
+    setCatalog((prev) => prev.map((sku) => (sku.id === skuId ? { ...sku, ...patch } : sku)));
+  };
+
+  const handleAddSku = () => {
+    const idx = catalog.length + 1;
+    const newSku: ProductSku = {
+      id: `sku-digital-${Date.now().toString(36)}`,
+      sku: `DIG-${String(idx).padStart(3, '0')}`,
+      title: locale === 'ru' ? `Цифровой товар ${idx}` : `Digital Product ${idx}`,
+      category: 'Software',
+      price: 29,
+      stock: 999,
+      badge: 'Instant Delivery',
+      artworkId: 'digital-saas',
+      sizes: ['License'],
+      deliveryType: 'INSTANT_FILE',
+      version: '1.0.0',
+      analytics: { views: 100, addToCartRate: 12.0, revenue: 0 },
+    };
+    setCatalog((prev) => [newSku, ...prev]);
+  };
+
+  const handleDuplicateSku = (skuId: string) => {
+    const src = catalog.find((s) => s.id === skuId);
+    if (!src) return;
+    setCatalog((prev) => [
+      {
+        ...structuredClone(src),
+        id: `sku-copy-${Date.now().toString(36)}`,
+        sku: `${src.sku}-COPY`,
+        title: `${src.title} Copy`,
+      },
+      ...prev,
+    ]);
+  };
+
+  const handleDeleteSku = (skuId: string) => {
+    if (catalog.length <= 1) return;
+    setCatalog((prev) => prev.filter((s) => s.id !== skuId));
+  };
+
+  const handleAddRule = (preset?: Omit<StoreAutomationRule, 'id'>) => {
+    const newRule: StoreAutomationRule = preset
+      ? { ...preset, id: `rule-${Date.now().toString(36)}` }
+      : {
+          id: `rule-${Date.now().toString(36)}`,
+          name: locale === 'ru' ? 'Новое правило триггера' : 'New Store Rule',
+          enabled: true,
+          trigger: 'onCartTotalChanged',
+          operator: 'gt',
+          thresholdValue: '100',
+          action: 'showPromoTicker',
+          actionPayload: 'INSTANT DIGITAL DELIVERY · PROMO DIGITAL15',
+        };
+    commitDoc((prev) => ({
+      ...prev,
+      automationRules: [newRule, ...(prev.automationRules ?? [])],
+    }));
+  };
+
+  const handleUpdateRule = (ruleId: string, patch: Partial<StoreAutomationRule>) => {
+    commitDoc((prev) => ({
+      ...prev,
+      automationRules: (prev.automationRules ?? []).map((r) =>
+        r.id === ruleId ? { ...r, ...patch } : r,
+      ),
+    }));
+  };
+
+  const handleDeleteRule = (ruleId: string) => {
+    commitDoc((prev) => ({
+      ...prev,
+      automationRules: (prev.automationRules ?? []).filter((r) => r.id !== ruleId),
+    }));
+  };
+
+  const handleSavePlugin = (updated: StorePlugin) => {
+    circuitBreakerRef.current.resetPlugin(updated.id);
+    const cleanUpdated: StorePlugin = { ...updated, reviewStatus: 'ok', manualReviewReason: undefined };
+    setUserPlugins((prev) => {
+      const exists = prev.some((p) => p.id === cleanUpdated.id);
+      return exists ? prev.map((p) => (p.id === cleanUpdated.id ? cleanUpdated : p)) : [cleanUpdated, ...prev];
+    });
+    commitDoc((prev) => {
+      let changed = false;
+      const nextNodes = { ...prev.nodes };
+      const defaults = extractDefaultPropsFromSchema(cleanUpdated.propsSchema);
+      for (const [nid, node] of Object.entries(nextNodes)) {
+        if (node.pluginId === cleanUpdated.id) {
+          changed = true;
+          nextNodes[nid] = {
+            ...node,
+            pluginProps: { ...defaults, ...(node.pluginProps ?? {}) },
+          };
+        }
+      }
+      return changed ? { ...prev, nodes: nextNodes } : prev;
+    });
+    showToast(locale === 'ru' ? `Плагин «${cleanUpdated.name}» сохранён` : `Saved "${cleanUpdated.name}"`);
+  };
+
+  const handleInstallMarketplacePlugin = (
+    plugin: StorePlugin,
+    insertIndex?: number,
+    targetCardId?: string,
+  ) => {
+    setUserPlugins((prev) => (prev.some((p) => p.id === plugin.id) ? prev : [{ ...plugin }, ...prev]));
+    if (plugin.targetKind === 'card') {
+      const cardTarget = targetCardId || (doc.cards[selectedId] ? selectedId : undefined);
+      if (cardTarget) {
+        commitDoc((prev) => bindPluginToCardNode(prev, cardTarget, plugin));
+        setActivePage('home');
+        setSelectedId(cardTarget);
+      } else {
+        const res = addCardFromSku(doc, catalog[0], 'marketplace');
+        commitDoc(() => bindPluginToCardNode(res.doc, res.newCardId, plugin));
+        setActivePage('home');
+        setSelectedId(res.newCardId);
+      }
+      return;
+    }
+    const inserted = insertPluginOnActivePage(plugin, insertIndex);
+    commitDoc(() => inserted.nextDoc);
+    setActivePage(inserted.targetPage);
+    setSelectedId(inserted.nodeId);
+    setSelectedFreeformElementId(null);
+  };
+
+  const handleDropPluginAtSectionIndex = (pluginId: string, insertIndex: number) => {
+    const plugin = pluginRegistry[pluginId];
+    if (plugin) handleInstallMarketplacePlugin(plugin, insertIndex);
+  };
+
+  const handleDropPluginAtCard = (pluginId: string, targetCardId: string) => {
+    const plugin = pluginRegistry[pluginId];
+    if (plugin) handleInstallMarketplacePlugin(plugin, undefined, targetCardId);
+  };
+
+  const handleUpgradeNodePlugin = (nodeId: string, latestPlugin: StorePlugin) => {
+    setUserPlugins((prev) =>
+      prev.some((p) => p.id === latestPlugin.id)
+        ? prev.map((p) => (p.id === latestPlugin.id ? { ...latestPlugin } : p))
+        : [{ ...latestPlugin }, ...prev],
+    );
+    commitDoc((prev) => {
+      const node = prev.nodes[nodeId];
+      if (!node) return prev;
+      return {
+        ...prev,
+        nodes: {
+          ...prev.nodes,
+          [nodeId]: {
+            ...node,
+            pluginId: latestPlugin.id,
+            pluginProps: {
+              ...extractDefaultPropsFromSchema(latestPlugin.propsSchema),
+              ...(node.pluginProps ?? {}),
+            },
+          },
+        },
+      };
+    });
+  };
+
+  const handleInstallGeneratedPlugin = (plugin: StorePlugin, openIde = false) => {
+    setUserPlugins((prev) =>
+      prev.some((p) => p.id === plugin.id)
+        ? prev.map((p) => (p.id === plugin.id ? plugin : p))
+        : [plugin, ...prev],
+    );
+    const alreadyMountedNode = Object.values(doc.nodes).find((n) => n.pluginId === plugin.id);
+    if (alreadyMountedNode) {
+      handleSavePlugin(plugin);
+      setSelectedId(alreadyMountedNode.id);
+    } else if (plugin.targetKind === 'card') {
+      const targetCard = doc.cards[selectedId] ? selectedId : doc.nodes['page-grid']?.childrenIds[0];
+      if (targetCard) {
+        commitDoc((prev) => bindPluginToCardNode(prev, targetCard, plugin));
+        setActivePage('home');
+        setSelectedId(targetCard);
+      }
+    } else {
+      const inserted = insertCustomPluginSection(doc, plugin);
+      commitDoc(() => inserted.doc);
+      setActivePage('home');
+      setSelectedId(inserted.nodeId);
+    }
+    if (openIde) {
+      setIdeState({ pluginId: plugin.id });
+      setBottomDockTab('ide');
+      setBottomDockOpen(true);
+    }
+  };
+
+  const handleApplyCroOptimization = (proposal: RsiAutoOptimizeProposal) => {
+    handleApplyAllAudit(proposal.auditResult);
+  };
+
+  const handleSnapshotCroOptimization = (proposal: RsiAutoOptimizeProposal) => {
+    handleCreateSnapshotFromAi(proposal.auditResult);
+  };
+
+  const handleResetWorkspace = () => {
+    if (!storeInfo) return;
+    const fresh = buildInitialStoreDoc(templateId, storeInfo, catalog);
+    if (storeInfo.slug) {
+      try {
+        localStorage.removeItem(getWorkspaceStorageKey(storeInfo.slug));
+      } catch {
+        // ignore storage errors
+      }
+    }
+    setUserPlugins([]);
+    setIdeState(null);
+    setHistory(createHistory(fresh));
+    const firstCard = fresh.nodes['page-grid']?.childrenIds[0];
+    setSelectedId(firstCard || 'page-grid');
+    setActivePage('home');
+    setBreakpoint('desktop');
+    setSplitView(false);
+    setCanvasMode('design');
+    setZoom(1);
+    showToast(locale === 'ru' ? 'Витрина сброшена к шаблону' : 'Reset storefront to template');
+  };
+
+  const handleExportJson = () => {
+    const blob = new Blob([JSON.stringify(doc, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${storeInfo?.slug || 'storefront'}-schema.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  if (bootstrapLoading) {
+    return (
+      <div className="h-screen w-screen bg-[#0E1014] text-zinc-100 flex flex-col items-center justify-center gap-3">
+        <Loader2 className="w-7 h-7 text-blue-400 animate-spin" />
+        <div className="text-sm font-medium text-zinc-300">
+          Loading ZenxusBay Store Engine 2.0...
+        </div>
+      </div>
+    );
+  }
+
+  if (bootstrapError || !storeInfo) {
+    const isAuthError = bootstrapError?.status === 401 || bootstrapError?.status === 403;
+    return (
+      <div className="h-screen w-screen bg-[#0E1014] text-zinc-100 flex items-center justify-center p-4">
+        <div className="max-w-md w-full bg-[#161920] border border-white/12 rounded-2xl p-6 space-y-4 shadow-2xl">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center shrink-0">
+              {isAuthError ? (
+                <Lock className="w-5 h-5 text-rose-400" />
+              ) : (
+                <AlertCircle className="w-5 h-5 text-amber-400" />
+              )}
+            </div>
+            <div>
+              <h1 className="text-sm font-bold text-white">
+                {isAuthError ? 'Storefront Access Required' : 'Storefront Unavailable'}
+              </h1>
+              <p className="text-xs text-zinc-400 mt-0.5">
+                {bootstrapError?.message || 'Unable to load store configuration.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 pt-2">
+            <a
+              href="/vendor?tab=builder"
+              className="px-3.5 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-semibold text-zinc-100 inline-flex items-center gap-1.5"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Vendor Dashboard</span>
+            </a>
+            {isAuthError && (
+              <a
+                href="/?auth=1"
+                className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white"
+              >
+                Sign In to ZenxusBay
+              </a>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const selectedCard = doc.cards[selectedId];
+  const effectiveViewportDoc = canvasMode === 'preview' ? previewEvalResult.effectiveDoc : doc;
+  const activeIdePlugin = ideState ? pluginRegistry[ideState.pluginId] ?? null : null;
+  const leftWidthClass = workspaceLayout === 'plugin-dev' ? 'w-[228px]' : 'w-[252px]';
+  const rightWidthClass = workspaceLayout === 'plugin-dev' ? 'w-[236px]' : 'w-[288px]';
+  const liveProductCount = isPlaceholderCatalog ? 0 : catalog.length;
+
+  return (
+    <div className="h-screen w-screen flex flex-col bg-[#0E1014] text-zinc-100 overflow-hidden">
+      <TopBar
+        storeSlug={storeInfo.slug}
+        breakpoint={breakpoint}
+        onBreakpointChange={setBreakpoint}
+        splitView={splitView}
+        splitMode={splitMode}
+        onToggleSplitView={() => setSplitView((v) => !v)}
+        onSplitModeChange={(mode) => {
+          setSplitMode(mode);
+          if (!splitView) setSplitView(true);
+        }}
+        canvasMode={canvasMode}
+        onCanvasModeChange={(m) => {
+          setCanvasMode(m);
+          if (m !== 'preview') setCartOpen(false);
+        }}
+        complexity={complexity}
+        onComplexityChange={handleComplexityChange}
+        locale={locale}
+        onLocaleChange={setLocale}
+        syncStatus={syncStatus}
+        showGuides={showGuides}
+        onToggleGuides={() => setShowGuides((v) => !v)}
+        canUndo={history.past.length > 0}
+        canRedo={history.future.length > 0}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
+        onResetWorkspace={handleResetWorkspace}
+        onExportJson={handleExportJson}
+        onOpenPublish={() => setPublishOpen(true)}
+        onShowShortcuts={() => setShortcutsOpen(true)}
+        onOpenAiAudit={() => setAiAuditOpen(true)}
+        onOpenCsvImport={() => setCsvImportOpen(true)}
+        snapshots={snapshots}
+        activeSnapshotId={activeSnapshotId}
+        onLoadSnapshot={handleLoadSnapshot}
+        onSaveNewSnapshot={handleSaveNewSnapshot}
+        workspaceLayout={workspaceLayout}
+        onWorkspaceLayoutChange={handleWorkspaceLayoutChange}
+        leftSidebarCollapsed={leftSidebarCollapsed}
+        rightSidebarCollapsed={rightSidebarCollapsed}
+        bottomDockOpen={bottomDockOpen}
+        onToggleLeftSidebar={() => setLeftSidebarCollapsed((v) => !v)}
+        onToggleRightSidebar={() => setRightSidebarCollapsed((v) => !v)}
+        onToggleBottomDock={() => setBottomDockOpen((v) => !v)}
+        onOpenContentDrawer={() => setContentDrawerOpen(true)}
+        onOpenByokSettings={() => setAiSettingsOpen(true)}
+        onOpenNewProject={() => setWizardOpen(true)}
+        onQuickAiCopy={() => void handleQuickAiCopy()}
+        onQuickAiPalette={() => void handleQuickAiPalette()}
+        onQuickAiStyleBlock={() => void handleQuickAiStyleBlock()}
+        hasByokKey={Boolean(byokConfig.apiKey.trim())}
+        pages={doc.pages}
+        activePage={activePage}
+        onPageChange={handlePageChange}
+      />
+
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        {!leftSidebarCollapsed && (
+          <aside className={`${leftWidthClass} border-r border-white/[0.08] flex flex-col shrink-0 min-h-0 bg-[#161920]`}>
+            <HierarchyPanel
+              doc={doc}
+              selectedId={selectedId}
+              activePage={activePage}
+              complexity={complexity}
+              locale={locale}
+              onSelect={handleSelectNode}
+              onPageChange={handlePageChange}
+              onCreatePage={handleCreatePage}
+              onDeletePage={handleDeletePage}
+              onToggleVisibility={(id) => commitDoc((prev) => toggleNodeVisibility(prev, id))}
+              onToggleLock={(id) => commitDoc((prev) => toggleNodeLock(prev, id))}
+              onAddQuickCard={() => handleInsertSkuCard(catalog[0])}
+              onReorderSection={handleReorderSection}
+            />
+            <AssetsPanel
+              catalog={catalog}
+              selectedCardSkuId={selectedCard?.skuId}
+              themeTokens={doc.themeTokens}
+              customMedia={customMedia}
+              complexity={complexity}
+              locale={locale}
+              userPlugins={userPlugins}
+              marketplacePlugins={marketplacePlugins}
+              onInsertSkuCard={(sku) => handleInsertSkuCard(sku)}
+              onBindSkuToSelected={handleBindSkuToSelected}
+              onApplyBlockTemplate={handleApplyBlockTemplate}
+              onApplyGlobalTokenColor={handleApplyGlobalTokenColor}
+              onUpdateThemeTokens={handleUpdateThemeTokens}
+              onAddCustomMedia={handleAddCustomMedia}
+              onApplyMediaToSelectedSku={handleApplyMediaToSelectedSku}
+              onOpenCsvImport={() => setCsvImportOpen(true)}
+              onHoverToken={setHoveredTokenType}
+              onCreateNewPlugin={handleCreateNewPlugin}
+              onOpenPluginIde={(pluginId) => handleOpenPluginIde(pluginId)}
+              onInstallMarketplacePlugin={(p) => handleInstallMarketplacePlugin(p)}
+              onInsertPluginBlock={(p) => handleInstallMarketplacePlugin(p)}
+              onOpenDataTable={() => {
+                setBottomDockTab('data-table');
+                setBottomDockOpen(true);
+              }}
+              onApplyHeroImage={handleApplyHeroImage}
+              onApplyLookbookImage={handleApplyLookbookImage}
+              onApplyThemePreset={handleApplyThemePreset}
+              onInsertIconToFreeform={handleInsertIconToFreeform}
+            />
+          </aside>
+        )}
+
+        <StorefrontViewport
+          doc={effectiveViewportDoc}
+          catalog={catalog}
+          selectedId={selectedId}
+          selectedFreeformElementId={selectedFreeformElementId}
+          breakpoint={breakpoint}
+          splitView={splitView}
+          splitMode={splitMode}
+          snapshots={snapshots}
+          abSnapshotAId={abSnapshotAId}
+          abSnapshotBId={abSnapshotBId}
+          activePage={activePage}
+          pdpSkuId={pdpSkuId}
+          complexity={complexity}
+          locale={locale}
+          hoveredTokenType={hoveredTokenType}
+          canvasMode={canvasMode}
+          activeInspectorState={activeInspectorState}
+          zoom={zoom}
+          showGuides={showGuides}
+          canUndo={history.past.length > 0}
+          canRedo={history.future.length > 0}
+          cart={cart}
+          wishlist={wishlist}
+          cartOpen={cartOpen}
+          pluginRegistry={pluginRegistry}
+          highlightedSectionIds={
+            canvasMode === 'preview' ? previewEvalResult.highlightedSectionIds : []
+          }
+          appliedPromo={appliedPromo}
+          copiedCardStyle={copiedCardStyle}
+          onCopyCardStyle={handleCopyCardStyle}
+          onPasteCardStyle={handlePasteCardStyle}
+          onApplyPromo={(code) => setAppliedPromo(code)}
+          onSelect={handleSelectNode}
+          onSelectFreeformElement={setSelectedFreeformElementId}
+          onPageChange={handlePageChange}
+          onSelectPdpSku={(skuId) => {
+            setPdpSkuId(skuId);
+            setActivePage('pdp');
+            if (canvasMode !== 'preview') setSelectedId('pdp-template');
+          }}
+          onAbSnapshotAChange={setAbSnapshotAId}
+          onAbSnapshotBChange={setAbSnapshotBId}
+          onUpdateDoc={commitDoc}
+          onDuplicateCard={handleDuplicateCard}
+          onHideNode={(id) => {
+            commitDoc((prev) => toggleNodeVisibility(prev, id));
+            setSelectedId('page-grid');
+          }}
+          onMoveCard={handleMoveCard}
+          onReorderCards={handleReorderCards}
+          onReorderSection={handleReorderSection}
+          onMoveSection={handleMoveSection}
+          onDropBlockAtSectionIndex={handleDropBlockAtSectionIndex}
+          onDropPluginAtSectionIndex={handleDropPluginAtSectionIndex}
+          onDropPluginAtCard={handleDropPluginAtCard}
+          onOpenPluginIde={handleOpenPluginIde}
+          onForkPlugin={handleForkPlugin}
+          onDropSkuAtCard={handleDropSkuAtCard}
+          onSwapCardSku={handleSwapCardSku}
+          onQuickOptimizeCard={handleQuickOptimizeCard}
+          onDeleteCard={handleDeleteCard}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          onZoomChange={setZoom}
+          onToggleGuides={() => setShowGuides((v) => !v)}
+          onAddToCart={handleAddToCart}
+          onToggleWishlist={handleToggleWishlist}
+          onUpdateCartQty={handleUpdateCartQty}
+          onRemoveCartItem={handleRemoveCartItem}
+          onSetCartOpen={setCartOpen}
+          onClearCart={() => setCart([])}
+        />
+
+        {!rightSidebarCollapsed && (
+          <InspectorPanel
+            doc={doc}
+            catalog={catalog}
+            selectedId={selectedId}
+            selectedFreeformElementId={selectedFreeformElementId}
+            breakpoint={breakpoint}
+            complexity={complexity}
+            locale={locale}
+            activeState={activeInspectorState}
+            pluginRegistry={pluginRegistry}
+            marketplaceMap={marketplaceMap}
+            widthClass={rightWidthClass}
+            onActiveStateChange={setActiveInspectorState}
+            onSelect={handleSelectNode}
+            onSelectFreeformElement={setSelectedFreeformElementId}
+            onUpdateDoc={commitDoc}
+            onOpenPluginIde={handleOpenPluginIde}
+            onForkNodePlugin={(pid, nid) => handleForkPlugin(pid, nid)}
+            onUpgradeNodePlugin={handleUpgradeNodePlugin}
+          />
+        )}
+      </div>
+
+      <BottomDockPanel
+        open={bottomDockOpen}
+        activeTab={bottomDockTab}
+        height={bottomDockHeight}
+        locale={locale}
+        complexity={complexity}
+        activePlugin={activeIdePlugin}
+        availablePlugins={Object.values(pluginRegistry)}
+        ideFullscreen={ideFullscreen}
+        onToggleOpen={() => setBottomDockOpen((v) => !v)}
+        onSelectTab={(tab) => setBottomDockTab(tab)}
+        onHeightChange={setBottomDockHeight}
+        onToggleIdeFullscreen={() => setIdeFullscreen((v) => !v)}
+        onOpenPluginIde={(pluginId) => handleOpenPluginIde(pluginId)}
+        onCreateNewPlugin={handleCreateNewPlugin}
+        onCloseIdePlugin={() => {
+          setIdeFullscreen(false);
+          setIdeState(null);
+        }}
+        onSavePlugin={handleSavePlugin}
+        onForkPlugin={(source) => handleForkPlugin(source, ideState?.targetNodeId)}
+        catalog={catalog}
+        isPlaceholderCatalog={isPlaceholderCatalog}
+        onUpdateSku={handleUpdateSku}
+        onAddSku={handleAddSku}
+        onDuplicateSku={handleDuplicateSku}
+        onDeleteSku={handleDeleteSku}
+        onOpenCsvImport={() => setCsvImportOpen(true)}
+        automationRules={doc.automationRules ?? []}
+        triggeredRuleIds={previewEvalResult.triggeredRuleIds}
+        onAddRule={handleAddRule}
+        onUpdateRule={handleUpdateRule}
+        onDeleteRule={handleDeleteRule}
+        doc={doc}
+        byokConfig={byokConfig}
+        rsiMemory={rsiMemory}
+        userPlugins={userPlugins}
+        onUpdateRsiMemory={setRsiMemory}
+        onInstallGeneratedPlugin={handleInstallGeneratedPlugin}
+        onApplyCroOptimization={handleApplyCroOptimization}
+        onSnapshotCroOptimization={handleSnapshotCroOptimization}
+        onOpenByokSettings={() => setAiSettingsOpen(true)}
+        onQuickAiCopy={handleQuickAiCopy}
+        onQuickAiPalette={handleQuickAiPalette}
+        onQuickAiStyleBlock={handleQuickAiStyleBlock}
+      />
+
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-14 right-4 bg-[#1B2029] border border-white/15 text-zinc-100 px-3 py-1.5 rounded-md shadow-xl text-xs font-medium z-40"
+        >
+          {toast}
+        </div>
+      )}
+
+      <ContentDrawerModal
+        open={contentDrawerOpen}
+        locale={locale}
+        catalog={catalog}
+        customMedia={customMedia}
+        userPlugins={userPlugins}
+        marketplacePlugins={marketplacePlugins}
+        onClose={() => setContentDrawerOpen(false)}
+        onInsertSkuCard={handleInsertSkuCard}
+        onInstallPlugin={(plugin) => handleInstallMarketplacePlugin(plugin)}
+        onOpenPluginIde={(pluginId) => handleOpenPluginIde(pluginId)}
+        onOpenDataTable={() => {
+          setBottomDockTab('data-table');
+          setBottomDockOpen(true);
+        }}
+        onApplyMediaToSelectedSku={handleApplyMediaToSelectedSku}
+      />
+
+      <NewStoreWizardModal
+        open={wizardOpen}
+        locale={locale}
+        currentTemplateId={templateId}
+        switching={templateSwitching}
+        liveProductCount={liveProductCount}
+        onSelectTemplate={(mode) => void handleSelectTemplate(mode)}
+        onClose={() => {
+          const shouldShowTour = !onboardingCompleted;
+          setOnboardingCompleted(true);
+          setWizardOpen(false);
+          if (shouldShowTour) setOnboardingTourActive(true);
+        }}
+      />
+
+      <OnboardingTour
+        open={onboardingTourActive}
+        locale={locale}
+        onFinish={() => setOnboardingTourActive(false)}
+      />
+
+      {publishOpen && (
+        <PublishModal
+          doc={doc}
+          catalog={catalog}
+          locale={locale}
+          pluginRegistry={pluginRegistry}
+          storeSlug={storeInfo.slug}
+          templateId={templateId}
+          onPublished={() => {
+            showToast(locale === 'ru' ? 'Витрина опубликована в D1' : 'Storefront published');
+          }}
+          onUpdateWebhooks={handleUpdateWebhooks}
+          onUpdateOgMeta={(patch) => commitDoc((prev) => ({ ...prev, ...patch }))}
+          onUpdateCustomDomain={(customDomain) =>
+            commitDoc((prev) => ({ ...prev, customDomain }))
+          }
+          onClose={() => setPublishOpen(false)}
+        />
+      )}
+
+      {aiAuditOpen && (
+        <AiAuditModal
+          doc={doc}
+          catalog={catalog}
+          locale={locale}
+          byokConfig={byokConfig}
+          onOpenAiSettings={() => {
+            setAiAuditOpen(false);
+            setAiSettingsOpen(true);
+          }}
+          onClose={() => setAiAuditOpen(false)}
+          onApplyHeroSuggestion={handleApplyHeroSuggestion}
+          onApplyCardRecommendation={handleApplyCardRecommendation}
+          onApplyAll={handleApplyAllAudit}
+          onCreateSnapshotFromAi={handleCreateSnapshotFromAi}
+        />
+      )}
+
+      {aiSettingsOpen && (
+        <AiProviderSettingsModal
+          config={byokConfig}
+          locale={locale}
+          onChangeConfig={setByokConfig}
+          onClose={() => setAiSettingsOpen(false)}
+        />
+      )}
+
+      {csvImportOpen && (
+        <CsvImportModal
+          locale={locale}
+          onImport={handleImportCsvSkus}
+          onClose={() => setCsvImportOpen(false)}
+        />
+      )}
+
+      {shortcutsOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={tr(locale, 'shortcuts')}
+          onClick={() => setShortcutsOpen(false)}
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm bg-[#161920] border border-white/12 rounded-xl shadow-2xl overflow-hidden"
+          >
+            <div className="px-4 py-3 border-b border-white/[0.08] flex items-center justify-between">
+              <h2 className="text-xs font-semibold text-white">{tr(locale, 'shortcuts')}</h2>
+              <button
+                type="button"
+                aria-label="Close shortcuts"
+                onClick={() => setShortcutsOpen(false)}
+                className="p-1 rounded text-zinc-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-2 text-xs">
+              {(locale === 'ru'
+                ? [
+                    ['Контент-дравер', 'Ctrl+Space'],
+                    ['Лог событий', 'Ctrl+~'],
+                    ['Левая панель', 'Ctrl+B'],
+                    ['Инспектор', 'Ctrl+I'],
+                    ['Чистый холст', 'Ctrl+Shift+F'],
+                    ['Отменить правку', '⌘Z / Ctrl+Z'],
+                    ['Повторить правку', '⇧⌘Z / Ctrl+Shift+Z'],
+                    ['Дублировать карточку', '⌘D / Ctrl+D'],
+                    ['Удалить карточку', 'Del / Backspace'],
+                    ['Править текст на холсте', 'Двойной клик'],
+                  ]
+                : [
+                    ['Content Drawer', 'Ctrl+Space'],
+                    ['Output Log Dock', 'Ctrl+~'],
+                    ['Toggle Left Panel', 'Ctrl+B'],
+                    ['Toggle Inspector', 'Ctrl+I'],
+                    ['Clean Canvas Mode', 'Ctrl+Shift+F'],
+                    ['Undo last edit', '⌘Z / Ctrl+Z'],
+                    ['Redo edit', '⇧⌘Z / Ctrl+Shift+Z'],
+                    ['Duplicate card', '⌘D / Ctrl+D'],
+                    ['Delete card', 'Del / Backspace'],
+                    ['Edit text inline', 'Double Click'],
+                  ]
+              ).map(([label, key]) => (
+                <div key={label} className="flex items-center justify-between">
+                  <span className="text-zinc-300">{label}</span>
+                  <kbd className="px-2 py-0.5 rounded bg-[#0D0F13] border border-white/10 font-mono text-[11px] text-zinc-200">
+                    {key}
+                  </kbd>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,5 +1,4 @@
 import React, { useState, useEffect } from 'react';
-import { useNavigate } from 'react-router';
 import {
   X,
   Store,
@@ -12,24 +11,27 @@ import {
   ArrowRight,
   ArrowLeft,
   Loader2,
+  ExternalLink,
+  Wand2,
+  FilePlus2,
 } from 'lucide-react';
 import { useMarketplace } from '../context/MarketplaceContext';
 import {
-  STORE_TEMPLATE_PRESETS,
+  DIGITAL_TEMPLATES,
+  mapDigitalTemplateToLegacy,
   slugifyStoreName,
   isValidStoreSlug,
   isValidCryptoWallet,
   MARKETPLACE_DOMAIN,
 } from '../utils/storefrontLogic';
-import type { PaymentGatewayId, StoreTemplateId } from '../types/marketplace';
+import type { DigitalTemplateMode, PaymentGatewayId } from '../types/marketplace';
 import { API_BASE } from '../utils/apiBase';
 import { AuthCard } from './AuthCard';
 import { useModalDismiss } from '../utils/useModalDismiss';
 
-const ACCENT_SWATCHES = ['#0EA5E9', '#06B6D4', '#10B981', '#8B5CF6', '#F59E0B', '#EC4899'];
+const ACCENT_SWATCHES = ['#3B82F6', '#18181B', '#FF3E00', '#2563EB', '#78350F', '#10B981'];
 
 export const CreateStoreModal: React.FC = () => {
-  const navigate = useNavigate();
   const {
     user,
     authToken,
@@ -49,26 +51,28 @@ export const CreateStoreModal: React.FC = () => {
     reason?: string;
   }>({ checking: false, available: null });
 
-  const [template, setTemplate] = useState<StoreTemplateId>('featured_hero');
-  const [accentColor, setAccentColor] = useState('#0EA5E9');
+  const [templateId, setTemplateId] = useState<DigitalTemplateMode>('dev-saas');
+  const [accentColor, setAccentColor] = useState('#3B82F6');
 
   const [gateway, setGateway] = useState<PaymentGatewayId>('nowpayments');
   const [walletAddress, setWalletAddress] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isLaunching, setIsLaunching] = useState(false);
+  const [launchedSlug, setLaunchedSlug] = useState<string | null>(null);
 
   const dismissHandlers = useModalDismiss(isCreateStoreOpen, () => setIsCreateStoreOpen(false));
 
   useEffect(() => {
     if (isCreateStoreOpen) {
       setErrorMsg(null);
+      setLaunchedSlug(null);
       setStep(1);
       if (vendorStore) {
         setName(vendorStore.name);
         setSlug(vendorStore.slug);
         setSlugTouched(true);
-        setTemplate(vendorStore.themeConfig.template);
+        setTemplateId(vendorStore.themeConfig.templateId || 'dev-saas');
         setAccentColor(vendorStore.themeConfig.accentColor);
         setGateway(vendorStore.paymentConfig.gateway);
         setWalletAddress(vendorStore.paymentConfig.walletAddress);
@@ -76,8 +80,8 @@ export const CreateStoreModal: React.FC = () => {
         setName('');
         setSlug('');
         setSlugTouched(false);
-        setTemplate('featured_hero');
-        setAccentColor('#0EA5E9');
+        setTemplateId('dev-saas');
+        setAccentColor('#3B82F6');
         setGateway('nowpayments');
         setWalletAddress('');
         setApiKey('');
@@ -162,11 +166,13 @@ export const CreateStoreModal: React.FC = () => {
       return;
     }
 
+    const cleanSlug = slug.trim().toLowerCase();
     setIsLaunching(true);
     const res = await createStore({
       name: name.trim(),
-      slug: slug.trim().toLowerCase(),
-      template,
+      slug: cleanSlug,
+      template: mapDigitalTemplateToLegacy(templateId),
+      templateId,
       accentColor,
       walletAddress: w || undefined,
       gateway,
@@ -179,8 +185,14 @@ export const CreateStoreModal: React.FC = () => {
       return;
     }
 
-    setIsCreateStoreOpen(false);
-    navigate('/vendor?tab=builder');
+    const finalSlug = res.store?.slug || cleanSlug;
+    if (templateId === 'blank') {
+      setIsCreateStoreOpen(false);
+      window.location.assign(`/builder/?slug=${encodeURIComponent(finalSlug)}&autostart=1`);
+      return;
+    }
+
+    setLaunchedSlug(finalSlug);
   };
 
   const previewSlug = slug.trim().toLowerCase() || 'cybercode';
@@ -196,7 +208,7 @@ export const CreateStoreModal: React.FC = () => {
     >
       <div
         className={`relative w-full ${
-          !user ? 'max-w-md' : 'max-w-2xl'
+          !user ? 'max-w-md' : 'max-w-3xl'
         } rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 shadow-2xl dark:border-slate-800 dark:bg-[#0D1322] my-8 max-h-[92vh] overflow-y-auto`}
       >
         {!user ? (
@@ -219,6 +231,46 @@ export const CreateStoreModal: React.FC = () => {
               </button>
             }
           />
+        ) : launchedSlug ? (
+          <div className="py-4 space-y-5 text-center">
+            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-600 dark:bg-emerald-500/15 dark:border-emerald-500/30 dark:text-emerald-400">
+              <CheckCircle2 className="h-7 w-7" />
+            </div>
+            <div className="space-y-1.5">
+              <h2
+                id="create-store-wizard-title"
+                className="font-display text-xl font-bold text-slate-900 dark:text-white"
+              >
+                Storefront &ldquo;{name}&rdquo; is Live
+              </h2>
+              <p className="text-xs text-slate-600 dark:text-slate-400 max-w-md mx-auto">
+                Your digital storefront was initialized with Store Engine 2.0. Open the live storefront right now or customize sections and styles in the Visual Builder.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+              <a
+                href={`/s/${encodeURIComponent(launchedSlug)}`}
+                className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs font-bold text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-white dark:hover:bg-slate-800 transition"
+              >
+                <ExternalLink className="h-4 w-4" />
+                <span>Open Storefront</span>
+              </a>
+              <a
+                href={`/builder/?slug=${encodeURIComponent(launchedSlug)}&autostart=1`}
+                className="inline-flex items-center gap-2 rounded-xl bg-[#0EA5E9] px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-[#0284C7] transition"
+              >
+                <Wand2 className="h-4 w-4" />
+                <span>Open Store Engine 2.0 Builder</span>
+              </a>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsCreateStoreOpen(false)}
+              className="text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
+            >
+              Stay on Dashboard
+            </button>
+          </div>
         ) : (
           <>
             {/* Header */}
@@ -239,7 +291,7 @@ export const CreateStoreModal: React.FC = () => {
                     <span translate="no" className="notranslate font-medium">
                       ZenxusBay
                     </span>{' '}
-                    shop + standalone website in 3 steps
+                    shop + Store Engine 2.0 standalone site in 3 steps
                   </p>
                 </div>
               </div>
@@ -353,7 +405,6 @@ export const CreateStoreModal: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Live Dual-Mode Address Reservation Card */}
                 <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2 dark:border-slate-800 dark:bg-slate-950/70">
                   <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
                     Reserved Storefront URLs
@@ -386,18 +437,18 @@ export const CreateStoreModal: React.FC = () => {
               </div>
             )}
 
-            {/* Step 2: 3 Template Presets */}
+            {/* Step 2: 5 Store Engine 2.0 Digital Presets + Blank ("Start from Scratch") */}
             {step === 2 && (
               <div className="space-y-4 text-xs">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  {STORE_TEMPLATE_PRESETS.map((preset) => {
-                    const selected = template === preset.id;
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {DIGITAL_TEMPLATES.map((preset) => {
+                    const selected = templateId === preset.id;
                     return (
                       <button
                         key={preset.id}
                         type="button"
                         onClick={() => {
-                          setTemplate(preset.id);
+                          setTemplateId(preset.id);
                           setAccentColor(preset.accentColor);
                         }}
                         className={`flex flex-col text-left rounded-xl border p-4 transition cursor-pointer ${
@@ -406,10 +457,13 @@ export const CreateStoreModal: React.FC = () => {
                             : 'border-slate-200 bg-slate-50 hover:border-slate-300 dark:border-slate-800 dark:bg-slate-950/60 dark:hover:border-slate-700'
                         }`}
                       >
-                        <div
-                          className="h-2.5 w-10 rounded-full mb-3"
-                          style={{ backgroundColor: preset.accentColor }}
-                        />
+                        <div className="flex items-center justify-between gap-2 mb-3">
+                          <div
+                            className="h-2.5 w-10 rounded-full"
+                            style={{ backgroundColor: preset.accentColor }}
+                          />
+                          <span className="font-mono text-[10px] text-slate-400">{preset.id}</span>
+                        </div>
                         <div className="font-display text-sm font-bold text-slate-900 dark:text-white mb-1">
                           {preset.name}
                         </div>
@@ -419,6 +473,28 @@ export const CreateStoreModal: React.FC = () => {
                       </button>
                     );
                   })}
+
+                  <button
+                    key="blank"
+                    type="button"
+                    onClick={() => setTemplateId('blank')}
+                    className={`flex flex-col text-left rounded-xl border border-dashed p-4 transition cursor-pointer ${
+                      templateId === 'blank'
+                        ? 'border-cyan-500 bg-cyan-50/70 ring-2 ring-cyan-500/20 dark:bg-cyan-500/10'
+                        : 'border-slate-300 bg-slate-50 hover:border-slate-400 dark:border-slate-700 dark:bg-slate-950/40 dark:hover:border-slate-600'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-3">
+                      <FilePlus2 className="h-4 w-4 text-cyan-500" />
+                      <span className="font-mono text-[10px] text-slate-400">blank</span>
+                    </div>
+                    <div className="font-display text-sm font-bold text-slate-900 dark:text-white mb-1">
+                      Start from Scratch
+                    </div>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                      Clean Header, live Catalog Grid &amp; Footer. Opens directly in Store Engine 2.0 visual editor.
+                    </p>
+                  </button>
                 </div>
 
                 <div>
@@ -548,7 +624,7 @@ export const CreateStoreModal: React.FC = () => {
                     ) : (
                       <>
                         <Sparkles className="h-4 w-4" />
-                        <span>Launch Store</span>
+                        <span>{templateId === 'blank' ? 'Launch & Open Builder' : 'Launch Store'}</span>
                       </>
                     )}
                   </button>

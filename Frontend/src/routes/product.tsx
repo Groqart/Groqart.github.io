@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import type { MetaFunction } from 'react-router';
-import { useParams, useNavigate, Link } from 'react-router';
+import { useParams, useNavigate, useSearchParams, Link } from 'react-router';
 import {
   ChevronRight,
   Star,
@@ -57,7 +57,9 @@ function getInitials(name: string): string {
 export default function ProductRoute() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { products, authToken, initiateBuy, addToCart } = useMarketplace();
+  const autoBuyHandledRef = useRef(false);
 
   const contextProduct = products.find((p) => p.id === id || p.slug === id) || null;
   const [liveProduct, setLiveProduct] = useState<Product | null>(contextProduct);
@@ -106,6 +108,20 @@ export default function ProductRoute() {
   }, [fetchProductDetail]);
 
   const product = liveProduct || contextProduct;
+  const buyParam = searchParams.get('buy');
+
+  useEffect(() => {
+    if (!product || !buyParam || autoBuyHandledRef.current) return;
+    autoBuyHandledRef.current = true;
+    const defaultTier =
+      product.licenseTiers && product.licenseTiers.length > 0
+        ? product.licenseTiers.find((t) => t.id === selectedTierId) || product.licenseTiers[0]
+        : undefined;
+    initiateBuy(product, selectedCrypto, { selectedTier: defaultTier });
+    const next = new URLSearchParams(searchParams);
+    next.delete('buy');
+    setSearchParams(next, { replace: true });
+  }, [product, buyParam, initiateBuy, selectedCrypto, selectedTierId, searchParams, setSearchParams]);
 
   if (isLoadingDetail && !product) {
     return (

@@ -1,6 +1,13 @@
+import { existsSync } from 'node:fs';
+import fs from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import path from 'node:path';
 import type { Plugin } from 'vite';
 import {
+  builderApplyTemplateInStore,
+  builderBootstrapInStore,
+  builderPublishInStore,
+  checkBuilderAiRateLimitInStore,
   checkStoreSlugInStore,
   confirm2faInStore,
   createMarketplaceStore,
@@ -21,6 +28,7 @@ import {
   getAdminOverviewFromStore,
   getProductDetailFromStore,
   getPublishedProductsFromStore,
+  getPublishedStorefrontHtmlInStore,
   getStoreBySlugOrHostInStore,
   getVendorProductsFromStore,
   getVendorStatsFromStore,
@@ -47,10 +55,31 @@ import {
   verifyWalletSignatureInStore,
   withdrawWith2faInStore,
 } from './marketplaceStore';
-import { MARKETPLACE_DOMAIN } from '../utils/storefrontLogic';
+import { STOCK_MEDIA_LIBRARY } from '../../../Workers/zenxusbay-builder/src/engine/presets';
+import { detectStorefrontContext, MARKETPLACE_DOMAIN } from '../utils/storefrontLogic';
 
 const store = createMarketplaceStore();
 const DEV_JWT_SECRET = process.env.JWT_SECRET || 'nexusbyte-local-dev-jwt-secret-change-in-prod';
+const BUILDER_DIST_DIR = path.resolve(import.meta.dirname, '../../../Workers/zenxusbay-builder/dist');
+const STOREFRONT_CSP =
+  "default-src 'self' https:; img-src 'self' https: data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; script-src 'none'; object-src 'none'; frame-ancestors 'self'";
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ico': 'image/x-icon',
+  '.map': 'application/json; charset=utf-8',
+};
 
 async function readRawBody(req: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
@@ -152,11 +181,411 @@ function renderOAuthPopupCallbackHtml(payload: {
 </html>`;
 }
 
+function buildOpenAiAiPayload(model: string, aiReq: Record<string, unknown>): Record<string, unknown> {
+  const messages: Record<string, unknown>[] = [];
+  if (typeof aiReq?.systemPrompt === 'string' && aiReq.systemPrompt) {
+    messages.push({ role: 'system', content: aiReq.systemPrompt });
+  }
+  const rawMsgs = Array.isArray(aiReq?.messages) ? (aiReq.messages as Array<Record<string, unknown>>) : [];
+  for (const m of rawMsgs) {
+    const imgs = Array.isArray(m.images) ? (m.images as Array<Record<string, unknown>>) : [];
+    if (imgs.length > 0) {
+      messages.push({
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        content: [
+          { type: 'text', text: String(m.content || '') },
+          ...imgs.map((img) => ({
+            type: 'image_url',
+            image_url: { url: `data:${String(img.mimeType || 'image/png')};base64,${String(img.dataBase64 || '')}` },
+          })),
+        ],
+      });
+    } else {
+      messages.push({
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        content: String(m.content || ''),
+      });
+    }
+  }
+  const payload: Record<string, unknown> = { model, messages };
+  if (typeof aiReq?.maxTokens === 'number') payload.max_tokens = aiReq.maxTokens;
+  const jsonSchema = aiReq?.jsonSchema as Record<string, unknown> | undefined;
+  if (jsonSchema && typeof jsonSchema === 'object') {
+    payload.response_format = {
+      type: 'json_schema',
+      json_schema: {
+        name: String(jsonSchema.name || 'response'),
+        strict: false,
+        schema: jsonSchema.schema,
+      },
+    };
+  }
+  return payload;
+}
+
+async function handleBuilderAiProxy(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const provider = String(body?.provider || 'gemini');
+  const apiKey = String(body?.apiKey || '').trim();
+  const requestedModel = String(body?.model || process.env.AI_MODEL || 'gemini-2.5-flash').trim();
+  const aiReq = (body?.request && typeof body.request === 'object' ? body.request : {}) as Record<string, unknown>;
+  const expectJson = Boolean(aiReq?.jsonSchema);
+
+  if (provider === 'openai' || provider === 'openrouter') {
+    if (!apiKey) throw new Error(`API key is required for ${provider}.`);
+    const endpoint =
+      provider === 'openrouter'
+        ? 'https://openrouter.ai/api/v1/chat/completions'
+        : `${String(body?.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '')}/chat/completions`;
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(buildOpenAiAiPayload(requestedModel, aiReq)),
+    });
+    const raw = (await res.json()) as { error?: { message?: string }; choices?: Array<{ message?: { content?: string } }> };
+    if (!res.ok) {
+      throw new Error(raw?.error?.message || `AI upstream returned ${res.status}`);
+    }
+    const text = String(raw?.choices?.[0]?.message?.content || '');
+    let jsonVal: unknown;
+    if (expectJson) {
+      try {
+        jsonVal = JSON.parse(text);
+      } catch {
+        // fallback handled by client
+      }
+    }
+    return { text, json: jsonVal, toolCalls: [], provider, model: requestedModel, usedServerFallback: false };
+  }
+
+  if (provider === 'anthropic') {
+    if (!apiKey) throw new Error('API key is required for Anthropic.');
+    const jsonSchema = aiReq?.jsonSchema as Record<string, unknown> | undefined;
+    const systemText = [
+      typeof aiReq?.systemPrompt === 'string' ? aiReq.systemPrompt : '',
+      jsonSchema ? `Respond strictly with valid JSON matching this schema:\n${JSON.stringify(jsonSchema.schema)}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+    const rawMsgs = Array.isArray(aiReq?.messages) ? (aiReq.messages as Array<Record<string, unknown>>) : [];
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model: requestedModel,
+        max_tokens: typeof aiReq?.maxTokens === 'number' ? aiReq.maxTokens : 4096,
+        ...(systemText ? { system: systemText } : {}),
+        messages: rawMsgs.map((m) => ({
+          role: m.role === 'assistant' ? 'assistant' : 'user',
+          content: String(m.content || ''),
+        })),
+      }),
+    });
+    const raw = (await res.json()) as { error?: { message?: string }; content?: Array<{ type?: string; text?: string }> };
+    if (!res.ok) {
+      throw new Error(raw?.error?.message || `Anthropic returned ${res.status}`);
+    }
+    const text = Array.isArray(raw?.content)
+      ? raw.content
+          .filter((b) => b?.type === 'text')
+          .map((b) => String(b.text || ''))
+          .join('\n')
+      : '';
+    return { text, toolCalls: [], provider: 'anthropic', model: requestedModel, usedServerFallback: false };
+  }
+
+  const effectiveKey = apiKey || String(process.env.GEMINI_API_KEY || '').trim();
+  if (!effectiveKey) {
+    throw new Error('GEMINI_API_KEY is not configured. Provide a BYOK Gemini key in AI / BYOK settings.');
+  }
+  const geminiModel = requestedModel.startsWith('gemini-') ? requestedModel : 'gemini-2.5-flash';
+  const rawMsgs = Array.isArray(aiReq?.messages) ? (aiReq.messages as Array<Record<string, unknown>>) : [];
+  const contents = rawMsgs.map((m) => {
+    const parts: Record<string, unknown>[] = [];
+    const imgs = Array.isArray(m.images) ? (m.images as Array<Record<string, unknown>>) : [];
+    for (const img of imgs) {
+      parts.push({
+        inlineData: {
+          mimeType: img.mimeType,
+          data: img.dataBase64,
+        },
+      });
+    }
+    parts.push({ text: String(m.content || '') });
+    return {
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts,
+    };
+  });
+
+  const payload: Record<string, unknown> = {
+    contents,
+    generationConfig: {
+      ...(typeof aiReq?.maxTokens === 'number' ? { maxOutputTokens: aiReq.maxTokens } : {}),
+      ...(expectJson ? { responseMimeType: 'application/json' } : {}),
+    },
+  };
+  if (typeof aiReq?.systemPrompt === 'string' && aiReq.systemPrompt) {
+    payload.systemInstruction = { parts: [{ text: aiReq.systemPrompt }] };
+  }
+
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(effectiveKey)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }
+  );
+  const raw = (await res.json()) as {
+    error?: { message?: string };
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  };
+  if (!res.ok) {
+    throw new Error(raw?.error?.message || `Gemini API returned ${res.status}`);
+  }
+  const text = String(raw?.candidates?.[0]?.content?.parts?.[0]?.text || '');
+  let jsonVal: unknown;
+  if (expectJson) {
+    try {
+      jsonVal = JSON.parse(text);
+    } catch {
+      // client handles fence extraction
+    }
+  }
+  return {
+    text,
+    json: jsonVal,
+    toolCalls: [],
+    provider: 'gemini',
+    model: geminiModel,
+    usedServerFallback: !apiKey,
+  };
+}
+
+async function serveBuilderStaticFile(pathname: string, res: ServerResponse): Promise<void> {
+  if (!existsSync(BUILDER_DIST_DIR)) {
+    res.statusCode = 503;
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.end('Builder bundle not built. Run: npm --prefix Workers/zenxusbay-builder run build');
+    return;
+  }
+
+  const relRaw = pathname.slice('/builder'.length) || '/';
+  const relClean = relRaw === '/' ? 'index.html' : relRaw.replace(/^\/+/, '');
+  const resolved = path.resolve(BUILDER_DIST_DIR, relClean);
+
+  if (resolved !== BUILDER_DIST_DIR && !resolved.startsWith(BUILDER_DIST_DIR + path.sep)) {
+    res.statusCode = 403;
+    res.end('Forbidden');
+    return;
+  }
+
+  let targetFile = resolved;
+  let found = false;
+  try {
+    const stat = await fs.stat(targetFile);
+    if (stat.isFile()) {
+      found = true;
+    }
+  } catch {
+    found = false;
+  }
+
+  if (!found) {
+    const isStaticExt = /\.(js|mjs|css|png|jpg|jpeg|svg|webp|woff2?|json|map|ico)$/i.test(relClean);
+    if (isStaticExt) {
+      res.statusCode = 404;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.end('Asset not found');
+      return;
+    }
+    targetFile = path.join(BUILDER_DIST_DIR, 'index.html');
+  }
+
+  const ext = path.extname(targetFile).toLowerCase();
+  const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+  const buf = await fs.readFile(targetFile);
+  res.statusCode = 200;
+  res.setHeader('Content-Type', contentType);
+  if (relClean.startsWith('assets/')) {
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  } else {
+    res.setHeader('Cache-Control', 'no-cache');
+  }
+  res.end(buf);
+}
+
+function sendStandaloneStorefrontHtml(res: ServerResponse, status: number, html: string): void {
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Content-Security-Policy', STOREFRONT_CSP);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'public, max-age=60');
+  res.end(html);
+}
+
 export async function handleApiRequest(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
   const rawUrl = req.url || '/';
   const parsedUrl = new URL(rawUrl, 'http://localhost');
   const pathname = parsedUrl.pathname;
   const method = (req.method || 'GET').toUpperCase();
+
+  // Store Engine 2.0 Standalone Builder & /builder/api/*
+  if (pathname === '/builder') {
+    res.statusCode = 302;
+    res.setHeader('Location', `/builder/${parsedUrl.search}`);
+    res.end();
+    return true;
+  }
+
+  if (pathname.startsWith('/builder/')) {
+    try {
+      if (pathname.startsWith('/builder/api/')) {
+        if (pathname === '/builder/api/media/stock-search' && method === 'GET') {
+          const auth = authenticateRequest(req);
+          if (!auth) {
+            sendJson(res, 401, { error: 'Authentication token required.' });
+            return true;
+          }
+          const q = (parsedUrl.searchParams.get('q') || '').trim().toLowerCase();
+          const tag = (parsedUrl.searchParams.get('tag') || '').trim().toLowerCase();
+          const items = STOCK_MEDIA_LIBRARY.filter((item) => {
+            if (tag && tag !== 'all' && !item.tags.some((t) => t.toLowerCase() === tag)) {
+              return false;
+            }
+            if (!q) return true;
+            return (
+              item.title.toLowerCase().includes(q) ||
+              item.titleRu.toLowerCase().includes(q) ||
+              item.tags.some((t) => t.toLowerCase().includes(q))
+            );
+          });
+          sendJson(res, 200, { items });
+          return true;
+        }
+
+        if (pathname === '/builder/api/bootstrap' && method === 'GET') {
+          const auth = authenticateRequest(req);
+          if (!auth) {
+            sendJson(res, 401, { error: 'Authentication token required.' });
+            return true;
+          }
+          const slug = parsedUrl.searchParams.get('slug') || '';
+          const result = builderBootstrapInStore(store, slug, auth.user.id, auth.user.role);
+          sendJson(res, result.status, result.body);
+          return true;
+        }
+
+        if (pathname === '/builder/api/apply-template' && method === 'POST') {
+          const auth = authenticateRequest(req);
+          if (!auth) {
+            sendJson(res, 401, { error: 'Authentication token required.' });
+            return true;
+          }
+          const body = await readJsonBody(req);
+          const result = builderApplyTemplateInStore(
+            store,
+            body as Parameters<typeof builderApplyTemplateInStore>[1],
+            auth.user.id,
+            auth.user.role
+          );
+          sendJson(res, result.status, result.body);
+          return true;
+        }
+
+        if (pathname === '/builder/api/publish' && method === 'POST') {
+          const auth = authenticateRequest(req);
+          if (!auth) {
+            sendJson(res, 401, { error: 'Authentication token required.' });
+            return true;
+          }
+          const body = await readJsonBody(req);
+          const result = builderPublishInStore(
+            store,
+            body as Parameters<typeof builderPublishInStore>[1],
+            auth.user.id,
+            auth.user.role
+          );
+          sendJson(res, result.status, result.body);
+          return true;
+        }
+
+        if (pathname === '/builder/api/ai/complete' && method === 'POST') {
+          const auth = authenticateRequest(req);
+          if (!auth) {
+            sendJson(res, 401, { error: 'Authentication token required.' });
+            return true;
+          }
+          const rate = checkBuilderAiRateLimitInStore(store, auth.user.id);
+          if (!rate.allowed) {
+            sendJson(res, 429, { error: `AI rate limit exceeded. Try again in ${rate.retryAfterSec}s.` });
+            return true;
+          }
+          const body = await readJsonBody(req);
+          if (typeof body.slug === 'string' && body.slug.trim()) {
+            const ownership = builderBootstrapInStore(store, body.slug, auth.user.id, auth.user.role);
+            if (ownership.status !== 200) {
+              sendJson(res, ownership.status, ownership.body);
+              return true;
+            }
+          }
+          const result = await handleBuilderAiProxy(body);
+          sendJson(res, 200, result);
+          return true;
+        }
+
+        sendJson(res, 404, { error: 'Builder API endpoint not found.' });
+        return true;
+      }
+
+      if (method === 'GET' || method === 'HEAD') {
+        await serveBuilderStaticFile(pathname, res);
+        return true;
+      }
+      sendJson(res, 405, { error: 'Method Not Allowed' });
+      return true;
+    } catch (builderErr) {
+      const msg = builderErr instanceof Error ? builderErr.message : 'Internal builder error';
+      sendJson(res, 500, { error: msg });
+      return true;
+    }
+  }
+
+  // Published Storefront HTML (/s/:slug or standalone custom domain) unless ?legacy=1 rollback is requested
+  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+  const legacyRequested =
+    parsedUrl.searchParams.get('legacy') === '1' || process.env.USE_LEGACY_STOREFRONT === 'true';
+  const sfCtx = detectStorefrontContext(hostHeader, pathname);
+
+  if (
+    !legacyRequested &&
+    sfCtx.mode === 'standalone' &&
+    (method === 'GET' || method === 'HEAD') &&
+    !pathname.startsWith('/api/') &&
+    !pathname.startsWith('/assets/') &&
+    !pathname.startsWith('/@') &&
+    !pathname.startsWith('/src/') &&
+    !pathname.startsWith('/node_modules/')
+  ) {
+    const published = getPublishedStorefrontHtmlInStore(store, sfCtx.slugOrHost);
+    if (published.found && published.html) {
+      sendStandaloneStorefrontHtml(res, 200, published.html);
+      return true;
+    }
+    sendStandaloneStorefrontHtml(
+      res,
+      404,
+      `<!doctype html><html lang="en"><head><meta charset="utf-8" /><title>Storefront Not Found</title></head><body style="margin:0;background:#090D16;color:#e2e8f0;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;"><div style="text-align:center;padding:32px;"><h1 style="margin:0 0 8px;font-size:24px;">Storefront Not Found</h1><p style="margin:0 0 20px;color:#94a3b8;font-size:14px;">This ZenxusBay storefront does not exist or has not been published yet.</p><a href="/" style="display:inline-block;padding:10px 18px;border-radius:8px;background:#06b6d4;color:#020617;font-weight:700;text-decoration:none;font-size:14px;">Explore ZenxusBay</a></div></body></html>`
+    );
+    return true;
+  }
 
   if (!pathname.startsWith('/api/') && pathname !== '/sitemap.xml') {
     return false;
@@ -1118,16 +1547,25 @@ export function nexusbyteApiPlugin(): Plugin {
     name: 'nexusbyte-api-middleware',
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
-        if (!req.url?.startsWith('/api/') && req.url !== '/sitemap.xml') {
+        const rawUrl = req.url || '/';
+        if (
+          rawUrl.startsWith('/@') ||
+          rawUrl.startsWith('/src/') ||
+          rawUrl.startsWith('/node_modules/')
+        ) {
           next();
           return;
         }
-        handleApiRequest(req, res).catch((err) => {
-          sendJson(res, 500, {
-            error: 'Internal Server Error',
-            details: err instanceof Error ? err.message : String(err),
+        handleApiRequest(req, res)
+          .then((handled) => {
+            if (!handled) next();
+          })
+          .catch((err) => {
+            sendJson(res, 500, {
+              error: 'Internal Server Error',
+              details: err instanceof Error ? err.message : String(err),
+            });
           });
-        });
       });
     },
   };

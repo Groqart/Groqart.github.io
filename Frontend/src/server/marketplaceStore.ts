@@ -4,6 +4,7 @@ import type {
   AdminOverviewData,
   AuthUser,
   DeliveryType,
+  DigitalTemplateMode,
   Order,
   PaymentGatewayId,
   Product,
@@ -25,6 +26,7 @@ import {
   isValidCryptoWallet,
   isValidCustomDomain,
   isValidStoreSlug,
+  mapDigitalTemplateToLegacy,
   MARKETPLACE_DOMAIN,
   normalizeLoginIdentifier,
   sanitizeDomainInput,
@@ -39,6 +41,21 @@ import {
   verifyTotpCode,
   verifyWeb3PersonalSign,
 } from './authCrypto';
+import {
+  applyStorefrontTemplate,
+  buildInitialStoreDoc,
+  DIGITAL_TEMPLATES,
+  mapDigitalProductToSku,
+  sanitizeStorefrontHtml,
+  syncGridCardsWithCatalog,
+  type DigitalProductRow,
+} from '../../../Workers/zenxusbay-builder/src/engine/digitalAdapter.ts';
+import { DIGITAL_PLACEHOLDER_CATALOG } from '../../../Workers/zenxusbay-builder/src/engine/initialData.ts';
+import { generateStandaloneHtmlBundle } from '../../../Workers/zenxusbay-builder/src/engine/storeEngine.ts';
+import type {
+  ProductSku,
+  StoreDocument,
+} from '../../../Workers/zenxusbay-builder/src/engine/types.ts';
 
 export interface MagicTokenRecord {
   tokenHash: string;
@@ -164,10 +181,22 @@ export interface StoreInternal {
   updatedAt: string;
 }
 
+export interface StorefrontBuildInternal {
+  storeSlug: string;
+  ownerId: string;
+  templateId: DigitalTemplateMode;
+  docJson: string;
+  publishedHtml: string | null;
+  publishedAt: string | null;
+  updatedAt: string;
+}
+
 export interface StoreState {
   users: Map<string, UserInternal>;
   sellers: Map<string, SellerInternal>;
   stores: Map<string, StoreInternal>;
+  storeBuilds: Map<string, StorefrontBuildInternal>;
+  aiRateLimits: Map<string, number[]>;
   products: Product[];
   transactions: Map<string, TransactionRecord>;
   licenseKeys: Map<string, LicenseKeyRecord>;
@@ -417,6 +446,8 @@ export function createMarketplaceStore(): StoreState {
     users,
     sellers,
     stores,
+    storeBuilds: new Map(),
+    aiRateLimits: new Map(),
     products,
     transactions,
     licenseKeys,
@@ -773,6 +804,7 @@ export function createStoreInStore(
     name?: string;
     slug?: string;
     template?: StoreTemplateId;
+    templateId?: DigitalTemplateMode;
     accentColor?: string;
     walletAddress?: string;
     gateway?: PaymentGatewayId;
@@ -828,12 +860,21 @@ export function createStoreInStore(
 
   const existingOwned = findStoreByOwner(store, userId);
   const storeId = existingOwned?.id || `store_${crypto.randomBytes(4).toString('hex')}`;
+  const rawBuilderTpl = typeof input.templateId === 'string' ? input.templateId.trim() : '';
+  const builderTemplateId: DigitalTemplateMode = VALID_BUILDER_TEMPLATE_MODES.has(rawBuilderTpl)
+    ? (rawBuilderTpl as DigitalTemplateMode)
+    : input.template === 'minimal_grid'
+    ? 'ui-assets'
+    : input.template === 'developer_portfolio'
+    ? 'dev-saas'
+    : 'dev-saas';
+
   const template: StoreTemplateId =
     input.template === 'minimal_grid' ||
     input.template === 'featured_hero' ||
     input.template === 'developer_portfolio'
       ? input.template
-      : 'featured_hero';
+      : mapDigitalTemplateToLegacy(builderTemplateId);
 
   const newStore: StoreInternal = {
     id: storeId,
@@ -844,7 +885,7 @@ export function createStoreInStore(
     dnsVerified: existingOwned?.dnsVerified ?? false,
     sslStatus: existingOwned?.sslStatus ?? 'none',
     isPublicInFeed: existingOwned?.isPublicInFeed ?? true,
-    themeConfig: createDefaultThemeConfig(name, template, input.accentColor),
+    themeConfig: createDefaultThemeConfig(name, template, input.accentColor, builderTemplateId),
     gateway:
       input.gateway === 'cryptomus' || input.gateway === 'walletconnect'
         ? input.gateway
@@ -856,6 +897,9 @@ export function createStoreInStore(
     updatedAt: now,
   };
 
+  if (existingOwned && existingOwned.slug !== slug) {
+    store.storeBuilds.delete(existingOwned.slug);
+  }
   store.stores.set(storeId, newStore);
 
   // Bind any vendor products to the new store
@@ -865,6 +909,27 @@ export function createStoreInStore(
       prod.storeSlug = slug;
     }
   }
+
+  // Initialize or update Store Engine 2.0 build record in storefront_builds
+  const catalog = loadLiveCatalogForStoreInStore(store, newStore);
+  const effectiveCatalog = catalog.length > 0 ? catalog : DIGITAL_PLACEHOLDER_CATALOG;
+  const doc = buildInitialStoreDoc(
+    builderTemplateId,
+    { name: newStore.name, slug: newStore.slug, customDomain: newStore.customDomain },
+    catalog
+  );
+  const cleanHtml = sanitizeStorefrontHtml(
+    generateStandaloneHtmlBundle(doc, effectiveCatalog, {})
+  );
+  store.storeBuilds.set(newStore.slug, {
+    storeSlug: newStore.slug,
+    ownerId: newStore.ownerId,
+    templateId: builderTemplateId,
+    docJson: JSON.stringify(doc),
+    publishedHtml: cleanHtml,
+    publishedAt: now,
+    updatedAt: now,
+  });
 
   return {
     status: existingOwned ? 200 : 201,
@@ -2475,3 +2540,335 @@ export async function withdrawWith2faInStore(
   }
   return withdrawFromStore(store, seller, amountRaw);
 }
+
+// ==========================================
+// STORE ENGINE 2.0 BUILDER & STOREFRONT BUILDS
+// ==========================================
+export const VALID_BUILDER_TEMPLATE_MODES = new Set<string>([
+  'blank',
+  ...DIGITAL_TEMPLATES.map((t) => t.id),
+]);
+
+function normalizeBuilderSlug(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, '');
+}
+
+export function checkBuilderAiRateLimitInStore(
+  store: StoreState,
+  userId: string
+): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const windowMs = 60_000;
+  const maxRequests = 20;
+  const history = (store.aiRateLimits.get(userId) || []).filter((ts) => now - ts < windowMs);
+  if (history.length >= maxRequests) {
+    const oldest = history[0] || now;
+    const retryAfterSec = Math.max(1, Math.ceil((windowMs - (now - oldest)) / 1000));
+    store.aiRateLimits.set(userId, history);
+    return { allowed: false, retryAfterSec };
+  }
+  history.push(now);
+  store.aiRateLimits.set(userId, history);
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+export function loadLiveCatalogForStoreInStore(
+  store: StoreState,
+  storeInternal: StoreInternal
+): ProductSku[] {
+  const matched = store.products.filter(
+    (p) =>
+      (p.storeId === storeInternal.id || p.vendorId === storeInternal.ownerId) &&
+      (p.status || 'published') !== 'archived'
+  );
+  return matched.map((p, idx) => {
+    const hydrated = hydrateProductStats(store, p, false);
+    const row: DigitalProductRow = {
+      id: hydrated.id,
+      title: hydrated.title,
+      category: hydrated.category || 'Digital',
+      price: hydrated.priceUSD,
+      imageUrl: hydrated.previewMediaUrl || hydrated.previewImages?.[0] || null,
+      deliveryType: hydrated.deliveryType === 'license_key' ? 'LICENSE_KEY' : 'INSTANT_FILE',
+      version: hydrated.version || '1.0.0',
+      rating: hydrated.rating,
+      reviewCount: hydrated.reviewsCount,
+      status: hydrated.status || 'published',
+    };
+    return mapDigitalProductToSku(row, idx);
+  });
+}
+
+function findStoreBySlugInStore(store: StoreState, slug: string): StoreInternal | undefined {
+  for (const s of store.stores.values()) {
+    if (s.slug === slug) return s;
+  }
+  return undefined;
+}
+
+export function ensureStoreBuildInStore(
+  store: StoreState,
+  storeInternal: StoreInternal
+): {
+  doc: StoreDocument;
+  templateId: DigitalTemplateMode;
+  publishedHtml: string | null;
+  publishedAt: string | null;
+} {
+  const catalog = loadLiveCatalogForStoreInStore(store, storeInternal);
+  const existing = store.storeBuilds.get(storeInternal.slug);
+  if (existing && existing.docJson) {
+    try {
+      const parsedDoc = JSON.parse(existing.docJson) as StoreDocument;
+      const syncedDoc = syncGridCardsWithCatalog(parsedDoc, catalog);
+      const tplId = VALID_BUILDER_TEMPLATE_MODES.has(existing.templateId)
+        ? (existing.templateId as DigitalTemplateMode)
+        : 'dev-saas';
+      return {
+        doc: syncedDoc,
+        templateId: tplId,
+        publishedHtml: existing.publishedHtml,
+        publishedAt: existing.publishedAt,
+      };
+    } catch {
+      // recreate below
+    }
+  }
+
+  const rawTpl = storeInternal.themeConfig.templateId || 'dev-saas';
+  const templateId: DigitalTemplateMode = VALID_BUILDER_TEMPLATE_MODES.has(rawTpl)
+    ? (rawTpl as DigitalTemplateMode)
+    : 'dev-saas';
+
+  const doc = buildInitialStoreDoc(
+    templateId,
+    {
+      name: storeInternal.name,
+      slug: storeInternal.slug,
+      customDomain: storeInternal.customDomain,
+    },
+    catalog
+  );
+  const effectiveCatalog = catalog.length > 0 ? catalog : DIGITAL_PLACEHOLDER_CATALOG;
+  const cleanHtml = sanitizeStorefrontHtml(
+    generateStandaloneHtmlBundle(doc, effectiveCatalog, {})
+  );
+  const now = new Date().toISOString();
+
+  store.storeBuilds.set(storeInternal.slug, {
+    storeSlug: storeInternal.slug,
+    ownerId: storeInternal.ownerId,
+    templateId,
+    docJson: JSON.stringify(doc),
+    publishedHtml: cleanHtml,
+    publishedAt: now,
+    updatedAt: now,
+  });
+
+  return {
+    doc,
+    templateId,
+    publishedHtml: cleanHtml,
+    publishedAt: now,
+  };
+}
+
+export function builderBootstrapInStore(
+  store: StoreState,
+  slugRaw: string,
+  requesterUserId?: string,
+  requesterRole?: UserRole
+): { status: number; body: Record<string, unknown> } {
+  if (!requesterUserId) {
+    return { status: 401, body: { error: 'Authentication token required.' } };
+  }
+  const slug = normalizeBuilderSlug(slugRaw);
+  if (!slug) {
+    return { status: 400, body: { error: 'Missing required store slug.' } };
+  }
+  const target = findStoreBySlugInStore(store, slug);
+  if (!target) {
+    return { status: 404, body: { error: `Store "${slug}" not found.` } };
+  }
+  if (target.ownerId !== requesterUserId && requesterRole !== 'admin') {
+    return { status: 403, body: { error: 'Forbidden: you do not own this store.' } };
+  }
+
+  const catalog = loadLiveCatalogForStoreInStore(store, target);
+  const build = ensureStoreBuildInStore(store, target);
+
+  return {
+    status: 200,
+    body: {
+      store: {
+        id: target.id,
+        name: target.name,
+        slug: target.slug,
+        customDomain: target.customDomain,
+        ownerId: target.ownerId,
+      },
+      catalog,
+      doc: build.doc,
+      templateId: build.templateId,
+      publishedAt: build.publishedAt,
+    },
+  };
+}
+
+export function builderApplyTemplateInStore(
+  store: StoreState,
+  input: { slug?: string; templateId?: string; publishNow?: boolean },
+  requesterUserId?: string,
+  requesterRole?: UserRole
+): { status: number; body: Record<string, unknown> } {
+  if (!requesterUserId) {
+    return { status: 401, body: { error: 'Authentication token required.' } };
+  }
+  const slug = normalizeBuilderSlug(input.slug || '');
+  const templateId = String(input.templateId || '').trim();
+  if (!VALID_BUILDER_TEMPLATE_MODES.has(templateId)) {
+    return { status: 400, body: { error: 'Invalid templateId.' } };
+  }
+  const target = findStoreBySlugInStore(store, slug);
+  if (!target) {
+    return { status: 404, body: { error: `Store "${slug}" not found.` } };
+  }
+  if (target.ownerId !== requesterUserId && requesterRole !== 'admin') {
+    return { status: 403, body: { error: 'Forbidden: you do not own this store.' } };
+  }
+
+  const catalog = loadLiveCatalogForStoreInStore(store, target);
+  const current = ensureStoreBuildInStore(store, target);
+  const updatedDoc = applyStorefrontTemplate(
+    current.doc,
+    templateId as DigitalTemplateMode,
+    { name: target.name, slug: target.slug, customDomain: target.customDomain },
+    catalog
+  );
+
+  const shouldPublish = input.publishNow !== false;
+  const effectiveCatalog = catalog.length > 0 ? catalog : DIGITAL_PLACEHOLDER_CATALOG;
+  const cleanHtml = shouldPublish
+    ? sanitizeStorefrontHtml(generateStandaloneHtmlBundle(updatedDoc, effectiveCatalog, {}))
+    : current.publishedHtml;
+  const now = new Date().toISOString();
+  const nextPublishedAt = shouldPublish ? now : current.publishedAt;
+
+  store.storeBuilds.set(target.slug, {
+    storeSlug: target.slug,
+    ownerId: target.ownerId,
+    templateId: templateId as DigitalTemplateMode,
+    docJson: JSON.stringify(updatedDoc),
+    publishedHtml: cleanHtml,
+    publishedAt: nextPublishedAt,
+    updatedAt: now,
+  });
+
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      templateId,
+      doc: updatedDoc,
+      catalog,
+      publishedAt: nextPublishedAt,
+      storeUrl: `/s/${target.slug}`,
+    },
+  };
+}
+
+export function builderPublishInStore(
+  store: StoreState,
+  input: {
+    slug?: string;
+    doc?: StoreDocument;
+    publishedHtml?: string;
+    templateId?: string;
+  },
+  requesterUserId?: string,
+  requesterRole?: UserRole
+): { status: number; body: Record<string, unknown> } {
+  if (!requesterUserId) {
+    return { status: 401, body: { error: 'Authentication token required.' } };
+  }
+  const slug = normalizeBuilderSlug(input.slug || '');
+  const target = findStoreBySlugInStore(store, slug);
+  if (!target) {
+    return { status: 404, body: { error: `Store "${slug}" not found.` } };
+  }
+  if (target.ownerId !== requesterUserId && requesterRole !== 'admin') {
+    return { status: 403, body: { error: 'Forbidden: you do not own this store.' } };
+  }
+  if (!input.doc || typeof input.doc !== 'object' || !input.doc.nodes) {
+    return { status: 400, body: { error: 'Invalid StoreDocument payload.' } };
+  }
+
+  const catalog = loadLiveCatalogForStoreInStore(store, target);
+  const effectiveCatalog = catalog.length > 0 ? catalog : DIGITAL_PLACEHOLDER_CATALOG;
+  const syncedDoc = syncGridCardsWithCatalog(input.doc, catalog);
+  const rawHtml =
+    typeof input.publishedHtml === 'string' && input.publishedHtml.trim()
+      ? input.publishedHtml
+      : generateStandaloneHtmlBundle(syncedDoc, effectiveCatalog, {});
+  const cleanHtml = sanitizeStorefrontHtml(rawHtml);
+  const now = new Date().toISOString();
+  const tplId: DigitalTemplateMode =
+    input.templateId && VALID_BUILDER_TEMPLATE_MODES.has(input.templateId)
+      ? (input.templateId as DigitalTemplateMode)
+      : 'dev-saas';
+
+  store.storeBuilds.set(target.slug, {
+    storeSlug: target.slug,
+    ownerId: target.ownerId,
+    templateId: tplId,
+    docJson: JSON.stringify(syncedDoc),
+    publishedHtml: cleanHtml,
+    publishedAt: now,
+    updatedAt: now,
+  });
+
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      publishedAt: now,
+      storeUrl: `/s/${target.slug}`,
+    },
+  };
+}
+
+export function getPublishedStorefrontHtmlInStore(
+  store: StoreState,
+  slugOrHostRaw: string
+): { found: boolean; html?: string; slug?: string } {
+  const needle = String(slugOrHostRaw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^@/, '')
+    .replace(/:\d+$/, '');
+  if (!needle) return { found: false };
+
+  let matched: StoreInternal | undefined;
+  for (const s of store.stores.values()) {
+    if (
+      s.slug === needle ||
+      (s.customDomain && s.customDomain.toLowerCase() === needle)
+    ) {
+      matched = s;
+      break;
+    }
+  }
+  if (!matched) return { found: false };
+
+  const build = ensureStoreBuildInStore(store, matched);
+  if (!build.publishedHtml) return { found: false };
+  return {
+    found: true,
+    slug: matched.slug,
+    html: sanitizeStorefrontHtml(build.publishedHtml),
+  };
+}
+

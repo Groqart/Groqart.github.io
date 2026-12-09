@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useCallback, Rea
 import type {
   AuthUser,
   CryptoCurrency,
+  DigitalTemplateMode,
   Order,
   PaymentGatewayId,
   Product,
@@ -124,6 +125,7 @@ interface MarketplaceContextType {
     name: string;
     slug: string;
     template: StoreTemplateId;
+    templateId?: DigitalTemplateMode;
     accentColor?: string;
     walletAddress?: string;
     gateway?: PaymentGatewayId;

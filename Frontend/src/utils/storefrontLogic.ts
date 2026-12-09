@@ -40,6 +40,7 @@ export const RESERVED_STORE_SLUGS = new Set([
   'admin',
   'api',
   'auth',
+  'builder',
   'buy',
   'cart',
   'checkout',

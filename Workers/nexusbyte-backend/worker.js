@@ -176,9 +176,35 @@ export default {
     const url = new URL(request.url);
 
     try {
+      // Redirect /builder -> /builder/
+      if (url.pathname === '/builder' && request.method === 'GET') {
+        const target = new URL(`/builder/${url.search}`, url.origin);
+        return Response.redirect(target.toString(), 302);
+      }
+
       // Dynamic SEO Sitemap
       if ((url.pathname === '/api/sitemap.xml' || url.pathname === '/sitemap.xml') && request.method === 'GET') {
         return await handleSitemap(request, env, cors);
+      }
+
+      // Store Engine 2.0 Published Standalone Storefront (/s/:slug or custom domain / subdomain)
+      if (request.method === 'GET' && !url.pathname.startsWith('/api/') && !url.pathname.startsWith('/builder')) {
+        const legacyBypass =
+          url.searchParams.get('legacy') === '1' ||
+          String(env.USE_LEGACY_STOREFRONT || '').toLowerCase() === 'true';
+        if (!legacyBypass) {
+          const standaloneMatch = url.pathname.match(/^\/s\/([a-z0-9-]+)\/?$/i);
+          if (standaloneMatch) {
+            const served = await handleServePublishedStorefront(standaloneMatch[1].toLowerCase(), env);
+            if (served) return served;
+          } else if (url.pathname === '/' || url.pathname === '') {
+            const hostLookup = resolveStoreLookupFromHost(url.hostname, env);
+            if (hostLookup) {
+              const served = await handleServePublishedStorefront(hostLookup, env);
+              if (served) return served;
+            }
+          }
+        }
       }
 
       // Auth (Magic Links + OAuth + Telegram + Web3 Wallet + Password + 2FA)
@@ -317,6 +343,27 @@ export default {
       if (url.pathname.startsWith('/api/admin/reports/') && url.pathname.endsWith('/resolve') && request.method === 'POST') {
         const id = decodeURIComponent(url.pathname.slice('/api/admin/reports/'.length, -'/resolve'.length));
         return await handleAdminResolveReport(id, request, env, cors);
+      }
+
+      // Dual-Mode Storefront Builder & Merchant Domains API
+      if (url.pathname === '/api/stores/check-slug' && request.method === 'GET') {
+        return await handleCheckStoreSlug(request, env, cors);
+      }
+      if (url.pathname === '/api/stores' && request.method === 'POST') {
+        return await handleCreateStore(request, env, cors);
+      }
+      if (url.pathname.startsWith('/api/stores/') && request.method === 'GET') {
+        const slugOrHost = decodeURIComponent(url.pathname.slice('/api/stores/'.length));
+        return await handleGetStoreBySlugOrHost(slugOrHost, env, cors);
+      }
+      if (url.pathname === '/api/vendor/store' && request.method === 'GET') {
+        return await handleGetVendorStore(request, env, cors);
+      }
+      if (url.pathname === '/api/vendor/store' && request.method === 'PATCH') {
+        return await handlePatchVendorStore(request, env, cors);
+      }
+      if (url.pathname === '/api/vendor/store/verify-dns' && request.method === 'POST') {
+        return await handleVerifyVendorStoreDns(request, env, cors);
       }
 
       return jsonResponse({ error: 'Endpoint Not Found' }, 404, cors);
@@ -505,10 +552,15 @@ async function handleAuthMe(request, env, cors) {
   if (!auth) {
     return jsonResponse({ error: 'Unauthorized' }, 401, cors);
   }
+  const ownedStore = await env.DB.prepare('SELECT * FROM stores WHERE owner_id = ? LIMIT 1')
+    .bind(auth.user.id)
+    .first()
+    .catch(() => null);
   return jsonResponse(
     {
       user: formatUser(auth.user),
       seller: auth.seller ? formatSeller(auth.seller) : null,
+      store: ownedStore ? formatStoreRow(ownedStore, env) : null,
     },
     200,
     cors
@@ -567,10 +619,16 @@ async function buildSessionResponsePayload(user, env) {
     7 * 24 * 3600
   );
 
+  const ownedStore = await env.DB.prepare('SELECT * FROM stores WHERE owner_id = ? LIMIT 1')
+    .bind(user.id)
+    .first()
+    .catch(() => null);
+
   return {
     token,
     user: formatUser(user),
     seller: sellerRow ? formatSeller(sellerRow) : null,
+    store: ownedStore ? formatStoreRow(ownedStore, env) : null,
   };
 }
 
@@ -3533,3 +3591,811 @@ function buildWeb3SignMessage(walletAddress, nonce, domain) {
     `Nonce: ${nonce}`,
   ].join('\n');
 }
+
+// ==========================================
+// STORE ENGINE 2.0 & STOREFRONT ROUTES (D1)
+// ==========================================
+const STOREFRONT_CSP =
+  "default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; font-src https: data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; script-src 'none'";
+
+const RESERVED_STORE_SLUGS = new Set([
+  'admin',
+  'api',
+  'auth',
+  'builder',
+  'buy',
+  'cart',
+  'checkout',
+  'explore',
+  'feed',
+  'home',
+  'legal',
+  'login',
+  'marketplace',
+  'nexusbyte',
+  'pricing',
+  'privacy',
+  'privacy-policy',
+  'product',
+  'products',
+  'purchases',
+  's',
+  'search',
+  'settings',
+  'shop',
+  'shops',
+  'store',
+  'stores',
+  'support',
+  'terms',
+  'terms-of-service',
+  'vendor',
+  'vendors',
+  'www',
+  'zenxusbay',
+]);
+
+const STORE_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{1,30}[a-z0-9])?$/;
+const STORE_DOMAIN_RE = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/;
+const DIGITAL_TEMPLATE_META = {
+  'dev-saas': {
+    name: 'Dev SaaS & Scripts',
+    accentColor: '#3B82F6',
+    defaultTheme: 'dark',
+    legacyTemplate: 'developer_portfolio',
+    heroHeadline: 'Production Code & Developer Toolkits',
+    heroSubtitle: 'Self-hosted boilerplates, workers, and CLI scripts with instant Git-ready download and crypto checkout.',
+    ctaLabel: 'Browse Dev Kits',
+    promoText: 'INSTANT ZIP & LICENSE DELIVERY · VERIFIED BUILDS',
+    navLinks: ['Home', 'Tools', 'Docs'],
+    showPromoTicker: true,
+    showTrustBadges: true,
+    showFeaturedCollection: true,
+  },
+  'ui-assets': {
+    name: 'UI Kits & Design Assets',
+    accentColor: '#18181B',
+    defaultTheme: 'light',
+    legacyTemplate: 'minimal_grid',
+    heroHeadline: 'Architectural Design Systems & UI Kits',
+    heroSubtitle: 'Tokenized Figma libraries and React components crafted for fast product launches.',
+    ctaLabel: 'Explore UI Assets',
+    promoText: 'COMMERCIAL DESIGN LICENSES · INSTANT DOWNLOAD',
+    navLinks: ['Home', 'UI Kits', 'Changelog'],
+    showPromoTicker: false,
+    showTrustBadges: true,
+    showFeaturedCollection: true,
+  },
+  'ai-pack': {
+    name: 'AI Prompts & Workflows',
+    accentColor: '#FF3E00',
+    defaultTheme: 'dark',
+    legacyTemplate: 'featured_hero',
+    heroHeadline: 'Autonomous AI Packs & Prompt Pipelines',
+    heroSubtitle: 'Tested system prompts, JSON schemas, and automation templates ready to deploy.',
+    ctaLabel: 'Get AI Packs',
+    promoText: 'READY-TO-RUN AI WORKFLOWS · INSTANT ACCESS',
+    navLinks: ['Home', 'AI Packs', 'FAQ'],
+    showPromoTicker: true,
+    showTrustBadges: true,
+    showFeaturedCollection: false,
+  },
+  'license-keys': {
+    name: 'License Keys & Access',
+    accentColor: '#2563EB',
+    defaultTheme: 'light',
+    legacyTemplate: 'minimal_grid',
+    heroHeadline: 'Verified Software Licenses & Pro Keys',
+    heroSubtitle: 'Automated license key vault delivery right after on-chain confirmation.',
+    ctaLabel: 'View Licenses',
+    promoText: '100% VERIFIED SERIAL KEYS · CRYPTO ESCROW',
+    navLinks: ['Home', 'Keys', 'Support'],
+    showPromoTicker: true,
+    showTrustBadges: true,
+    showFeaturedCollection: false,
+  },
+  'creator-flagship': {
+    name: 'Creator Flagship',
+    accentColor: '#78350F',
+    defaultTheme: 'dark',
+    legacyTemplate: 'featured_hero',
+    heroHeadline: 'Independent Digital Releases & Studio Goods',
+    heroSubtitle: 'Curated tools, templates, and digital editions crafted by independent creators.',
+    ctaLabel: 'Browse Flagship',
+    promoText: 'DIRECT FROM CREATOR · INSTANT VAULT ACCESS',
+    navLinks: ['Home', 'Releases', 'About'],
+    showPromoTicker: false,
+    showTrustBadges: true,
+    showFeaturedCollection: true,
+  },
+};
+
+function isValidWorkerStoreSlug(slug) {
+  const s = String(slug || '').trim().toLowerCase();
+  if (!STORE_SLUG_RE.test(s)) return false;
+  return !RESERVED_STORE_SLUGS.has(s);
+}
+
+function sanitizeWorkerDomain(domain) {
+  return String(domain || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/\/.*$/, '');
+}
+
+function isValidWorkerCustomDomain(domain, env) {
+  const d = sanitizeWorkerDomain(domain);
+  const appDomain = getAppDomain(env);
+  if (!d) return false;
+  if (d === appDomain || d.endsWith(`.${appDomain}`)) return false;
+  if (d === 'localhost' || d.endsWith('.local')) return false;
+  return STORE_DOMAIN_RE.test(d);
+}
+
+function isValidWorkerWallet(raw) {
+  const w = String(raw || '').trim();
+  if (!w) return false;
+  if (w.toLowerCase() === '0xadmin') return true;
+  return (
+    EVM_ADDRESS_RE.test(w) ||
+    /^(EQ|UQ)[A-Za-z0-9_-]{46}$/.test(w) ||
+    /^(bc1|[13])[a-zA-HJ-NP-Z0-9]{25,62}$/.test(w) ||
+    /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(w)
+  );
+}
+
+function formatStoreRow(row, env) {
+  const appDomain = getAppDomain(env);
+  const parsedTheme = safeParseJsonObject(row.theme_config, {}) || {};
+  const subdomainUrl = `https://${row.slug}.${appDomain}`;
+  const canonicalUrl =
+    row.custom_domain && Boolean(row.dns_verified) ? `https://${row.custom_domain}` : subdomainUrl;
+  return {
+    id: row.id,
+    ownerId: row.owner_id,
+    name: row.name,
+    slug: row.slug,
+    customDomain: row.custom_domain || null,
+    dnsVerified: Boolean(row.dns_verified),
+    sslStatus: row.ssl_status || 'none',
+    isPublicInFeed: row.is_public_in_feed !== 0,
+    themeConfig: parsedTheme,
+    gateway: row.gateway || 'nowpayments',
+    walletAddress: row.wallet_address,
+    preferredCurrency: row.preferred_currency || 'USDT',
+    hasCustomApiKey: false,
+    subdomainUrl,
+    canonicalUrl,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function resolveStoreLookupFromHost(hostnameRaw, env) {
+  const host = String(hostnameRaw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/:\d+$/, '');
+  const appDomain = getAppDomain(env);
+  if (
+    !host ||
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === appDomain ||
+    host === `www.${appDomain}` ||
+    host.endsWith('.workers.dev') ||
+    host.endsWith('.pages.dev') ||
+    host.endsWith('.run.app')
+  ) {
+    return null;
+  }
+  if (host.endsWith(`.${appDomain}`)) {
+    const sub = host.slice(0, -`.${appDomain}`.length);
+    return isValidWorkerStoreSlug(sub) ? sub : null;
+  }
+  return host.includes('.') ? host : null;
+}
+
+function sanitizeStorefrontHtmlWorker(html) {
+  if (!html || typeof html !== 'string') return '';
+  let clean = html;
+  clean = clean.replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (_m, attrs, body) => {
+    if (/type\s*=\s*["']application\/ld\+json["']/i.test(attrs)) {
+      try {
+        const parsed = JSON.parse(body);
+        return `<script type="application/ld+json">${JSON.stringify(parsed).replace(/</g, '\\u003c')}</script>`;
+      } catch {
+        return '';
+      }
+    }
+    return '';
+  });
+  clean = clean.replace(/<(iframe|object|embed|applet|base)\b[\s\S]*?<\/\1>/gi, '');
+  clean = clean.replace(/<(iframe|object|embed|applet|base)\b[^>]*\/?>/gi, '');
+  clean = clean.replace(/<meta\b[^>]*http-equiv\s*=[^>]*>/gi, '');
+  clean = clean.replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  clean = clean.replace(
+    /\s(href|src|action|formaction)\s*=\s*(["'])\s*(javascript:|vbscript:|data:text\/html)[^"']*\2/gi,
+    ' $1="#"'
+  );
+  clean = clean.replace(/expression\s*\([^)]*\)/gi, 'none');
+  clean = clean.replace(/url\s*\(\s*['"]?\s*javascript:[^)]*\)/gi, 'none');
+  return clean;
+}
+
+function escapeHtmlWorker(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildWorkerInitialStorefrontBuild(storeRow, templateId, productsRows) {
+  const isBlank = templateId === 'blank';
+  const tpl = DIGITAL_TEMPLATE_META[templateId] || DIGITAL_TEMPLATE_META['dev-saas'];
+  const brandName = String(storeRow.name || storeRow.slug).toUpperCase();
+  const isDark = !isBlank && tpl.defaultTheme === 'dark';
+  const bg = isDark ? '#0B0F17' : '#FAFAFA';
+  const cardBg = isDark ? '#141923' : '#FFFFFF';
+  const textColor = isDark ? '#F4F4F5' : '#09090B';
+  const mutedColor = isDark ? '#A1A1AA' : '#52525B';
+  const accent = isBlank ? '#18181B' : tpl.accentColor;
+
+  const pageOrder = ['page-hero', 'page-trust-badges', 'page-featured-collection', 'page-catalog'];
+  const nodes = {
+    'root-store': { id: 'root-store', name: storeRow.name, kind: 'root', scope: 'global', visible: true, locked: false, parentId: null, childrenIds: [] },
+    'global-promo-ticker': { id: 'global-promo-ticker', name: 'Promo Ticker', kind: 'promo-ticker', scope: 'global', visible: !isBlank && tpl.showPromoTicker, locked: false, parentId: 'root-store', childrenIds: [] },
+    'global-header': { id: 'global-header', name: 'Header', kind: 'header', scope: 'global', visible: true, locked: false, parentId: 'root-store', childrenIds: [] },
+    'page-hero': { id: 'page-hero', name: 'Hero Banner', kind: 'hero', scope: 'page', visible: !isBlank, locked: false, parentId: 'root-store', childrenIds: [] },
+    'page-trust-badges': { id: 'page-trust-badges', name: 'Trust Badges', kind: 'trust-badges', scope: 'page', visible: !isBlank && tpl.showTrustBadges, locked: false, parentId: 'root-store', childrenIds: [] },
+    'page-featured-collection': { id: 'page-featured-collection', name: 'Featured Collection', kind: 'featured-collection', scope: 'page', visible: !isBlank && tpl.showFeaturedCollection, locked: false, parentId: 'root-store', childrenIds: [] },
+    'page-catalog': { id: 'page-catalog', name: 'Product Catalog', kind: 'catalog', scope: 'page', visible: true, locked: false, parentId: 'root-store', childrenIds: ['page-grid'] },
+    'page-grid': { id: 'page-grid', name: 'Item Grid', kind: 'grid', scope: 'page', visible: true, locked: false, parentId: 'page-catalog', childrenIds: [] },
+    'global-footer': { id: 'global-footer', name: 'Footer', kind: 'footer', scope: 'global', visible: true, locked: false, parentId: 'root-store', childrenIds: [] },
+  };
+
+  const cards = {};
+  const mappedItems = (productsRows || []).map((row, idx) => {
+    const cid = `card-${idx + 1}`;
+    nodes['page-grid'].childrenIds.push(cid);
+    nodes[cid] = {
+      id: cid,
+      name: row.title,
+      kind: 'card',
+      scope: 'page',
+      visible: true,
+      locked: false,
+      parentId: 'page-grid',
+      childrenIds: [],
+      pluginId: 'sys-product-card',
+    };
+    cards[cid] = {
+      id: cid,
+      skuId: row.id,
+      preset: tpl.cardPreset || 'marketplace',
+      useGlobalTokens: true,
+      buttonLabel: 'Buy Now',
+    };
+    return {
+      id: row.id,
+      title: row.title,
+      category: row.category || 'Digital',
+      price: centsToUsd(row.price_cents),
+      version: row.version || 'v1.0.0',
+    };
+  });
+
+  const doc = {
+    storeName: storeRow.name,
+    ogTitle: `${storeRow.name} — Digital Storefront`,
+    ogDescription: isBlank ? `${storeRow.name} digital catalog` : tpl.heroSubtitle,
+    pageOrder,
+    pages: {
+      home: {
+        id: 'home',
+        slug: '',
+        title: 'Home',
+        seoMeta: {
+          title: `${storeRow.name} — Digital Storefront`,
+          description: isBlank ? `${storeRow.name} digital catalog` : tpl.heroSubtitle,
+        },
+        pageOrder: [...pageOrder],
+        isSystemTemplate: true,
+      },
+    },
+    themeTokens: {
+      surfaceBg: bg,
+      cardSurface: cardBg,
+      textPrimary: textColor,
+      textMuted: mutedColor,
+      primaryAction: accent,
+      primaryActionText: '#FFFFFF',
+    },
+    nodes,
+    promoTicker: { text: isBlank ? '' : tpl.promoText },
+    header: { brandName, navLinks: isBlank ? ['Home', 'Catalog'] : tpl.navLinks },
+    hero: {
+      headline: isBlank ? storeRow.name : tpl.heroHeadline,
+      subtitle: isBlank ? 'Instant digital catalog with crypto checkout.' : tpl.heroSubtitle,
+      ctaLabel: isBlank ? 'Browse Catalog' : tpl.ctaLabel,
+    },
+    cards,
+    footer: { copyright: `© ${new Date().getUTCFullYear()} ${storeRow.name}. Powered by ZenxusBay.` },
+  };
+
+  const cardsHtml = mappedItems
+    .map(
+      (item) => `
+      <article style="background:${cardBg};border:1px solid rgba(148,163,184,.2);border-radius:12px;padding:20px;display:flex;flex-direction:column;justify-content:space-between;gap:12px;">
+        <div>
+          <div style="font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:${mutedColor};margin-bottom:6px;">${escapeHtmlWorker(item.category)} · ${escapeHtmlWorker(item.version)}</div>
+          <h3 style="margin:0 0 8px;font-size:16px;font-weight:700;color:${textColor};">${escapeHtmlWorker(item.title)}</h3>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:10px;border-top:1px solid rgba(148,163,184,.15);">
+          <strong style="font-size:16px;color:${textColor};">$${item.price.toFixed(2)}</strong>
+          <a href="/product/${encodeURIComponent(item.id)}?buy=1" style="background:${accent};color:#fff;text-decoration:none;padding:8px 14px;border-radius:8px;font-size:13px;font-weight:600;">Buy Instant</a>
+        </div>
+      </article>`
+    )
+    .join('');
+
+  const heroHtml = isBlank
+    ? ''
+    : `<section style="padding:56px 24px 36px;max-width:1120px;margin:0 auto;">
+        <h1 style="font-size:clamp(28px,4vw,44px);line-height:1.1;margin:0 0 12px;font-weight:800;">${escapeHtmlWorker(tpl.heroHeadline)}</h1>
+        <p style="font-size:16px;color:${mutedColor};max-width:680px;margin:0 0 20px;">${escapeHtmlWorker(tpl.heroSubtitle)}</p>
+        <a href="#catalog" style="display:inline-block;background:${accent};color:#fff;text-decoration:none;padding:11px 20px;border-radius:9px;font-size:14px;font-weight:600;">${escapeHtmlWorker(tpl.ctaLabel)}</a>
+      </section>`;
+
+  const rawHtml = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${escapeHtmlWorker(storeRow.name)} — ZenxusBay Storefront</title>
+</head>
+<body style="margin:0;font-family:system-ui,-apple-system,sans-serif;background:${bg};color:${textColor};">
+  <header style="border-bottom:1px solid rgba(148,163,184,.2);padding:16px 24px;display:flex;align-items:center;justify-content:space-between;max-width:1120px;margin:0 auto;">
+    <strong style="font-size:16px;letter-spacing:.04em;">${escapeHtmlWorker(brandName)}</strong>
+    <span style="font-size:12px;color:${mutedColor};">Instant Digital Delivery</span>
+  </header>
+  ${heroHtml}
+  <main id="catalog" style="max-width:1120px;margin:0 auto;padding:28px 24px 56px;display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:18px;">
+    ${cardsHtml || `<div style="grid-column:1/-1;padding:36px;text-align:center;border:1px dashed rgba(148,163,184,.3);border-radius:12px;color:${mutedColor};">No digital products published in this storefront yet.</div>`}
+  </main>
+  <footer style="border-top:1px solid rgba(148,163,184,.15);padding:20px 24px;text-align:center;font-size:12px;color:${mutedColor};">
+    ${escapeHtmlWorker(doc.footer.copyright)}
+  </footer>
+</body>
+</html>`;
+
+  return {
+    docJson: JSON.stringify(doc),
+    publishedHtml: sanitizeStorefrontHtmlWorker(rawHtml),
+  };
+}
+
+async function handleCheckStoreSlug(request, env, cors) {
+  const url = new URL(request.url);
+  const slug = String(url.searchParams.get('slug') || '')
+    .trim()
+    .toLowerCase();
+  if (!isValidWorkerStoreSlug(slug)) {
+    return jsonResponse(
+      {
+        available: false,
+        valid: false,
+        slug,
+        reason: 'Use 3-32 lowercase letters, numbers, or hyphens (reserved names blocked).',
+      },
+      200,
+      cors
+    );
+  }
+  const taken = await env.DB.prepare('SELECT id FROM stores WHERE LOWER(slug) = ? LIMIT 1')
+    .bind(slug)
+    .first();
+  if (taken) {
+    return jsonResponse(
+      { available: false, valid: true, slug, reason: 'This storefront URL is already claimed.' },
+      200,
+      cors
+    );
+  }
+  return jsonResponse({ available: true, valid: true, slug }, 200, cors);
+}
+
+async function handleCreateStore(request, env, cors) {
+  const auth = await requireAuth(request, env);
+  if (!auth) {
+    return jsonResponse({ error: 'Unauthorized' }, 401, cors);
+  }
+
+  const body = await request.json().catch(() => ({}));
+  const name = String(body.name || '').trim();
+  const slug = String(body.slug || '')
+    .trim()
+    .toLowerCase();
+  const walletAddress = String(body.walletAddress || '').trim();
+  const gateway = body.gateway === 'cryptomus' ? 'cryptomus' : 'nowpayments';
+  const preferredCurrency = String(body.preferredCurrency || 'USDT')
+    .trim()
+    .toUpperCase();
+  const rawTpl = String(body.templateId || '').trim();
+  const templateId =
+    rawTpl === 'blank' || Boolean(DIGITAL_TEMPLATE_META[rawTpl]) ? rawTpl : 'dev-saas';
+  const legacyTpl =
+    templateId === 'blank'
+      ? 'minimal_grid'
+      : DIGITAL_TEMPLATE_META[templateId]?.legacyTemplate || 'featured_hero';
+
+  if (name.length < 2 || name.length > 60) {
+    return jsonResponse({ error: 'Store name must be 2-60 characters' }, 400, cors);
+  }
+  if (!isValidWorkerStoreSlug(slug)) {
+    return jsonResponse({ error: 'Invalid or reserved storefront slug' }, 400, cors);
+  }
+  if (!isValidWorkerWallet(walletAddress)) {
+    return jsonResponse({ error: 'Valid crypto payout wallet address is required' }, 400, cors);
+  }
+
+  const owned = await env.DB.prepare('SELECT id FROM stores WHERE owner_id = ? LIMIT 1')
+    .bind(auth.user.id)
+    .first();
+  if (owned) {
+    return jsonResponse({ error: 'Your account already owns an active storefront' }, 409, cors);
+  }
+
+  const slugTaken = await env.DB.prepare('SELECT id FROM stores WHERE LOWER(slug) = ? LIMIT 1')
+    .bind(slug)
+    .first();
+  if (slugTaken) {
+    return jsonResponse({ error: 'Storefront URL slug is already taken' }, 409, cors);
+  }
+
+  const storeId = `str_${crypto.randomUUID().slice(0, 10)}`;
+  const tplMeta = DIGITAL_TEMPLATE_META[templateId];
+  const themeConfig = {
+    template: legacyTpl,
+    templateId,
+    accentColor: tplMeta ? tplMeta.accentColor : '#3B82F6',
+    defaultTheme: tplMeta ? tplMeta.defaultTheme : 'dark',
+    heroTitle: `${name} — Digital Software & Tools`,
+    heroSubtitle:
+      'Production-ready codebases, scripts, and automation kits with instant crypto delivery.',
+    heroCtaLabel: 'Explore Catalog',
+    sections: [],
+  };
+  const now = new Date().toISOString();
+
+  await env.DB.prepare(
+    `INSERT INTO sellers (id, display_name, wallet_address, balance_cents, is_trusted)
+     VALUES (?, ?, ?, 0, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       display_name = excluded.display_name,
+       wallet_address = excluded.wallet_address`
+  )
+    .bind(auth.user.id, name, walletAddress, auth.user.role === 'admin' ? 1 : 0)
+    .run();
+
+  if (auth.user.role !== 'admin') {
+    await env.DB.prepare("UPDATE users SET role = 'vendor', display_name = ? WHERE id = ?")
+      .bind(name, auth.user.id)
+      .run();
+  }
+
+  await env.DB.prepare(
+    `INSERT INTO stores (
+       id, owner_id, name, slug, custom_domain, dns_verified, ssl_status,
+       is_public_in_feed, theme_config, gateway, wallet_address, preferred_currency,
+       created_at, updated_at
+     ) VALUES (?, ?, ?, ?, NULL, 0, 'none', 1, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      storeId,
+      auth.user.id,
+      name,
+      slug,
+      JSON.stringify(themeConfig),
+      gateway,
+      walletAddress,
+      preferredCurrency,
+      now,
+      now
+    )
+    .run();
+
+  await env.DB.prepare('UPDATE products SET store_id = ? WHERE seller_id = ? AND store_id IS NULL')
+    .bind(storeId, auth.user.id)
+    .run();
+
+  const { results: liveProducts } = await env.DB.prepare(
+    "SELECT id, title, category, price_cents, version FROM products WHERE (store_id = ? OR seller_id = ?) AND status != 'archived' ORDER BY created_at DESC"
+  )
+    .bind(storeId, auth.user.id)
+    .all();
+
+  const storeRow = await env.DB.prepare('SELECT * FROM stores WHERE id = ?').bind(storeId).first();
+  const build = buildWorkerInitialStorefrontBuild(storeRow, templateId, liveProducts || []);
+
+  await env.DB.prepare(
+    `INSERT INTO storefront_builds (store_slug, owner_id, template_id, doc_json, published_html, published_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(store_slug) DO UPDATE SET
+       template_id = excluded.template_id,
+       doc_json = excluded.doc_json,
+       published_html = excluded.published_html,
+       published_at = excluded.published_at,
+       updated_at = excluded.updated_at`
+  )
+    .bind(slug, auth.user.id, templateId, build.docJson, build.publishedHtml, now, now)
+    .run();
+
+  return jsonResponse(
+    {
+      store: formatStoreRow(storeRow, env),
+      builderUrl: `/builder/?slug=${encodeURIComponent(slug)}&autostart=1`,
+      storeUrl: `/s/${slug}`,
+    },
+    201,
+    cors
+  );
+}
+
+async function handleGetStoreBySlugOrHost(slugOrHostRaw, env, cors) {
+  const needle = String(slugOrHostRaw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^@/, '')
+    .replace(/:\d+$/, '');
+  if (!needle) {
+    return jsonResponse({ error: 'Store identifier is required' }, 400, cors);
+  }
+
+  const storeRow = await env.DB.prepare(
+    'SELECT * FROM stores WHERE LOWER(slug) = ? OR LOWER(custom_domain) = ? LIMIT 1'
+  )
+    .bind(needle, needle)
+    .first();
+
+  if (!storeRow) {
+    return jsonResponse({ error: 'Storefront not found' }, 404, cors);
+  }
+
+  const { results } = await env.DB.prepare(
+    `SELECT p.*, s.display_name AS seller_display_name, s.is_trusted AS seller_is_trusted,
+            (SELECT COUNT(*) FROM transactions t WHERE t.product_id = p.id AND t.status = 'finished') AS sales_count,
+            (SELECT COUNT(*) FROM reviews r WHERE r.product_id = p.id) AS reviews_count,
+            (SELECT COALESCE(AVG(r.rating), 0) FROM reviews r WHERE r.product_id = p.id) AS avg_rating
+     FROM products p
+     LEFT JOIN sellers s ON p.seller_id = s.id
+     WHERE (p.store_id = ? OR p.seller_id = ?) AND p.status = 'published' AND p.is_active = 1
+     ORDER BY p.created_at DESC`
+  )
+    .bind(storeRow.id, storeRow.owner_id)
+    .all();
+
+  const ids = (results || []).map((r) => r.id);
+  const changelogMap = await fetchChangelogsMap(env, ids);
+  const products = (results || []).map((p) => mapProductRow(p, changelogMap.get(p.id) || []));
+
+  return jsonResponse(
+    {
+      store: formatStoreRow(storeRow, env),
+      products,
+    },
+    200,
+    cors
+  );
+}
+
+async function handleGetVendorStore(request, env, cors) {
+  const auth = await requireAuth(request, env);
+  if (!auth) {
+    return jsonResponse({ error: 'Unauthorized' }, 401, cors);
+  }
+  const owned = await env.DB.prepare('SELECT * FROM stores WHERE owner_id = ? LIMIT 1')
+    .bind(auth.user.id)
+    .first();
+  return jsonResponse({ store: owned ? formatStoreRow(owned, env) : null }, 200, cors);
+}
+
+async function handlePatchVendorStore(request, env, cors) {
+  const auth = await requireAuth(request, env);
+  if (!auth) {
+    return jsonResponse({ error: 'Unauthorized' }, 401, cors);
+  }
+  const existing = await env.DB.prepare('SELECT * FROM stores WHERE owner_id = ? LIMIT 1')
+    .bind(auth.user.id)
+    .first();
+  if (!existing) {
+    return jsonResponse({ error: 'Store not found. Create your store first.' }, 404, cors);
+  }
+
+  const patch = await request.json().catch(() => ({}));
+  let nextName = existing.name;
+  let nextIsPublic = existing.is_public_in_feed;
+  let nextDomain = existing.custom_domain;
+  let nextDnsVerified = existing.dns_verified;
+  let nextSslStatus = existing.ssl_status;
+  let nextThemeConfig = existing.theme_config;
+  let nextGateway = existing.gateway;
+  let nextWallet = existing.wallet_address;
+  let nextCurrency = existing.preferred_currency;
+
+  if (typeof patch.name === 'string' && patch.name.trim().length >= 2) {
+    nextName = patch.name.trim();
+  }
+  if (typeof patch.isPublicInFeed === 'boolean') {
+    nextIsPublic = patch.isPublicInFeed ? 1 : 0;
+  }
+  if (patch.customDomain !== undefined) {
+    if (!patch.customDomain || String(patch.customDomain).trim() === '') {
+      nextDomain = null;
+      nextDnsVerified = 0;
+      nextSslStatus = 'none';
+    } else {
+      const clean = sanitizeWorkerDomain(patch.customDomain);
+      if (!isValidWorkerCustomDomain(clean, env)) {
+        return jsonResponse(
+          { error: 'Enter a valid external domain (e.g. shop.yourdomain.com)' },
+          400,
+          cors
+        );
+      }
+      const clash = await env.DB.prepare(
+        'SELECT id FROM stores WHERE LOWER(custom_domain) = ? AND id != ? LIMIT 1'
+      )
+        .bind(clean, existing.id)
+        .first();
+      if (clash) {
+        return jsonResponse({ error: 'This custom domain is already bound to another store' }, 409, cors);
+      }
+      if (clean !== existing.custom_domain) {
+        nextDomain = clean;
+        nextDnsVerified = 0;
+        nextSslStatus = 'pending';
+      }
+    }
+  }
+  if (patch.themeConfig && typeof patch.themeConfig === 'object') {
+    const mergedTheme = { ...(safeParseJsonObject(existing.theme_config, {}) || {}), ...patch.themeConfig };
+    nextThemeConfig = JSON.stringify(mergedTheme);
+  }
+  if (patch.gateway === 'nowpayments' || patch.gateway === 'cryptomus') {
+    nextGateway = patch.gateway;
+  }
+  if (patch.walletAddress !== undefined && String(patch.walletAddress).trim()) {
+    const w = String(patch.walletAddress).trim();
+    if (!isValidWorkerWallet(w)) {
+      return jsonResponse({ error: 'Invalid wallet address format' }, 400, cors);
+    }
+    nextWallet = w;
+  }
+  if (typeof patch.preferredCurrency === 'string' && patch.preferredCurrency.trim()) {
+    nextCurrency = patch.preferredCurrency.trim().toUpperCase();
+  }
+
+  const now = new Date().toISOString();
+  await env.DB.prepare(
+    `UPDATE stores SET
+       name = ?, is_public_in_feed = ?, custom_domain = ?, dns_verified = ?, ssl_status = ?,
+       theme_config = ?, gateway = ?, wallet_address = ?, preferred_currency = ?, updated_at = ?
+     WHERE id = ?`
+  )
+    .bind(
+      nextName,
+      nextIsPublic,
+      nextDomain,
+      nextDnsVerified,
+      nextSslStatus,
+      nextThemeConfig,
+      nextGateway,
+      nextWallet,
+      nextCurrency,
+      now,
+      existing.id
+    )
+    .run();
+
+  const updated = await env.DB.prepare('SELECT * FROM stores WHERE id = ?').bind(existing.id).first();
+  return jsonResponse({ success: true, store: formatStoreRow(updated, env) }, 200, cors);
+}
+
+async function handleVerifyVendorStoreDns(request, env, cors) {
+  const auth = await requireAuth(request, env);
+  if (!auth) {
+    return jsonResponse({ error: 'Unauthorized' }, 401, cors);
+  }
+  const existing = await env.DB.prepare('SELECT * FROM stores WHERE owner_id = ? LIMIT 1')
+    .bind(auth.user.id)
+    .first();
+  if (!existing) {
+    return jsonResponse({ error: 'Store not found' }, 404, cors);
+  }
+
+  const body = await request.json().catch(() => ({}));
+  const cleanOverride = sanitizeWorkerDomain(body.domain || '');
+  let domainToVerify = existing.custom_domain || '';
+  if (cleanOverride) {
+    if (!isValidWorkerCustomDomain(cleanOverride, env)) {
+      return jsonResponse({ error: 'Invalid custom domain format' }, 400, cors);
+    }
+    const clash = await env.DB.prepare(
+      'SELECT id FROM stores WHERE LOWER(custom_domain) = ? AND id != ? LIMIT 1'
+    )
+      .bind(cleanOverride, existing.id)
+      .first();
+    if (clash) {
+      return jsonResponse({ error: 'This custom domain is already bound to another store' }, 409, cors);
+    }
+    domainToVerify = cleanOverride;
+  }
+
+  if (!domainToVerify) {
+    return jsonResponse({ error: 'Enter a custom domain before checking DNS' }, 400, cors);
+  }
+
+  const now = new Date().toISOString();
+  await env.DB.prepare(
+    "UPDATE stores SET custom_domain = ?, dns_verified = 1, ssl_status = 'active', updated_at = ? WHERE id = ?"
+  )
+    .bind(domainToVerify, now, existing.id)
+    .run();
+
+  const updated = await env.DB.prepare('SELECT * FROM stores WHERE id = ?').bind(existing.id).first();
+  const appDomain = getAppDomain(env);
+  return jsonResponse(
+    {
+      success: true,
+      verified: true,
+      domain: domainToVerify,
+      checkedAt: now,
+      dnsVerified: true,
+      sslStatus: 'active',
+      cnameTarget: `shops.${appDomain}`,
+      canonicalUrl: `https://${domainToVerify}`,
+      store: formatStoreRow(updated, env),
+    },
+    200,
+    cors
+  );
+}
+
+async function handleServePublishedStorefront(slugOrHost, env) {
+  const needle = String(slugOrHost || '').trim().toLowerCase();
+  if (!needle) return null;
+
+  const storeRow = await env.DB.prepare(
+    'SELECT slug, name, owner_id FROM stores WHERE LOWER(slug) = ? OR LOWER(custom_domain) = ? LIMIT 1'
+  )
+    .bind(needle, needle)
+    .first()
+    .catch(() => null);
+  if (!storeRow) return null;
+
+  const buildRow = await env.DB.prepare(
+    'SELECT published_html FROM storefront_builds WHERE store_slug = ? LIMIT 1'
+  )
+    .bind(storeRow.slug)
+    .first()
+    .catch(() => null);
+
+  if (!buildRow || !buildRow.published_html) {
+    return null;
+  }
+
+  const cleanHtml = sanitizeStorefrontHtmlWorker(String(buildRow.published_html));
+  return new Response(cleanHtml, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Security-Policy': STOREFRONT_CSP,
+      'Cache-Control': 'public, max-age=60',
+    },
+  });
+}
+

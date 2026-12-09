@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  builderApplyTemplateInStore,
+  builderBootstrapInStore,
+  builderPublishInStore,
   checkStoreSlugInStore,
   confirm2faInStore,
   createMarketplaceStore,
@@ -16,6 +19,7 @@ import {
   getAdminOverviewFromStore,
   getProductDetailFromStore,
   getPublishedProductsFromStore,
+  getPublishedStorefrontHtmlInStore,
   getStoreBySlugOrHostInStore,
   getVendorProductsFromStore,
   getVendorStatsFromStore,
@@ -694,5 +698,100 @@ test('Telegram Login Widget HMAC-SHA256 verification and expired auth_date rejec
   );
   assert.equal(expRes.status, 401);
 });
+
+test('Store Engine 2.0 integration: bootstrap auth, template switching, blank mode, XSS sanitization, and DNS domain bind', () => {
+  const store = createMarketplaceStore();
+  const ownerSeller = setupVendor(store, 'builder-owner@zenxus.dev', 'BuilderOwner', true);
+  const outsiderSeller = setupVendor(store, 'other-vendor@zenxus.dev', 'OtherVendor', true);
+
+  // Create a live digital product first
+  const fileKey = uploadFakeFile(store, ownerSeller.id, 'worker-kit.zip');
+  const createdProd = createProductInStore(store, ownerSeller, {
+    title: 'Cloudflare Worker Auth Kit',
+    priceUSD: 49,
+    category: 'Scripts & Code',
+    b2_file_key: fileKey,
+    fileName: 'worker-kit.zip',
+    fileSize: '4.2 MB',
+    deliveryType: 'file',
+    version: '2.1.0',
+  });
+  assert.equal(createdProd.status, 201);
+  const liveProdId = String(createdProd.body.id);
+
+  // Create store with dev-saas template
+  const createdStore = createStoreInStore(store, ownerSeller.id, {
+    name: 'EdgeForge Labs',
+    slug: 'edgeforge',
+    templateId: 'dev-saas',
+    walletAddress: '0x1111111111111111111111111111111111111111',
+  });
+  assert.equal(createdStore.status, 201);
+
+  // Unauthorized & non-owner bootstrap rejected (401 / 403)
+  assert.equal(builderBootstrapInStore(store, 'edgeforge', undefined, 'vendor').status, 401);
+  assert.equal(builderBootstrapInStore(store, 'edgeforge', outsiderSeller.id, 'vendor').status, 403);
+
+  // Owner bootstrap loads live product SKU mapped with License + stock 999
+  const boot = builderBootstrapInStore(store, 'edgeforge', ownerSeller.id, 'vendor');
+  assert.equal(boot.status, 200);
+  const bootCatalog = boot.body.catalog as Array<{ id: string; sku: string; sizes: string[]; stock: number }>;
+  const liveSku = bootCatalog.find((item) => item.id === liveProdId);
+  assert.ok(liveSku);
+  assert.equal(liveSku.sku, liveProdId.toUpperCase());
+  assert.deepEqual(liveSku.sizes, ['License']);
+  assert.equal(liveSku.stock, 999);
+
+  // Switching template to blank hides Hero/Trust/Featured and keeps Header/Catalog/Footer visible + live catalog intact
+  const blankApplied = builderApplyTemplateInStore(
+    store,
+    { slug: 'edgeforge', templateId: 'blank', publishNow: true },
+    ownerSeller.id,
+    'vendor'
+  );
+  assert.equal(blankApplied.status, 200);
+  const blankDoc = blankApplied.body.doc as {
+    pageOrder: string[];
+    pages: { home: { pageOrder: string[] } };
+    nodes: Record<string, { visible: boolean }>;
+  };
+  assert.deepEqual(blankDoc.pageOrder, blankDoc.pages.home.pageOrder);
+  assert.equal(blankDoc.nodes['global-header'].visible, true);
+  assert.equal(blankDoc.nodes['page-catalog'].visible, true);
+  assert.equal(blankDoc.nodes['global-footer'].visible, true);
+  assert.equal(blankDoc.nodes['page-hero'].visible, false);
+  assert.equal(blankDoc.nodes['page-trust-badges'].visible, false);
+  assert.equal(blankDoc.nodes['page-featured-collection'].visible, false);
+  assert.equal((blankApplied.body.catalog as Array<{ id: string }>).some((item) => item.id === liveProdId), true);
+
+  // Publish strips XSS scripts & inline handlers while retaining direct ZenxusBay checkout links
+  const pubRes = builderPublishInStore(
+    store,
+    {
+      slug: 'edgeforge',
+      templateId: 'dev-saas',
+      doc: blankApplied.body.doc as Parameters<typeof builderPublishInStore>[1]['doc'],
+      publishedHtml: `<!doctype html><html><body><h1>EdgeForge</h1><script>alert('xss')</script><a href="/product/${liveProdId}?buy=1" onclick="evil()">Buy Now</a></body></html>`,
+    },
+    ownerSeller.id,
+    'vendor'
+  );
+  assert.equal(pubRes.status, 200);
+
+  const htmlRes = getPublishedStorefrontHtmlInStore(store, 'edgeforge');
+  assert.equal(htmlRes.found, true);
+  assert.ok(htmlRes.html?.includes(`/product/${liveProdId}?buy=1`));
+  assert.equal(htmlRes.html?.includes('<script>alert'), false);
+  assert.equal(htmlRes.html?.includes('onclick='), false);
+
+  // PublishModal DNS verify accepts domain override and returns verified + domain
+  const dnsCheck = verifyVendorStoreDnsInStore(store, ownerSeller.id, 'shop.edgeforge.io');
+  assert.equal(dnsCheck.status, 200);
+  assert.equal(dnsCheck.body.verified, true);
+  assert.equal(dnsCheck.body.domain, 'shop.edgeforge.io');
+  assert.equal(getPublishedStorefrontHtmlInStore(store, 'shop.edgeforge.io').found, true);
+});
+
+
 
 

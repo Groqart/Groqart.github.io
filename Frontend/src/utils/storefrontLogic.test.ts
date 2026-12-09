@@ -38,6 +38,7 @@ test('slugifyStoreName and isValidStoreSlug validate slugs and block reserved pa
   assert.equal(slugifyStoreName('CyberCode Studio!'), 'cybercode-studio');
   assert.equal(isValidStoreSlug('cybercode'), true);
   assert.equal(isValidStoreSlug('admin'), false);
+  assert.equal(isValidStoreSlug('builder'), false);
   assert.equal(isValidStoreSlug('vendor'), false);
   assert.equal(isValidStoreSlug('ab'), false);
 });

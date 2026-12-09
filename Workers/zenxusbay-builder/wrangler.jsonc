@@ -1,0 +1,24 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "zenxusbay-builder",
+  "main": "worker.ts",
+  "compatibility_date": "2026-11-08",
+  "assets": {
+    "directory": "dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/builder/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "nexusbyte-db",
+      "database_id": "13e08eb2-6c0c-4e69-9aa8-e55c8ae0465a"
+    }
+  ],
+  "vars": {
+    "APP_DOMAIN": "nexusbyte.de5.net",
+    "ALLOWED_ORIGIN": "https://nexusbyte.de5.net",
+    "AI_MODEL": "gemini-2.5-flash"
+  }
+}

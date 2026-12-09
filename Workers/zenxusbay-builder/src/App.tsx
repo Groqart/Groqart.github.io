@@ -1,3 +1,390 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertCircle, ArrowLeft, Loader2, Lock, X } from 'lucide-react';
+import type {
+  AiAuditRecommendation,
+  AiMerchandisingAuditResult,
+  AiProviderConfig,
+  BottomDockTab,
+  Breakpoint,
+  BuilderBootstrapResponse,
+  BuilderStoreSummary,
+  CampaignSnapshot,
+  CanvasMode,
+  CartItem,
+  ColorSwatch,
+  CopiedCardStyle,
+  CustomMediaAsset,
+  DigitalTemplateMode,
+  EditorComplexity,
+  HistoryState,
+  InteractionState,
+  Locale,
+  PageTemplateId,
+  ProductSku,
+  RsiMemory,
+  SmartCardPreset,
+  SplitViewMode,
+  StoreAutomationRule,
+  StoreDocument,
+  StorePlugin,
+  ThemePresetId,
+  ThemeTokens,
+  TokenHighlightType,
+  WebhookConfig,
+  WorkspaceLayoutPreset,
+} from './engine/types';
+import {
+  createDefaultRsiMemory,
+  RsiAutoHealCircuitBreaker,
+  type RsiAutoOptimizeProposal,
+} from './engine/rsiPluginLoop';
+import {
+  createDefaultCampaignSnapshots,
+  createInitialStoreDocument,
+  DIGITAL_PLACEHOLDER_CATALOG,
+} from './engine/initialData';
+import { buildInitialStoreDoc, syncGridCardsWithCatalog } from './engine/digitalAdapter';
+import {
+  addCardFromSku,
+  applyAiRecommendationsToDoc,
+  applyCardStyleSnapshot,
+  applySmartCardPreset,
+  createCustomPage,
+  createHistory,
+  deleteCardNode,
+  deleteCustomPage,
+  duplicateCardNode,
+  evaluateAutomationRules,
+  extractCardStyleSnapshot,
+  getPageOrderForPage,
+  insertSectionAt,
+  migrateStoreDocument,
+  moveCardNode,
+  movePageSection,
+  pushHistory,
+  redoHistory,
+  reorderCardToIndex,
+  reorderPageSection,
+  setPageOrderForPage,
+  toggleNodeLock,
+  toggleNodeVisibility,
+  undoHistory,
+} from './engine/storeEngine';
+import {
+  applyAiCopyUpgradeFallback,
+  applyAiPaletteHarmonizeFallback,
+  applyThemePresetToDocument,
+  generateStyleMatchedFallbackPlugin,
+  getThemePresetById,
+} from './engine/presets';
+import {
+  COMMUNITY_SEED_PLUGINS,
+  createBlankPluginTemplate,
+  SYSTEM_FAQ_ACCORDION_PLUGIN,
+  SYSTEM_FLASH_BANNER_PLUGIN,
+  SYSTEM_INTERACTIVE_MAP_PLUGIN,
+  SYSTEM_LEAD_FORM_PLUGIN,
+  SYSTEM_LOOKBOOK_BANNER_PLUGIN,
+  SYSTEM_PLUGINS,
+  SYSTEM_PRICING_TABLE_PLUGIN,
+  SYSTEM_STEPS_TIMELINE_PLUGIN,
+  SYSTEM_TESTIMONIALS_GRID_PLUGIN,
+  SYSTEM_TEXT_MEDIA_SPLIT_PLUGIN,
+} from './engine/systemPlugins';
+import {
+  bindPluginToCardNode,
+  extractDefaultPropsFromSchema,
+  forkPlugin,
+  insertCustomPluginSection,
+} from './engine/pluginEngine';
+import { createDefaultFreeformSection, createFreeformElement } from './engine/freeformEngine';
+import { callUnifiedAi, extractJsonFromText, getAuthHeaders, loadByokConfig } from './engine/aiProviderClient';
+import { tr } from './i18n/translations';
+import { TopBar } from './components/TopBar';
+import { HierarchyPanel } from './components/HierarchyPanel';
+import { AssetsPanel } from './components/AssetsPanel';
+import { StorefrontViewport } from './components/StorefrontViewport';
+import { InspectorPanel } from './components/InspectorPanel';
+import { BottomDockPanel } from './components/BottomDockPanel';
+import { ContentDrawerModal } from './components/ContentDrawerModal';
+import { NewStoreWizardModal } from './components/NewStoreWizardModal';
+import { OnboardingTour } from './components/OnboardingTour';
+import { PublishModal } from './components/PublishModal';
+import { AiAuditModal } from './components/AiAuditModal';
+import { AiProviderSettingsModal } from './components/AiProviderSettingsModal';
+import { CsvImportModal } from './components/CsvImportModal';
+
+const WORKSPACE_STORAGE_PREFIX = 'store-engine-workspace-v4';
+
+function getWorkspaceStorageKey(storeSlug: string): string {
+  return `${WORKSPACE_STORAGE_PREFIX}:${storeSlug}`;
+}
+
+interface PersistedWorkspaceSnapshot {
+  templateId?: DigitalTemplateMode;
+  doc?: StoreDocument;
+  snapshots?: CampaignSnapshot[];
+  userPlugins?: StorePlugin[];
+  customMedia?: CustomMediaAsset[];
+  onboardingCompleted?: boolean;
+  updatedAt?: string;
+}
+
+export default function App() {
+  const [storeInfo, setStoreInfo] = useState<BuilderStoreSummary | null>(null);
+  const [templateId, setTemplateId] = useState<DigitalTemplateMode>('dev-saas');
+  const [templateSwitching, setTemplateSwitching] = useState(false);
+  const [pendingTemplateMode, setPendingTemplateMode] = useState<DigitalTemplateMode | null>(null);
+  const [bootstrapLoading, setBootstrapLoading] = useState(true);
+  const [bootstrapError, setBootstrapError] = useState<{ status: number; message: string } | null>(null);
+
+  const [catalog, setCatalog] = useState<ProductSku[]>(DIGITAL_PLACEHOLDER_CATALOG);
+  const [isPlaceholderCatalog, setIsPlaceholderCatalog] = useState(true);
+
+  const [history, setHistory] = useState<HistoryState>(() =>
+    createHistory(createInitialStoreDocument(DIGITAL_PLACEHOLDER_CATALOG)),
+  );
+  const doc = history.present;
+
+  const [locale, setLocale] = useState<Locale>('ru');
+  const [syncStatus, setSyncStatus] = useState<'saved' | 'saving'>('saved');
+  const [toast, setToast] = useState<string | null>(null);
+
+  const [selectedId, setSelectedId] = useState<string>('card-1');
+  const [selectedFreeformElementId, setSelectedFreeformElementId] = useState<string | null>(null);
+  const [activePage, setActivePage] = useState<PageTemplateId>('home');
+  const [pdpSkuId, setPdpSkuId] = useState<string>(DIGITAL_PLACEHOLDER_CATALOG[0]?.id ?? 'demo-sku-01');
+
+  const [breakpoint, setBreakpoint] = useState<Breakpoint>('desktop');
+  const [splitView, setSplitView] = useState(false);
+  const [splitMode, setSplitMode] = useState<SplitViewMode>('responsive');
+  const [canvasMode, setCanvasMode] = useState<CanvasMode>('design');
+  const [complexity, setComplexity] = useState<EditorComplexity>('lite');
+  const [activeInspectorState, setActiveInspectorState] = useState<InteractionState>('normal');
+  const [zoom, setZoom] = useState(1);
+  const [showGuides, setShowGuides] = useState(false);
+  const [hoveredTokenType, setHoveredTokenType] = useState<TokenHighlightType>(null);
+
+  const [cart, setCart] = useState<CartItem[]>([]);
+  const [wishlist, setWishlist] = useState<string[]>([]);
+  const [cartOpen, setCartOpen] = useState(false);
+  const [appliedPromo, setAppliedPromo] = useState<string | null>(null);
+  const [copiedCardStyle, setCopiedCardStyle] = useState<CopiedCardStyle | null>(null);
+
+  const [snapshots, setSnapshots] = useState<CampaignSnapshot[]>(() => createDefaultCampaignSnapshots());
+  const [activeSnapshotId, setActiveSnapshotId] = useState<string>('snap-default');
+  const [abSnapshotAId, setAbSnapshotAId] = useState<string>('snap-default');
+  const [abSnapshotBId, setAbSnapshotBId] = useState<string>('snap-launch');
+
+  const [userPlugins, setUserPlugins] = useState<StorePlugin[]>([]);
+  const marketplacePlugins = COMMUNITY_SEED_PLUGINS;
+  const [customMedia, setCustomMedia] = useState<CustomMediaAsset[]>([]);
+  const [byokConfig, setByokConfig] = useState<AiProviderConfig>(() => loadByokConfig());
+  const [rsiMemory, setRsiMemory] = useState<RsiMemory>(() => createDefaultRsiMemory());
+
+  const [workspaceLayout, setWorkspaceLayout] = useState<WorkspaceLayoutPreset>('default');
+  const [leftSidebarCollapsed, setLeftSidebarCollapsed] = useState(false);
+  const [rightSidebarCollapsed, setRightSidebarCollapsed] = useState(false);
+  const [bottomDockOpen, setBottomDockOpen] = useState(false);
+  const [bottomDockTab, setBottomDockTab] = useState<BottomDockTab>('data-table');
+  const [bottomDockHeight, setBottomDockHeight] = useState(280);
+  const [ideFullscreen, setIdeFullscreen] = useState(false);
+  const [ideState, setIdeState] = useState<{ pluginId: string; targetNodeId?: string } | null>(null);
+
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [onboardingCompleted, setOnboardingCompleted] = useState(true);
+  const [onboardingTourActive, setOnboardingTourActive] = useState(false);
+  const [publishOpen, setPublishOpen] = useState(false);
+  const [aiAuditOpen, setAiAuditOpen] = useState(false);
+  const [aiSettingsOpen, setAiSettingsOpen] = useState(false);
+  const [csvImportOpen, setCsvImportOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [contentDrawerOpen, setContentDrawerOpen] = useState(false);
+
+  const syncTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const circuitBreakerRef = useRef<RsiAutoHealCircuitBreaker>(new RsiAutoHealCircuitBreaker());
+  const hydratedSlugRef = useRef<string | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  const pluginRegistry = useMemo(() => {
+    const map: Record<string, StorePlugin> = {};
+    for (const p of SYSTEM_PLUGINS) map[p.id] = p;
+    for (const p of marketplacePlugins) map[p.id] = p;
+    for (const p of userPlugins) map[p.id] = p;
+    return map;
+  }, [marketplacePlugins, userPlugins]);
+
+  const marketplaceMap = useMemo(() => {
+    const map: Record<string, StorePlugin> = {};
+    for (const p of SYSTEM_PLUGINS) map[p.id] = p;
+    for (const p of marketplacePlugins) map[p.id] = p;
+    return map;
+  }, [marketplacePlugins]);
+
+  const previewEvalResult = useMemo(() => {
+    const cartItemCount = cart.reduce((sum, item) => sum + item.quantity, 0);
+    const cartTotal = cart.reduce((sum, item) => {
+      const sku = catalog.find((s) => s.id === item.skuId);
+      return sum + (sku?.price ?? 0) * item.quantity;
+    }, 0);
+    return evaluateAutomationRules(doc, {
+      cartTotal,
+      cartItemCount,
+      appliedPromo: appliedPromo ?? undefined,
+      catalog,
+    });
+  }, [appliedPromo, cart, catalog, doc]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const params = new URLSearchParams(window.location.search);
+    const slug = (params.get('slug') || '').trim();
+    const endpoint = slug
+      ? `/builder/api/bootstrap?slug=${encodeURIComponent(slug)}`
+      : '/builder/api/bootstrap';
+
+    async function loadBootstrap() {
+      setBootstrapLoading(true);
+      setBootstrapError(null);
+      try {
+        const res = await fetch(endpoint, {
+          headers: {
+            ...getAuthHeaders(),
+          },
+        });
+        const data = (await res.json().catch(() => ({}))) as Partial<BuilderBootstrapResponse> & {
+          error?: string;
+        };
+        if (!res.ok || !data.store || !data.doc) {
+          if (!cancelled) {
+            setBootstrapError({
+              status: res.status || 500,
+              message: data.error || `Failed to bootstrap builder (${res.status})`,
+            });
+          }
+          return;
+        }
+
+        const liveCatalog =
+          Array.isArray(data.catalog) && data.catalog.length > 0
+            ? data.catalog
+            : DIGITAL_PLACEHOLDER_CATALOG;
+        const serverTemplateId: DigitalTemplateMode = data.templateId || 'dev-saas';
+        let initialDoc = syncGridCardsWithCatalog(
+          migrateStoreDocument(data.doc),
+          liveCatalog,
+        );
+        let restoredSnapshots = createDefaultCampaignSnapshots(initialDoc);
+        let restoredPlugins: StorePlugin[] = [];
+        let restoredMedia: CustomMediaAsset[] = [];
+        let completedTour = true;
+
+        try {
+          const rawSaved = localStorage.getItem(getWorkspaceStorageKey(data.store.slug));
+          if (rawSaved) {
+            const parsed = JSON.parse(rawSaved) as PersistedWorkspaceSnapshot;
+            if (parsed.doc && parsed.templateId === serverTemplateId) {
+              initialDoc = syncGridCardsWithCatalog(
+                migrateStoreDocument(parsed.doc),
+                liveCatalog,
+              );
+            }
+            if (Array.isArray(parsed.snapshots) && parsed.snapshots.length > 0) {
+              restoredSnapshots = parsed.snapshots;
+            }
+            if (Array.isArray(parsed.userPlugins)) {
+              restoredPlugins = parsed.userPlugins;
+            }
+            if (Array.isArray(parsed.customMedia)) {
+              restoredMedia = parsed.customMedia;
+            }
+            if (typeof parsed.onboardingCompleted === 'boolean') {
+              completedTour = parsed.onboardingCompleted;
+            }
+          }
+        } catch {
+          // ignore corrupted local workspace cache
+        }
+
+        if (cancelled) return;
+        hydratedSlugRef.current = data.store.slug;
+        setStoreInfo(data.store);
+        setTemplateId(serverTemplateId);
+        setCatalog(liveCatalog);
+        setIsPlaceholderCatalog(
+          liveCatalog.length === 0 || liveCatalog.every((sku) => sku.isPlaceholder),
+        );
+        setHistory(createHistory(initialDoc));
+        setSnapshots(restoredSnapshots);
+        setUserPlugins(restoredPlugins);
+        setCustomMedia(restoredMedia);
+        setOnboardingCompleted(completedTour);
+        setWizardOpen(false);
+        setOnboardingTourActive(false);
+
+        const firstCard = initialDoc.nodes['page-grid']?.childrenIds[0];
+        setSelectedId(firstCard || 'page-grid');
+        setPdpSkuId(liveCatalog[0]?.id ?? 'demo-sku-01');
+      } catch (err) {
+        if (!cancelled) {
+          setBootstrapError({
+            status: 500,
+            message: err instanceof Error ? err.message : 'Unable to reach builder API.',
+          });
+        }
+      } finally {
+        if (!cancelled) {
+          setBootstrapLoading(false);
+        }
+      }
+    }
+
+    void loadBootstrap();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!storeInfo?.slug || hydratedSlugRef.current !== storeInfo.slug || bootstrapLoading) return;
+    const payload: PersistedWorkspaceSnapshot = {
+      templateId,
+      doc,
+      snapshots,
+      userPlugins,
+      customMedia,
+      onboardingCompleted,
+      updatedAt: new Date().toISOString(),
+    };
+    try {
+      localStorage.setItem(getWorkspaceStorageKey(storeInfo.slug), JSON.stringify(payload));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [
+    bootstrapLoading,
+    customMedia,
+    doc,
+    onboardingCompleted,
+    snapshots,
+    storeInfo?.slug,
+    templateId,
+    userPlugins,
+  ]);
+
   const commitDoc = useCallback((updater: (prev: StoreDocument) => StoreDocument) => {
     setHistory((prev) => pushHistory(prev, updater(prev.present)));
     setSyncStatus('saving');
@@ -92,6 +479,7 @@
           Boolean(target.closest('.monaco-editor')));
 
       if (e.key === 'Escape') {
+        setPendingTemplateMode(null);
         setWizardOpen(false);
         setOnboardingTourActive(false);
         setPublishOpen(false);
@@ -1749,7 +2137,7 @@
         currentTemplateId={templateId}
         switching={templateSwitching}
         liveProductCount={liveProductCount}
-        onSelectTemplate={(mode) => void handleSelectTemplate(mode)}
+        onSelectTemplate={(mode) => setPendingTemplateMode(mode)}
         onClose={() => {
           const shouldShowTour = !onboardingCompleted;
           setOnboardingCompleted(true);
@@ -1757,6 +2145,57 @@
           if (shouldShowTour) setOnboardingTourActive(true);
         }}
       />
+
+      {pendingTemplateMode && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={locale === 'ru' ? 'Подтверждение смены шаблона' : 'Confirm Template Switch'}
+          onClick={() => !templateSwitching && setPendingTemplateMode(null)}
+          className="fixed inset-0 z-[60] bg-black/80 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-[#161920] border border-white/15 rounded-2xl p-5 shadow-2xl space-y-4"
+          >
+            <div className="space-y-1.5">
+              <h3 className="text-sm font-semibold text-white">
+                {locale === 'ru'
+                  ? 'Переключить шаблон оформления?'
+                  : 'Overwrite current layout with template?'}
+              </h3>
+              <p className="text-xs text-zinc-400 leading-relaxed">
+                {locale === 'ru'
+                  ? 'Текущий макет и секции будут заменены выбранным шаблоном. Живые цифровые товары продавца в D1 останутся нетронутыми.'
+                  : 'Your current layout and sections will be replaced by the selected template. Your live digital products in D1 will remain intact.'}
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={templateSwitching}
+                onClick={() => setPendingTemplateMode(null)}
+                className="px-3.5 py-2 rounded-lg bg-white/5 hover:bg-white/10 text-xs font-medium text-zinc-300"
+              >
+                {locale === 'ru' ? 'Отмена' : 'Cancel'}
+              </button>
+              <button
+                type="button"
+                disabled={templateSwitching}
+                onClick={() => {
+                  const chosen = pendingTemplateMode;
+                  setPendingTemplateMode(null);
+                  if (chosen) void handleSelectTemplate(chosen);
+                }}
+                className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white inline-flex items-center gap-1.5"
+              >
+                {templateSwitching && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{locale === 'ru' ? 'Применить шаблон' : 'Apply Template'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <OnboardingTour
         open={onboardingTourActive}

@@ -1381,7 +1381,12 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         sendJson(res, 401, { error: 'Unauthorized' });
         return true;
       }
-      const result = verifyVendorStoreDnsInStore(store, auth.user.id);
+      const body = await readJsonBody(req);
+      const result = verifyVendorStoreDnsInStore(
+        store,
+        auth.user.id,
+        typeof body.domain === 'string' ? body.domain : undefined
+      );
       sendJson(res, result.status, result.body);
       return true;
     }

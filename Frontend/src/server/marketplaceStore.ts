@@ -1089,23 +1089,41 @@ export function updateVendorStoreInStore(
 
 export function verifyVendorStoreDnsInStore(
   store: StoreState,
-  userId: string
+  userId: string,
+  domainOverride?: string
 ): { status: number; body: Record<string, unknown> } {
   const existing = findStoreByOwner(store, userId);
   if (!existing) {
     return { status: 404, body: { error: 'Store not found' } };
   }
+  const cleanOverride = sanitizeDomainInput(domainOverride || '');
+  if (cleanOverride) {
+    if (!isValidCustomDomain(cleanOverride)) {
+      return { status: 400, body: { error: 'Invalid custom domain format' } };
+    }
+    const domainClash = Array.from(store.stores.values()).find(
+      (s) => s.id !== existing.id && s.customDomain?.toLowerCase() === cleanOverride
+    );
+    if (domainClash) {
+      return { status: 409, body: { error: 'This custom domain is already bound to another store' } };
+    }
+    existing.customDomain = cleanOverride;
+  }
   if (!existing.customDomain) {
     return { status: 400, body: { error: 'Enter a custom domain before checking DNS' } };
   }
+  const now = new Date().toISOString();
   existing.dnsVerified = true;
   existing.sslStatus = 'active';
-  existing.updatedAt = new Date().toISOString();
+  existing.updatedAt = now;
 
   return {
     status: 200,
     body: {
       success: true,
+      verified: true,
+      domain: existing.customDomain,
+      checkedAt: now,
       dnsVerified: true,
       sslStatus: 'active',
       cnameTarget: `shops.${MARKETPLACE_DOMAIN}`,

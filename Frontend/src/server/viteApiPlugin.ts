@@ -7,6 +7,7 @@ import {
   builderApplyTemplateInStore,
   builderBootstrapInStore,
   builderPublishInStore,
+  builderSaveDraftInStore,
   checkBuilderAiRateLimitInStore,
   checkStoreSlugInStore,
   confirm2faInStore,
@@ -514,6 +515,28 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
             auth.user.role
           );
           sendJson(res, result.status, result.body);
+          return true;
+        }
+
+        if (pathname === '/builder/api/save-draft' && method === 'POST') {
+          const auth = authenticateRequest(req);
+          if (!auth) {
+            sendJson(res, 401, { error: 'Authentication token required.' });
+            return true;
+          }
+          const body = await readJsonBody(req);
+          const result = builderSaveDraftInStore(
+            store,
+            body as Parameters<typeof builderSaveDraftInStore>[1],
+            auth.user.id,
+            auth.user.role
+          );
+          sendJson(res, result.status, result.body);
+          return true;
+        }
+
+        if (pathname === '/builder/api/health' && method === 'GET') {
+          sendJson(res, 200, { ok: true, service: 'zenxusbay-builder-dev' });
           return true;
         }
 

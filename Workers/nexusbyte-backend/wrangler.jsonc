@@ -3,6 +3,13 @@
   "name": "nexusbyte-backend",
   "main": "worker.js",
   "compatibility_date": "2026-11-08",
+  "upload_source_maps": true,
+  "placement": {
+    "mode": "smart"
+  },
+  "observability": {
+    "enabled": true
+  },
   "d1_databases": [
     {
       "binding": "DB",
@@ -11,6 +18,9 @@
     }
   ],
   "vars": {
+    "ENVIRONMENT": "production",
+    "ALLOW_DEV_ORIGINS": "false",
+    "ALLOW_DEV_SANDBOX": "false",
     "APP_DOMAIN": "nexusbyte.de5.net",
     "APP_URL": "",
     "ALLOWED_ORIGIN": "https://nexusbyte.de5.net",

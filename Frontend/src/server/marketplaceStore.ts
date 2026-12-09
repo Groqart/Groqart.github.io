@@ -2635,6 +2635,7 @@ export function ensureStoreBuildInStore(
   templateId: DigitalTemplateMode;
   publishedHtml: string | null;
   publishedAt: string | null;
+  updatedAt: string | null;
 } {
   const catalog = loadLiveCatalogForStoreInStore(store, storeInternal);
   const existing = store.storeBuilds.get(storeInternal.slug);
@@ -2650,6 +2651,7 @@ export function ensureStoreBuildInStore(
         templateId: tplId,
         publishedHtml: existing.publishedHtml,
         publishedAt: existing.publishedAt,
+        updatedAt: existing.updatedAt ?? existing.publishedAt ?? null,
       };
     } catch {
       // recreate below
@@ -2691,6 +2693,7 @@ export function ensureStoreBuildInStore(
     templateId,
     publishedHtml: cleanHtml,
     publishedAt: now,
+    updatedAt: now,
   };
 }
 
@@ -2704,11 +2707,11 @@ export function builderBootstrapInStore(
     return { status: 401, body: { error: 'Authentication token required.' } };
   }
   const slug = normalizeBuilderSlug(slugRaw);
-  if (!slug) {
-    return { status: 400, body: { error: 'Missing required store slug.' } };
-  }
-  const target = findStoreBySlugInStore(store, slug);
+  const target = slug ? findStoreBySlugInStore(store, slug) : findStoreByOwner(store, requesterUserId);
   if (!target) {
+    if (!slug) {
+      return { status: 404, body: { error: 'Create a storefront first before opening the visual builder.' } };
+    }
     return { status: 404, body: { error: `Store "${slug}" not found.` } };
   }
   if (target.ownerId !== requesterUserId && requesterRole !== 'admin') {
@@ -2717,6 +2720,7 @@ export function builderBootstrapInStore(
 
   const catalog = loadLiveCatalogForStoreInStore(store, target);
   const build = ensureStoreBuildInStore(store, target);
+  const storedRecord = store.storeBuilds.get(target.slug);
 
   return {
     status: 200,
@@ -2732,6 +2736,7 @@ export function builderBootstrapInStore(
       doc: build.doc,
       templateId: build.templateId,
       publishedAt: build.publishedAt,
+      updatedAt: storedRecord?.updatedAt || build.publishedAt,
     },
   };
 }
@@ -2852,8 +2857,65 @@ export function builderPublishInStore(
     status: 200,
     body: {
       ok: true,
+      slug: target.slug,
       publishedAt: now,
+      updatedAt: now,
+      liveUrl: `/s/${target.slug}`,
       storeUrl: `/s/${target.slug}`,
+    },
+  };
+}
+
+export function builderSaveDraftInStore(
+  store: StoreState,
+  input: {
+    slug?: string;
+    doc?: StoreDocument;
+    templateId?: string;
+  },
+  requesterUserId?: string,
+  requesterRole?: UserRole
+): { status: number; body: Record<string, unknown> } {
+  if (!requesterUserId) {
+    return { status: 401, body: { error: 'Authentication token required.' } };
+  }
+  const slug = normalizeBuilderSlug(input.slug || '');
+  const target = slug ? findStoreBySlugInStore(store, slug) : findStoreByOwner(store, requesterUserId);
+  if (!target) {
+    return { status: 404, body: { error: slug ? `Store "${slug}" not found.` : 'Store not found.' } };
+  }
+  if (target.ownerId !== requesterUserId && requesterRole !== 'admin') {
+    return { status: 403, body: { error: 'Forbidden: you do not own this store.' } };
+  }
+  if (!input.doc || typeof input.doc !== 'object' || !input.doc.nodes) {
+    return { status: 400, body: { error: 'Invalid StoreDocument payload.' } };
+  }
+
+  const existing = store.storeBuilds.get(target.slug);
+  const catalog = loadLiveCatalogForStoreInStore(store, target);
+  const syncedDoc = syncGridCardsWithCatalog(input.doc, catalog);
+  const now = new Date().toISOString();
+  const tplId: DigitalTemplateMode =
+    input.templateId && VALID_BUILDER_TEMPLATE_MODES.has(input.templateId)
+      ? (input.templateId as DigitalTemplateMode)
+      : (existing?.templateId as DigitalTemplateMode) || 'dev-saas';
+
+  store.storeBuilds.set(target.slug, {
+    storeSlug: target.slug,
+    ownerId: target.ownerId,
+    templateId: tplId,
+    docJson: JSON.stringify(syncedDoc),
+    publishedHtml: existing?.publishedHtml ?? null,
+    publishedAt: existing?.publishedAt ?? null,
+    updatedAt: now,
+  });
+
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      slug: target.slug,
+      updatedAt: now,
     },
   };
 }

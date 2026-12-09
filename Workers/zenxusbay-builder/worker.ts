@@ -16,6 +16,13 @@ import type {
   ProductSku,
   StoreDocument,
 } from './src/engine/types.ts';
+import {
+  checkBoundedRateLimit,
+  getBuilderSecurityHeaders,
+  maskWorkerError,
+  resolveBuilderCorsOrigin,
+  validateSafeAiBaseUrl,
+} from './src/engine/workerSecurity.ts';
 
 interface D1PreparedStatement {
   bind(...values: unknown[]): D1PreparedStatement;
@@ -40,6 +47,8 @@ export interface BuilderEnv {
   AI_MODEL?: string;
   APP_DOMAIN?: string;
   ALLOWED_ORIGIN?: string;
+  ALLOW_DEV_ORIGINS?: string;
+  ENVIRONMENT?: string;
 }
 
 interface StoreRow {
@@ -77,54 +86,18 @@ const VALID_MODES = new Set<string>([
   ...DIGITAL_TEMPLATES.map((t) => t.id),
 ]);
 
-// Sliding-window in-memory AI rate limit (20 requests per 60 seconds per user)
+// Bounded sliding-window in-memory AI rate limit (20 requests per 60 seconds per user)
 const aiRateLimitMap = new Map<string, number[]>();
-
-function checkAiRateLimit(userId: string): { allowed: boolean; retryAfterSec: number } {
-  const now = Date.now();
-  const windowMs = 60_000;
-  const maxRequests = 20;
-  const history = (aiRateLimitMap.get(userId) || []).filter((ts) => now - ts < windowMs);
-  if (history.length >= maxRequests) {
-    const oldest = history[0] || now;
-    const retryAfterSec = Math.max(1, Math.ceil((windowMs - (now - oldest)) / 1000));
-    aiRateLimitMap.set(userId, history);
-    return { allowed: false, retryAfterSec };
-  }
-  history.push(now);
-  aiRateLimitMap.set(userId, history);
-  return { allowed: true, retryAfterSec: 0 };
-}
+const AI_FETCH_TIMEOUT_MS = 25_000;
 
 function getCorsHeaders(request: Request, env: BuilderEnv): Record<string, string> {
   const origin = request.headers.get('Origin') || '';
-  const appDomain = String(env.APP_DOMAIN || 'nexusbyte.de5.net').trim().toLowerCase();
-  const rawAllowed = String(env.ALLOWED_ORIGIN || `https://${appDomain}`)
-    .split(',')
-    .map((s) => s.trim().replace(/\/+$/, ''))
-    .filter(Boolean);
-  let allowOrigin = rawAllowed[0] || `https://${appDomain}`;
-  if (origin) {
-    try {
-      const host = new URL(origin).hostname.toLowerCase();
-      if (
-        rawAllowed.includes(origin) ||
-        host === appDomain ||
-        host.endsWith(`.${appDomain}`) ||
-        host === 'localhost' ||
-        host === '127.0.0.1' ||
-        host.endsWith('.pages.dev')
-      ) {
-        allowOrigin = origin;
-      }
-    } catch {
-      // keep default
-    }
-  }
+  const { allowOrigin } = resolveBuilderCorsOrigin(origin, env);
   return {
     'Access-Control-Allow-Origin': allowOrigin,
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    Vary: 'Origin',
   };
 }
 
@@ -133,6 +106,7 @@ function jsonRes(data: unknown, status = 200, cors: Record<string, string> = {})
     status,
     headers: {
       ...cors,
+      ...getBuilderSecurityHeaders(true),
       'Content-Type': 'application/json; charset=utf-8',
     },
   });
@@ -151,7 +125,7 @@ async function authenticateRequest(
 ): Promise<{ user: VerifiedJwtPayload | null; errorStatus?: number; errorMsg?: string }> {
   const secret = env.JWT_SECRET || '';
   if (!secret) {
-    return { user: null, errorStatus: 500, errorMsg: 'Server auth configuration missing (JWT_SECRET).' };
+    return { user: null, errorStatus: 500, errorMsg: 'Server auth configuration missing.' };
   }
   const token = extractBearerToken(request);
   if (!token) {
@@ -169,18 +143,27 @@ async function loadStoreAndAuthorize(
   slug: string,
   user: VerifiedJwtPayload,
 ): Promise<{ store?: StoreRow; errorStatus?: number; errorMsg?: string }> {
-  if (!slug) {
-    return { errorStatus: 400, errorMsg: 'Missing required store slug.' };
-  }
-  const store = await db
-    .prepare(
-      'SELECT id, owner_id, name, slug, custom_domain, theme_config FROM stores WHERE slug = ? LIMIT 1',
-    )
-    .bind(slug)
-    .first<StoreRow>();
+  const store = slug
+    ? await db
+        .prepare(
+          'SELECT id, owner_id, name, slug, custom_domain, theme_config FROM stores WHERE slug = ? LIMIT 1',
+        )
+        .bind(slug)
+        .first<StoreRow>()
+    : await db
+        .prepare(
+          'SELECT id, owner_id, name, slug, custom_domain, theme_config FROM stores WHERE owner_id = ? LIMIT 1',
+        )
+        .bind(String(user.sub))
+        .first<StoreRow>();
 
   if (!store) {
-    return { errorStatus: 404, errorMsg: `Store "${slug}" not found.` };
+    return {
+      errorStatus: 404,
+      errorMsg: slug
+        ? `Store "${slug}" not found.`
+        : 'Create a storefront first before opening the visual builder.',
+    };
   }
 
   if (store.owner_id !== user.sub && user.role !== 'admin') {
@@ -238,6 +221,7 @@ async function ensureStorefrontBuild(
   doc: StoreDocument;
   templateId: DigitalTemplateMode;
   publishedAt: string | null;
+  updatedAt: string;
 }> {
   const existing = await db
     .prepare(
@@ -257,6 +241,7 @@ async function ensureStorefrontBuild(
         doc: syncedDoc,
         templateId: tplId,
         publishedAt: existing.published_at,
+        updatedAt: existing.updated_at || existing.published_at || new Date().toISOString(),
       };
     } catch {
       // fall through to recreate clean build if corrupted JSON
@@ -305,6 +290,7 @@ async function ensureStorefrontBuild(
     doc: initialDoc,
     templateId,
     publishedAt: now,
+    updatedAt: now,
   };
 }
 
@@ -359,10 +345,14 @@ async function handleAiCompletion(
 
   if (provider === 'openai' || provider === 'openrouter') {
     if (!apiKey) throw new Error(`API key is required for ${provider}.`);
-    const endpoint =
-      provider === 'openrouter'
-        ? 'https://openrouter.ai/api/v1/chat/completions'
-        : `${String(body?.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '')}/chat/completions`;
+    let endpoint = 'https://openrouter.ai/api/v1/chat/completions';
+    if (provider !== 'openrouter') {
+      const checked = validateSafeAiBaseUrl(body?.baseUrl, 'https://api.openai.com/v1');
+      if (!checked.ok) {
+        throw new Error('error' in checked ? checked.error : 'Invalid AI baseUrl.');
+      }
+      endpoint = `${'url' in checked ? checked.url : 'https://api.openai.com/v1'}/chat/completions`;
+    }
     const res = await fetch(endpoint, {
       method: 'POST',
       headers: {
@@ -370,6 +360,7 @@ async function handleAiCompletion(
         Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify(buildOpenAiPayload(requestedModel, aiReq)),
+      signal: AbortSignal.timeout(AI_FETCH_TIMEOUT_MS),
     });
     const raw = (await res.json()) as any;
     if (!res.ok) {
@@ -414,6 +405,7 @@ async function handleAiCompletion(
           content: m.content || '',
         })),
       }),
+      signal: AbortSignal.timeout(AI_FETCH_TIMEOUT_MS),
     });
     const raw = (await res.json()) as any;
     if (!res.ok) {
@@ -470,6 +462,7 @@ async function handleAiCompletion(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(AI_FETCH_TIMEOUT_MS),
     },
   );
   const raw = (await res.json()) as any;
@@ -506,8 +499,37 @@ export default {
     const pathname = url.pathname;
 
     try {
+      // Redirect /builder -> /builder/
+      if (pathname === '/builder' && request.method === 'GET') {
+        const target = new URL(`/builder/${url.search}`, url.origin);
+        return Response.redirect(target.toString(), 302);
+      }
+
       // 1. Authenticated Builder API Routes
       if (pathname.startsWith('/builder/api/')) {
+        if (pathname === '/builder/api/health' && request.method === 'GET') {
+          let dbHealthy = false;
+          try {
+            await env.DB.prepare('SELECT 1 AS ok').first();
+            dbHealthy = true;
+          } catch {
+            dbHealthy = false;
+          }
+          return jsonRes(
+            {
+              ok: dbHealthy && Boolean(env.JWT_SECRET),
+              service: 'zenxusbay-builder',
+              checks: {
+                db: dbHealthy,
+                jwtConfigured: Boolean(env.JWT_SECRET),
+                geminiConfigured: Boolean(env.GEMINI_API_KEY),
+              },
+            },
+            dbHealthy ? 200 : 503,
+            cors,
+          );
+        }
+
         if (pathname === '/builder/api/media/stock-search' && request.method === 'GET') {
           const auth = await authenticateRequest(request, env);
           if (!auth.user) {
@@ -557,6 +579,7 @@ export default {
               doc: build.doc,
               templateId: build.templateId,
               publishedAt: build.publishedAt,
+              updatedAt: build.updatedAt,
             },
             200,
             cors,
@@ -627,15 +650,61 @@ export default {
           return jsonRes(
             {
               ok: true,
+              slug: store.slug,
               templateId,
               doc: updatedDoc,
               catalog,
               publishedAt: nextPublishedAt,
+              updatedAt: now,
+              liveUrl: `/s/${store.slug}`,
               storeUrl: `/s/${store.slug}`,
             },
             200,
             cors,
           );
+        }
+
+        if (pathname === '/builder/api/save-draft' && request.method === 'POST') {
+          const auth = await authenticateRequest(request, env);
+          if (!auth.user) {
+            return jsonRes({ error: auth.errorMsg }, auth.errorStatus || 401, cors);
+          }
+          const body = (await request.json().catch(() => ({}))) as {
+            slug?: string;
+            doc?: StoreDocument;
+            templateId?: string;
+          };
+          const slug = normalizeSlug(body.slug || '');
+          const storeCheck = await loadStoreAndAuthorize(env.DB, slug, auth.user);
+          if (!storeCheck.store) {
+            return jsonRes({ error: storeCheck.errorMsg }, storeCheck.errorStatus || 404, cors);
+          }
+          if (!body.doc || typeof body.doc !== 'object' || !body.doc.nodes) {
+            return jsonRes({ error: 'Invalid StoreDocument payload.' }, 400, cors);
+          }
+
+          const store = storeCheck.store;
+          const catalog = await loadLiveCatalogForStore(env.DB, store);
+          const syncedDoc = syncGridCardsWithCatalog(body.doc, catalog);
+          const now = new Date().toISOString();
+          const tplId =
+            body.templateId && VALID_MODES.has(body.templateId)
+              ? body.templateId
+              : inferInitialTemplateFromStore(store);
+
+          await env.DB
+            .prepare(
+              `INSERT INTO storefront_builds (store_slug, owner_id, template_id, doc_json, published_html, published_at, updated_at)
+               VALUES (?, ?, ?, ?, NULL, NULL, ?)
+               ON CONFLICT(store_slug) DO UPDATE SET
+                 template_id = excluded.template_id,
+                 doc_json = excluded.doc_json,
+                 updated_at = excluded.updated_at`,
+            )
+            .bind(store.slug, store.owner_id, tplId, JSON.stringify(syncedDoc), now)
+            .run();
+
+          return jsonRes({ ok: true, slug: store.slug, updatedAt: now }, 200, cors);
         }
 
         if (pathname === '/builder/api/publish' && request.method === 'POST') {
@@ -699,7 +768,10 @@ export default {
           return jsonRes(
             {
               ok: true,
+              slug: store.slug,
               publishedAt: now,
+              updatedAt: now,
+              liveUrl: `/s/${store.slug}`,
               storeUrl: `/s/${store.slug}`,
             },
             200,
@@ -712,12 +784,15 @@ export default {
           if (!auth.user) {
             return jsonRes({ error: auth.errorMsg }, auth.errorStatus || 401, cors);
           }
-          const rate = checkAiRateLimit(String(auth.user.sub));
+          const rate = checkBoundedRateLimit(aiRateLimitMap, String(auth.user.sub), {
+            maxRequests: 20,
+            windowMs: 60_000,
+          });
           if (!rate.allowed) {
             return jsonRes(
               { error: `AI rate limit exceeded. Try again in ${rate.retryAfterSec}s.` },
               429,
-              cors,
+              { ...cors, 'Retry-After': String(rate.retryAfterSec) },
             );
           }
 
@@ -761,7 +836,7 @@ export default {
       return env.ASSETS.fetch(new Request(indexUrl.toString(), request));
     } catch (err: unknown) {
       return jsonRes(
-        { error: err instanceof Error ? err.message : 'Internal builder worker error.' },
+        { error: maskWorkerError(err, env) },
         500,
         cors,
       );

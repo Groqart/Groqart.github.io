@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
   Store,
@@ -61,13 +61,27 @@ export const CreateStoreModal: React.FC = () => {
   const [isLaunching, setIsLaunching] = useState(false);
   const [launchedSlug, setLaunchedSlug] = useState<string | null>(null);
 
+  const wasOpenRef = useRef(false);
+  const hasEditedRef = useRef(false);
+
   const dismissHandlers = useModalDismiss(isCreateStoreOpen, () => setIsCreateStoreOpen(false));
 
   useEffect(() => {
-    if (isCreateStoreOpen) {
+    if (!isCreateStoreOpen) {
+      wasOpenRef.current = false;
+      hasEditedRef.current = false;
+      return;
+    }
+
+    const justOpened = !wasOpenRef.current;
+    wasOpenRef.current = true;
+
+    if (justOpened) {
+      hasEditedRef.current = false;
       setErrorMsg(null);
       setLaunchedSlug(null);
       setStep(1);
+      setApiKey('');
       if (vendorStore) {
         setName(vendorStore.name);
         setSlug(vendorStore.slug);
@@ -84,10 +98,21 @@ export const CreateStoreModal: React.FC = () => {
         setAccentColor('#3B82F6');
         setGateway('nowpayments');
         setWalletAddress('');
-        setApiKey('');
       }
+      return;
     }
-  }, [isCreateStoreOpen, vendorStore]);
+
+    // Hydrate if vendorStore finishes loading before user starts editing
+    if (vendorStore && !hasEditedRef.current && !isLaunching && !launchedSlug) {
+      setName(vendorStore.name);
+      setSlug(vendorStore.slug);
+      setSlugTouched(true);
+      setTemplateId(vendorStore.themeConfig.templateId || 'dev-saas');
+      setAccentColor(vendorStore.themeConfig.accentColor);
+      setGateway(vendorStore.paymentConfig.gateway);
+      setWalletAddress(vendorStore.paymentConfig.walletAddress);
+    }
+  }, [isCreateStoreOpen, vendorStore, isLaunching, launchedSlug]);
 
   useEffect(() => {
     if (!isCreateStoreOpen) return;
@@ -139,6 +164,7 @@ export const CreateStoreModal: React.FC = () => {
   if (!isCreateStoreOpen) return null;
 
   const handleNameChange = (val: string) => {
+    hasEditedRef.current = true;
     setName(val);
     if (!slugTouched) {
       setSlug(slugifyStoreName(val));
@@ -396,6 +422,7 @@ export const CreateStoreModal: React.FC = () => {
                       required
                       value={slug}
                       onChange={(e) => {
+                        hasEditedRef.current = true;
                         setSlugTouched(true);
                         setSlug(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''));
                       }}
@@ -448,6 +475,7 @@ export const CreateStoreModal: React.FC = () => {
                         key={preset.id}
                         type="button"
                         onClick={() => {
+                          hasEditedRef.current = true;
                           setTemplateId(preset.id);
                           setAccentColor(preset.accentColor);
                         }}
@@ -579,7 +607,10 @@ export const CreateStoreModal: React.FC = () => {
                     id="store-wizard-wallet"
                     type="text"
                     value={walletAddress}
-                    onChange={(e) => setWalletAddress(e.target.value)}
+                    onChange={(e) => {
+                      hasEditedRef.current = true;
+                      setWalletAddress(e.target.value);
+                    }}
                     placeholder="0x742d35Cc6634C0532925a3b844Bc454e4438f44e or 0xadmin"
                     className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 font-mono text-xs text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-800 dark:bg-slate-950 dark:text-white"
                   />
@@ -596,8 +627,11 @@ export const CreateStoreModal: React.FC = () => {
                     id="store-wizard-apikey"
                     type="password"
                     value={apiKey}
-                    onChange={(e) => setApiKey(e.target.value)}
-                    placeholder="Leave blank to use managed platform gateway"
+                    onChange={(e) => {
+                      hasEditedRef.current = true;
+                      setApiKey(e.target.value);
+                    }}
+                    placeholder="Leave blank to keep existing or use managed platform gateway"
                     className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 font-mono text-xs text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-800 dark:bg-slate-950 dark:text-white"
                   />
                 </div>

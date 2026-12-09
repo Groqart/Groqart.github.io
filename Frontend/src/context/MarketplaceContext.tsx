@@ -923,7 +923,11 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
         return { ok: false, error: data.error || 'DNS verification failed' };
       }
       setVendorStore(data.store);
-      showToast(`DNS verified & SSL active for ${data.store.customDomain}`);
+      if (data.verified) {
+        showToast(`DNS verified & SSL active for ${data.store.customDomain}`);
+      } else {
+        showToast(data.message || `DNS verification pending for ${data.store.customDomain}`);
+      }
       return { ok: true, store: data.store };
     } catch {
       return { ok: false, error: 'Network error checking DNS' };

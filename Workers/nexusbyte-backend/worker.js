@@ -1,19 +1,47 @@
+import {
+  checkSlidingRateLimit,
+  getAllowedOrigins,
+  getSecurityHeaders,
+  hasB2StorageConfig,
+  hasNowPaymentsCheckoutConfig,
+  hasNowPaymentsIpnConfig,
+  hasNowPaymentsPayoutConfig,
+  isDevSandboxEnabled,
+  maskBackendError,
+  resolveCorsOrigin,
+  verifyDomainDnsRecords,
+} from './lib/productionGuards.mjs';
+
 const USER_SELECT_COLS =
   'id, email, password_hash, wallet_address, telegram_id, oauth_providers_json, totp_secret, totp_enabled, role, display_name, created_at';
+const EXTERNAL_FETCH_TIMEOUT_MS = 15_000;
+const routeRateLimitMap = new Map();
+
+function applyIpRateLimit(request, routeKey, cors, maxRequests = 20, windowMs = 60_000) {
+  const ip =
+    String(request.headers.get('CF-Connecting-IP') || '')
+      .split(',')[0]
+      .trim() || 'unknown';
+  const rate = checkSlidingRateLimit(routeRateLimitMap, `${routeKey}:${ip}`, {
+    maxRequests,
+    windowMs,
+  });
+  if (!rate.allowed) {
+    return jsonResponse(
+      { error: `Too many requests. Please retry in ${rate.retryAfterSec}s.` },
+      429,
+      { ...cors, 'Retry-After': String(rate.retryAfterSec) }
+    );
+  }
+  return null;
+}
 
 function getAppDomain(env) {
   return String(env.APP_DOMAIN || 'nexusbyte.de5.net').trim().toLowerCase();
 }
 
 function getAllowedOriginsList(env) {
-  const domain = getAppDomain(env);
-  const raw = String(env.ALLOWED_ORIGIN || `https://${domain}`);
-  const list = raw
-    .split(',')
-    .map((s) => s.trim().replace(/\/+$/, ''))
-    .filter(Boolean);
-  if (list.length === 0) list.push(`https://${domain}`);
-  return list;
+  return getAllowedOrigins(env);
 }
 
 function getSiteBase(request, env) {
@@ -34,44 +62,35 @@ function getSiteBase(request, env) {
 
 function getCorsHeaders(request, env) {
   const origin = request.headers.get('Origin') || '';
-  const allowedList = getAllowedOriginsList(env);
-  const primaryAllowed = allowedList[0];
-  const appDomain = getAppDomain(env);
-
-  let isAllowed = allowedList.includes(origin);
-  if (!isAllowed && origin) {
-    try {
-      const originHost = new URL(origin).hostname.toLowerCase();
-      isAllowed =
-        originHost === appDomain ||
-        originHost.endsWith(`.${appDomain}`) ||
-        originHost.endsWith('.pages.dev') ||
-        originHost.endsWith('.run.app') ||
-        origin.startsWith('http://localhost:') ||
-        origin.startsWith('http://127.0.0.1:');
-    } catch {
-      isAllowed = false;
-    }
-  }
+  const { allowOrigin } = resolveCorsOrigin(origin, env);
 
   return {
-    'Access-Control-Allow-Origin': isAllowed ? origin : primaryAllowed,
+    'Access-Control-Allow-Origin': allowOrigin,
     'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-marketplace-token',
+    Vary: 'Origin',
   };
 }
 
 function jsonResponse(data, status = 200, corsHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    headers: {
+      ...corsHeaders,
+      ...getSecurityHeaders(true),
+      'Content-Type': 'application/json; charset=utf-8',
+    },
   });
 }
 
 function htmlResponse(html, status = 200, corsHeaders = {}) {
   return new Response(html, {
     status,
-    headers: { ...corsHeaders, 'Content-Type': 'text/html; charset=utf-8' },
+    headers: {
+      ...corsHeaders,
+      ...getSecurityHeaders(false),
+      'Content-Type': 'text/html; charset=utf-8',
+    },
   });
 }
 
@@ -158,6 +177,7 @@ async function verifyTurnstileIfConfigured(request, body, env) {
   const res = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
     method: 'POST',
     body: form,
+    signal: AbortSignal.timeout(8000),
   });
   if (!res.ok) return { ok: false, error: 'Turnstile verification service error' };
   const data = await res.json();
@@ -207,9 +227,36 @@ export default {
         }
       }
 
+      if (url.pathname === '/api/health' && request.method === 'GET') {
+        let dbHealthy = false;
+        try {
+          await env.DB.prepare('SELECT 1 AS ok').first();
+          dbHealthy = true;
+        } catch {
+          dbHealthy = false;
+        }
+        return jsonResponse(
+          {
+            ok: dbHealthy && Boolean(env.JWT_SECRET),
+            service: 'nexusbyte-backend',
+            environment: String(env.ENVIRONMENT || 'production'),
+            checks: {
+              db: dbHealthy,
+              jwtConfigured: Boolean(env.JWT_SECRET),
+              nowpaymentsCheckoutConfigured: hasNowPaymentsCheckoutConfig(env),
+              nowpaymentsIpnConfigured: hasNowPaymentsIpnConfig(env),
+              nowpaymentsPayoutConfigured: hasNowPaymentsPayoutConfig(env),
+              b2StorageConfigured: hasB2StorageConfig(env),
+            },
+          },
+          dbHealthy ? 200 : 503,
+          cors
+        );
+      }
+
       // Auth (Magic Links + OAuth + Telegram + Web3 Wallet + Password + 2FA)
       if (url.pathname === '/api/auth/request-link' && request.method === 'POST') {
-        return await handleAuthRequestLink(request, env, cors);
+        return applyIpRateLimit(request, 'auth:magic', cors, 10, 60_000) || (await handleAuthRequestLink(request, env, cors));
       }
       if (url.pathname === '/api/auth/verify' && request.method === 'POST') {
         return await handleAuthVerify(request, env, cors);
@@ -231,19 +278,19 @@ export default {
         return await handleOAuthCallback(provider, request, env, cors);
       }
       if (url.pathname === '/api/auth/telegram' && request.method === 'POST') {
-        return await handleTelegramLogin(request, env, cors);
+        return applyIpRateLimit(request, 'auth:telegram', cors, 20, 60_000) || (await handleTelegramLogin(request, env, cors));
       }
       if (url.pathname === '/api/auth/wallet/nonce' && request.method === 'POST') {
-        return await handleWalletNonce(request, env, cors);
+        return applyIpRateLimit(request, 'auth:wallet-nonce', cors, 20, 60_000) || (await handleWalletNonce(request, env, cors));
       }
       if (url.pathname === '/api/auth/wallet/verify' && request.method === 'POST') {
-        return await handleWalletVerify(request, env, cors);
+        return applyIpRateLimit(request, 'auth:wallet-verify', cors, 20, 60_000) || (await handleWalletVerify(request, env, cors));
       }
       if (url.pathname === '/api/auth/login-password' && request.method === 'POST') {
-        return await handleLoginPassword(request, env, cors);
+        return applyIpRateLimit(request, 'auth:password', cors, 15, 60_000) || (await handleLoginPassword(request, env, cors));
       }
       if (url.pathname === '/api/auth/verify-2fa' && request.method === 'POST') {
-        return await handleVerify2fa(request, env, cors);
+        return applyIpRateLimit(request, 'auth:verify-2fa', cors, 15, 60_000) || (await handleVerify2fa(request, env, cors));
       }
       if (url.pathname === '/api/auth/security/set-password' && request.method === 'POST') {
         return await handleSecuritySetPassword(request, env, cors);
@@ -285,7 +332,7 @@ export default {
 
       // NOWPayments Checkout & IPN
       if (url.pathname === '/api/create-payment' && request.method === 'POST') {
-        return await handleCreatePayment(request, env, cors);
+        return applyIpRateLimit(request, 'checkout:create', cors, 20, 60_000) || (await handleCreatePayment(request, env, cors));
       }
       if (url.pathname === '/api/nowpayments-ipn' && request.method === 'POST') {
         return await handleIPN(request, env);
@@ -368,7 +415,11 @@ export default {
 
       return jsonResponse({ error: 'Endpoint Not Found' }, 404, cors);
     } catch (globalError) {
-      return jsonResponse({ error: 'Internal Server Error', details: globalError.message }, 500, cors);
+      return jsonResponse(
+        { error: 'Internal Server Error', details: maskBackendError(globalError, env) },
+        500,
+        cors
+      );
     }
   },
 };
@@ -651,16 +702,31 @@ async function handleOAuthStart(provider, request, env, cors) {
       : provider === 'github'
       ? env.GITHUB_CLIENT_ID
       : env.DISCORD_CLIENT_ID;
+  const clientSecret =
+    provider === 'google'
+      ? env.GOOGLE_CLIENT_SECRET
+      : provider === 'github'
+      ? env.GITHUB_CLIENT_SECRET
+      : env.DISCORD_CLIENT_SECRET;
 
-  const state = await signJwt({ provider, redirectPath, sandbox: !clientId }, env.JWT_SECRET, 600);
-
-  if (!clientId) {
-    const sandboxPath = `/api/auth/oauth/${provider}/callback?code=${encodeURIComponent(`sandbox_${provider}`)}&state=${encodeURIComponent(state)}`;
+  const sandboxAllowed = isDevSandboxEnabled(env);
+  if (!clientId || !clientSecret) {
+    if (!sandboxAllowed) {
+      return jsonResponse(
+        { error: `OAuth provider "${provider}" is not configured on this server.` },
+        503,
+        cors
+      );
+    }
+    const sandboxState = await signJwt({ provider, redirectPath, sandbox: true }, env.JWT_SECRET, 600);
+    const sandboxPath = `/api/auth/oauth/${provider}/callback?code=${encodeURIComponent(`sandbox_${provider}`)}&state=${encodeURIComponent(sandboxState)}`;
     if (wantsJson) {
       return jsonResponse({ mode: 'sandbox', sandboxCallbackUrl: `${sandboxPath}&format=json` }, 200, cors);
     }
     return Response.redirect(`${baseUrl}${sandboxPath}`, 302);
   }
+
+  const state = await signJwt({ provider, redirectPath, sandbox: false }, env.JWT_SECRET, 600);
 
   let authUrl = '';
   if (provider === 'google') {
@@ -726,6 +792,11 @@ async function handleOAuthCallback(provider, request, env, cors) {
   let displayName = '';
 
   if (statePayload.sandbox === true && code.startsWith('sandbox_')) {
+    if (!isDevSandboxEnabled(env)) {
+      const msg = 'OAuth sandbox login is disabled in production';
+      if (wantsJson) return jsonResponse({ error: msg }, 403, cors);
+      return htmlResponse(renderOAuthPopupCallbackHtml({ ok: false, error: msg }), 403, cors);
+    }
     email = `${provider}.creator@zenxusbay.dev`;
     displayName = `${provider[0].toUpperCase()}${provider.slice(1)} Creator`;
   } else {
@@ -741,11 +812,13 @@ async function handleOAuthCallback(provider, request, env, cors) {
             redirect_uri: callbackUri,
             grant_type: 'authorization_code',
           }),
+          signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
         });
         const tokenData = await tokenRes.json();
         if (!tokenData.access_token) throw new Error('Google token exchange failed');
         const userRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
           headers: { Authorization: `Bearer ${tokenData.access_token}` },
+          signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
         });
         const profile = await userRes.json();
         if (!profile.email || profile.email_verified === false) {
@@ -763,15 +836,18 @@ async function handleOAuthCallback(provider, request, env, cors) {
             code,
             redirect_uri: callbackUri,
           }),
+          signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
         });
         const tokenData = await tokenRes.json();
         if (!tokenData.access_token) throw new Error('GitHub token exchange failed');
         const [userRes, emailsRes] = await Promise.all([
           fetch('https://api.github.com/user', {
             headers: { Authorization: `Bearer ${tokenData.access_token}`, 'User-Agent': 'ZenxusBay-Auth' },
+            signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
           }),
           fetch('https://api.github.com/user/emails', {
             headers: { Authorization: `Bearer ${tokenData.access_token}`, 'User-Agent': 'ZenxusBay-Auth' },
+            signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
           }),
         ]);
         const profile = await userRes.json();
@@ -793,11 +869,13 @@ async function handleOAuthCallback(provider, request, env, cors) {
             code,
             redirect_uri: callbackUri,
           }),
+          signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
         });
         const tokenData = await tokenRes.json();
         if (!tokenData.access_token) throw new Error('Discord token exchange failed');
         const userRes = await fetch('https://discord.com/api/users/@me', {
           headers: { Authorization: `Bearer ${tokenData.access_token}` },
+          signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
         });
         const profile = await userRes.json();
         if (!profile.email || profile.verified === false) {
@@ -1775,6 +1853,10 @@ async function handleGetUploadUrl(request, env, cors) {
   const { auth, error } = await requireSeller(request, env, cors);
   if (error) return error;
 
+  if (!hasB2StorageConfig(env)) {
+    return jsonResponse({ error: 'Object storage (Backblaze B2) is not configured on this server.' }, 503, cors);
+  }
+
   const body = await request.json().catch(() => ({}));
   const fileName = String(body.fileName || '').trim();
   if (!fileName) {
@@ -1795,8 +1877,11 @@ async function handleGetUploadUrl(request, env, cors) {
 }
 
 async function verifyB2ObjectAndSize(key, env) {
-  if (!env.B2_KEY_ID || !env.B2_APP_KEY || !env.B2_BUCKET_NAME || !env.B2_ENDPOINT || !env.B2_REGION) {
-    return { ok: true, sizeBytes: 0, formattedSize: null };
+  if (!hasB2StorageConfig(env)) {
+    if (isDevSandboxEnabled(env)) {
+      return { ok: true, sizeBytes: 0, formattedSize: null };
+    }
+    return { ok: false, status: 503, error: 'Object storage is not configured on this server.' };
   }
   const headUrl = await createB2PresignedUrl({
     method: 'HEAD',
@@ -1804,7 +1889,7 @@ async function verifyB2ObjectAndSize(key, env) {
     expiresIn: 120,
     env,
   });
-  const res = await fetch(headUrl, { method: 'HEAD' });
+  const res = await fetch(headUrl, { method: 'HEAD', signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS) });
   if (!res.ok) {
     return { ok: false, status: 400, error: 'Uploaded file not found in Backblaze B2 storage' };
   }
@@ -1819,7 +1904,7 @@ async function verifyB2ObjectAndSize(key, env) {
 }
 
 async function deleteB2Object(key, env) {
-  if (!env.B2_KEY_ID || !env.B2_APP_KEY || !env.B2_BUCKET_NAME || !env.B2_ENDPOINT || !env.B2_REGION) {
+  if (!hasB2StorageConfig(env)) {
     return;
   }
   const deleteUrl = await createB2PresignedUrl({
@@ -1828,13 +1913,16 @@ async function deleteB2Object(key, env) {
     expiresIn: 120,
     env,
   });
-  await fetch(deleteUrl, { method: 'DELETE' });
+  await fetch(deleteUrl, { method: 'DELETE', signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS) });
 }
 
 // ==========================================
 // NOWPAYMENTS CHECKOUT
 // ==========================================
 async function handleCreatePayment(request, env, cors) {
+  if (!hasNowPaymentsCheckoutConfig(env)) {
+    return jsonResponse({ error: 'Crypto checkout gateway is not configured on this server.' }, 503, cors);
+  }
   const body = await request.json().catch(() => ({}));
   const turnstile = await verifyTurnstileIfConfigured(request, body, env);
   if (!turnstile.ok) {
@@ -1876,7 +1964,10 @@ async function handleCreatePayment(request, env, cors) {
     try {
       const estRes = await fetch(
         `https://api.nowpayments.io/v1/estimate?amount=${totalAmount}&currency_from=usd&currency_to=${encodeURIComponent(payCurrency)}`,
-        { headers: { 'x-api-key': env.NOWPAYMENTS_API_KEY } }
+        {
+          headers: { 'x-api-key': env.NOWPAYMENTS_API_KEY },
+          signal: AbortSignal.timeout(8000),
+        }
       );
       if (estRes.ok) {
         const estData = await estRes.json();
@@ -1909,6 +2000,7 @@ async function handleCreatePayment(request, env, cors) {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(invoicePayload),
+    signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
   });
 
   if (!invoiceRes.ok) {
@@ -1958,6 +2050,9 @@ async function handleCreatePayment(request, env, cors) {
 // NOWPAYMENTS IPN WEBHOOK (ATOMIC + INTERMEDIATE + SMART LICENSES)
 // ==========================================
 async function handleIPN(request, env) {
+  if (!hasNowPaymentsIpnConfig(env)) {
+    return new Response('IPN secret not configured', { status: 503 });
+  }
   const signature = request.headers.get('x-nowpayments-sig');
   if (!signature) return new Response('Missing signature', { status: 401 });
 
@@ -2609,6 +2704,14 @@ async function handleWithdraw(request, env, cors) {
   const { auth, error } = await requireSeller(request, env, cors);
   if (error) return error;
 
+  if (!hasNowPaymentsPayoutConfig(env)) {
+    return jsonResponse(
+      { error: 'Automated USDC payout gateway is not configured on this server.' },
+      503,
+      cors
+    );
+  }
+
   const sellerId = auth.seller.id;
   if (!EVM_ADDRESS_RE.test(auth.seller.wallet_address || '')) {
     return jsonResponse({ error: 'Configure a valid USDC Base wallet address before withdrawing' }, 400, cors);
@@ -2665,6 +2768,7 @@ async function handleWithdraw(request, env, cors) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email: env.NOWPAYMENTS_EMAIL, password: env.NOWPAYMENTS_PASSWORD }),
+      signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
     });
     if (!authRes.ok) throw new Error(`Auth failed: ${await authRes.text()}`);
     const authData = await authRes.json();
@@ -2680,6 +2784,7 @@ async function handleWithdraw(request, env, cors) {
       body: JSON.stringify({
         withdrawals: [{ address: auth.seller.wallet_address, amount: amountUsd, currency: 'usdc', network: 'base' }],
       }),
+      signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
     });
     if (!payoutRes.ok) throw new Error(`Payout error: ${await payoutRes.text()}`);
     const payoutData = await payoutRes.json();
@@ -2699,7 +2804,11 @@ async function handleWithdraw(request, env, cors) {
     await env.DB.prepare('UPDATE sellers SET balance_cents = balance_cents + ? WHERE id = ?')
       .bind(amountCents, sellerId)
       .run();
-    return jsonResponse({ error: 'Payout creation failed, funds restored', details: createErr.message }, 502, cors);
+    return jsonResponse(
+      { error: 'Payout creation failed, funds restored', details: maskBackendError(createErr, env, 'Gateway unavailable') },
+      502,
+      cors
+    );
   }
 
   try {
@@ -2712,6 +2821,7 @@ async function handleWithdraw(request, env, cors) {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ verification_code: code }),
+      signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
     });
     if (!verifyRes.ok) throw new Error(`Verification error: ${await verifyRes.text()}`);
 
@@ -2728,7 +2838,7 @@ async function handleWithdraw(request, env, cors) {
         id: withdrawalId,
         batchId,
         status: 'pending_verification',
-        details: verifyErr.message,
+        details: maskBackendError(verifyErr, env, 'Verification pending'),
       },
       502,
       cors
@@ -2739,6 +2849,14 @@ async function handleWithdraw(request, env, cors) {
 async function handleRetryWithdrawVerify(withdrawalId, request, env, cors) {
   const auth = await requireAuth(request, env);
   if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401, cors);
+
+  if (!hasNowPaymentsPayoutConfig(env)) {
+    return jsonResponse(
+      { error: 'Automated USDC payout gateway is not configured on this server.' },
+      503,
+      cors
+    );
+  }
 
   const w = await env.DB.prepare('SELECT * FROM withdrawals WHERE id = ?')
     .bind(withdrawalId)
@@ -2759,6 +2877,7 @@ async function handleRetryWithdrawVerify(withdrawalId, request, env, cors) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email: env.NOWPAYMENTS_EMAIL, password: env.NOWPAYMENTS_PASSWORD }),
+      signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
     });
     if (!authRes.ok) throw new Error(`Auth failed: ${await authRes.text()}`);
     const authData = await authRes.json();
@@ -2772,6 +2891,7 @@ async function handleRetryWithdrawVerify(withdrawalId, request, env, cors) {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ verification_code: code }),
+      signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
     });
     if (!verifyRes.ok) throw new Error(`Verification error: ${await verifyRes.text()}`);
 
@@ -2781,7 +2901,11 @@ async function handleRetryWithdrawVerify(withdrawalId, request, env, cors) {
 
     return jsonResponse({ success: true, id: w.id, batchId: w.batch_id, status: 'processing' }, 200, cors);
   } catch (err) {
-    return jsonResponse({ error: 'Retry verification failed', details: err.message }, 502, cors);
+    return jsonResponse(
+      { error: 'Retry verification failed', details: maskBackendError(err, env, 'Upstream verification failed') },
+      502,
+      cors
+    );
   }
 }
 
@@ -3051,6 +3175,7 @@ async function sendResendEmail(env, { to, subject, html }) {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({ from, to: [to], subject, html }),
+    signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
   });
   if (!res.ok) {
     const text = await res.text();
@@ -3764,7 +3889,7 @@ function formatStoreRow(row, env) {
     gateway: row.gateway || 'nowpayments',
     walletAddress: row.wallet_address,
     preferredCurrency: row.preferred_currency || 'USDT',
-    hasCustomApiKey: false,
+    hasCustomApiKey: Boolean(parsedTheme.hasCustomApiKey),
     subdomainUrl,
     canonicalUrl,
     createdAt: row.created_at,
@@ -3995,10 +4120,11 @@ async function handleCheckStoreSlug(request, env, cors) {
       cors
     );
   }
-  const taken = await env.DB.prepare('SELECT id FROM stores WHERE LOWER(slug) = ? LIMIT 1')
+  const auth = await requireAuth(request, env);
+  const taken = await env.DB.prepare('SELECT id, owner_id FROM stores WHERE LOWER(slug) = ? LIMIT 1')
     .bind(slug)
     .first();
-  if (taken) {
+  if (taken && (!auth || taken.owner_id !== auth.user.id)) {
     return jsonResponse(
       { available: false, valid: true, slug, reason: 'This storefront URL is already claimed.' },
       200,
@@ -4020,7 +4146,9 @@ async function handleCreateStore(request, env, cors) {
     .trim()
     .toLowerCase();
   const walletAddress = String(body.walletAddress || '').trim();
-  const gateway = body.gateway === 'cryptomus' ? 'cryptomus' : 'nowpayments';
+  const apiKey = String(body.apiKey || '').trim();
+  const gateway =
+    body.gateway === 'cryptomus' || body.gateway === 'walletconnect' ? body.gateway : 'nowpayments';
   const preferredCurrency = String(body.preferredCurrency || 'USDT')
     .trim()
     .toUpperCase();
@@ -4038,36 +4166,48 @@ async function handleCreateStore(request, env, cors) {
   if (!isValidWorkerStoreSlug(slug)) {
     return jsonResponse({ error: 'Invalid or reserved storefront slug' }, 400, cors);
   }
-  if (!isValidWorkerWallet(walletAddress)) {
+  if (!walletAddress && !apiKey) {
+    return jsonResponse({ error: 'Provide a crypto payout wallet or gateway API key' }, 400, cors);
+  }
+  if (walletAddress && !isValidWorkerWallet(walletAddress)) {
     return jsonResponse({ error: 'Valid crypto payout wallet address is required' }, 400, cors);
   }
 
-  const owned = await env.DB.prepare('SELECT id FROM stores WHERE owner_id = ? LIMIT 1')
+  const resolvedWallet = walletAddress || '0xadmin';
+  const owned = await env.DB.prepare('SELECT * FROM stores WHERE owner_id = ? LIMIT 1')
     .bind(auth.user.id)
     .first();
-  if (owned) {
-    return jsonResponse({ error: 'Your account already owns an active storefront' }, 409, cors);
-  }
 
-  const slugTaken = await env.DB.prepare('SELECT id FROM stores WHERE LOWER(slug) = ? LIMIT 1')
+  const slugTaken = await env.DB.prepare('SELECT id, owner_id FROM stores WHERE LOWER(slug) = ? LIMIT 1')
     .bind(slug)
     .first();
-  if (slugTaken) {
+  if (slugTaken && (!owned || slugTaken.id !== owned.id)) {
     return jsonResponse({ error: 'Storefront URL slug is already taken' }, 409, cors);
   }
 
-  const storeId = `str_${crypto.randomUUID().slice(0, 10)}`;
+  const storeId = owned?.id || `str_${crypto.randomUUID().slice(0, 10)}`;
   const tplMeta = DIGITAL_TEMPLATE_META[templateId];
+  const prevTheme = safeParseJsonObject(owned?.theme_config, {}) || {};
+  const accentColor =
+    typeof body.accentColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(body.accentColor.trim())
+      ? body.accentColor.trim()
+      : tplMeta
+      ? tplMeta.accentColor
+      : prevTheme.accentColor || '#3B82F6';
+
   const themeConfig = {
+    ...prevTheme,
     template: legacyTpl,
     templateId,
-    accentColor: tplMeta ? tplMeta.accentColor : '#3B82F6',
-    defaultTheme: tplMeta ? tplMeta.defaultTheme : 'dark',
+    accentColor,
+    defaultTheme: tplMeta ? tplMeta.defaultTheme : prevTheme.defaultTheme || 'dark',
     heroTitle: `${name} — Digital Software & Tools`,
     heroSubtitle:
+      prevTheme.heroSubtitle ||
       'Production-ready codebases, scripts, and automation kits with instant crypto delivery.',
-    heroCtaLabel: 'Explore Catalog',
-    sections: [],
+    heroCtaLabel: prevTheme.heroCtaLabel || 'Explore Catalog',
+    hasCustomApiKey: Boolean(apiKey || prevTheme.hasCustomApiKey),
+    sections: Array.isArray(prevTheme.sections) ? prevTheme.sections : [],
   };
   const now = new Date().toISOString();
 
@@ -4078,7 +4218,7 @@ async function handleCreateStore(request, env, cors) {
        display_name = excluded.display_name,
        wallet_address = excluded.wallet_address`
   )
-    .bind(auth.user.id, name, walletAddress, auth.user.role === 'admin' ? 1 : 0)
+    .bind(auth.user.id, name, resolvedWallet, auth.user.role === 'admin' ? 1 : 0)
     .run();
 
   if (auth.user.role !== 'admin') {
@@ -4087,26 +4227,52 @@ async function handleCreateStore(request, env, cors) {
       .run();
   }
 
-  await env.DB.prepare(
-    `INSERT INTO stores (
-       id, owner_id, name, slug, custom_domain, dns_verified, ssl_status,
-       is_public_in_feed, theme_config, gateway, wallet_address, preferred_currency,
-       created_at, updated_at
-     ) VALUES (?, ?, ?, ?, NULL, 0, 'none', 1, ?, ?, ?, ?, ?, ?)`
-  )
-    .bind(
-      storeId,
-      auth.user.id,
-      name,
-      slug,
-      JSON.stringify(themeConfig),
-      gateway,
-      walletAddress,
-      preferredCurrency,
-      now,
-      now
+  if (owned) {
+    await env.DB.prepare(
+      `UPDATE stores SET
+         name = ?, slug = ?, theme_config = ?, gateway = ?, wallet_address = ?,
+         preferred_currency = ?, updated_at = ?
+       WHERE id = ?`
     )
-    .run();
+      .bind(
+        name,
+        slug,
+        JSON.stringify(themeConfig),
+        gateway,
+        resolvedWallet,
+        preferredCurrency,
+        now,
+        storeId
+      )
+      .run();
+
+    if (owned.slug && owned.slug !== slug) {
+      await env.DB.prepare('DELETE FROM storefront_builds WHERE store_slug = ?')
+        .bind(owned.slug)
+        .run();
+    }
+  } else {
+    await env.DB.prepare(
+      `INSERT INTO stores (
+         id, owner_id, name, slug, custom_domain, dns_verified, ssl_status,
+         is_public_in_feed, theme_config, gateway, wallet_address, preferred_currency,
+         created_at, updated_at
+       ) VALUES (?, ?, ?, ?, NULL, 0, 'none', 1, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        storeId,
+        auth.user.id,
+        name,
+        slug,
+        JSON.stringify(themeConfig),
+        gateway,
+        resolvedWallet,
+        preferredCurrency,
+        now,
+        now
+      )
+      .run();
+  }
 
   await env.DB.prepare('UPDATE products SET store_id = ? WHERE seller_id = ? AND store_id IS NULL')
     .bind(storeId, auth.user.id)
@@ -4119,6 +4285,14 @@ async function handleCreateStore(request, env, cors) {
     .all();
 
   const storeRow = await env.DB.prepare('SELECT * FROM stores WHERE id = ?').bind(storeId).first();
+  const updatedUser = await env.DB.prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
+    .bind(auth.user.id)
+    .first();
+  const updatedSeller = await env.DB.prepare(
+    'SELECT id, display_name, wallet_address, balance_cents, is_trusted, created_at FROM sellers WHERE id = ?'
+  )
+    .bind(auth.user.id)
+    .first();
   const build = buildWorkerInitialStorefrontBuild(storeRow, templateId, liveProducts || []);
 
   await env.DB.prepare(
@@ -4136,11 +4310,14 @@ async function handleCreateStore(request, env, cors) {
 
   return jsonResponse(
     {
+      success: true,
       store: formatStoreRow(storeRow, env),
+      user: updatedUser ? formatUser(updatedUser) : null,
+      seller: updatedSeller ? formatSeller(updatedSeller) : null,
       builderUrl: `/builder/?slug=${encodeURIComponent(slug)}&autostart=1`,
       storeUrl: `/s/${slug}`,
     },
-    201,
+    owned ? 200 : 201,
     cors
   );
 }
@@ -4265,7 +4442,7 @@ async function handlePatchVendorStore(request, env, cors) {
     const mergedTheme = { ...(safeParseJsonObject(existing.theme_config, {}) || {}), ...patch.themeConfig };
     nextThemeConfig = JSON.stringify(mergedTheme);
   }
-  if (patch.gateway === 'nowpayments' || patch.gateway === 'cryptomus') {
+  if (patch.gateway === 'nowpayments' || patch.gateway === 'cryptomus' || patch.gateway === 'walletconnect') {
     nextGateway = patch.gateway;
   }
   if (patch.walletAddress !== undefined && String(patch.walletAddress).trim()) {
@@ -4339,25 +4516,44 @@ async function handleVerifyVendorStoreDns(request, env, cors) {
     return jsonResponse({ error: 'Enter a custom domain before checking DNS' }, 400, cors);
   }
 
+  const appDomain = getAppDomain(env);
   const now = new Date().toISOString();
+  const dnsCheck = isDevSandboxEnabled(env)
+    ? {
+        verified: true,
+        recordType: 'CNAME',
+        matchedTarget: `shops.${appDomain}`,
+        cnameTarget: `shops.${appDomain}`,
+        message: 'DNS verified in sandbox mode',
+      }
+    : await verifyDomainDnsRecords(domainToVerify, existing.slug, appDomain);
+
   await env.DB.prepare(
-    "UPDATE stores SET custom_domain = ?, dns_verified = 1, ssl_status = 'active', updated_at = ? WHERE id = ?"
+    'UPDATE stores SET custom_domain = ?, dns_verified = ?, ssl_status = ?, updated_at = ? WHERE id = ?'
   )
-    .bind(domainToVerify, now, existing.id)
+    .bind(
+      domainToVerify,
+      dnsCheck.verified ? 1 : 0,
+      dnsCheck.verified ? 'active' : 'pending',
+      now,
+      existing.id
+    )
     .run();
 
   const updated = await env.DB.prepare('SELECT * FROM stores WHERE id = ?').bind(existing.id).first();
-  const appDomain = getAppDomain(env);
   return jsonResponse(
     {
       success: true,
-      verified: true,
+      verified: Boolean(dnsCheck.verified),
       domain: domainToVerify,
       checkedAt: now,
-      dnsVerified: true,
-      sslStatus: 'active',
-      cnameTarget: `shops.${appDomain}`,
-      canonicalUrl: `https://${domainToVerify}`,
+      dnsVerified: Boolean(dnsCheck.verified),
+      sslStatus: dnsCheck.verified ? 'active' : 'pending',
+      recordType: dnsCheck.recordType,
+      matchedTarget: dnsCheck.matchedTarget,
+      cnameTarget: dnsCheck.cnameTarget,
+      canonicalUrl: dnsCheck.verified ? `https://${domainToVerify}` : `https://${existing.slug}.${appDomain}`,
+      message: dnsCheck.message,
       store: formatStoreRow(updated, env),
     },
     200,
@@ -4370,7 +4566,7 @@ async function handleServePublishedStorefront(slugOrHost, env) {
   if (!needle) return null;
 
   const storeRow = await env.DB.prepare(
-    'SELECT slug, name, owner_id FROM stores WHERE LOWER(slug) = ? OR LOWER(custom_domain) = ? LIMIT 1'
+    'SELECT id, slug, name, owner_id, theme_config FROM stores WHERE LOWER(slug) = ? OR LOWER(custom_domain) = ? LIMIT 1'
   )
     .bind(needle, needle)
     .first()
@@ -4384,16 +4580,43 @@ async function handleServePublishedStorefront(slugOrHost, env) {
     .first()
     .catch(() => null);
 
-  if (!buildRow || !buildRow.published_html) {
-    return null;
+  let htmlToServe = buildRow?.published_html ? String(buildRow.published_html) : '';
+  if (!htmlToServe) {
+    const parsedTheme = safeParseJsonObject(storeRow.theme_config, {}) || {};
+    const templateId =
+      typeof parsedTheme.templateId === 'string' &&
+      (parsedTheme.templateId === 'blank' || Boolean(DIGITAL_TEMPLATE_META[parsedTheme.templateId]))
+        ? parsedTheme.templateId
+        : 'dev-saas';
+    const { results: liveProducts } = await env.DB.prepare(
+      "SELECT id, title, category, price_cents, version FROM products WHERE (store_id = ? OR seller_id = ?) AND status != 'archived' ORDER BY created_at DESC"
+    )
+      .bind(storeRow.id, storeRow.owner_id)
+      .all()
+      .catch(() => ({ results: [] }));
+    const fallbackBuild = buildWorkerInitialStorefrontBuild(storeRow, templateId, liveProducts || []);
+    htmlToServe = fallbackBuild.publishedHtml;
+    const now = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO storefront_builds (store_slug, owner_id, template_id, doc_json, published_html, published_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(store_slug) DO UPDATE SET
+         published_html = COALESCE(storefront_builds.published_html, excluded.published_html),
+         published_at = COALESCE(storefront_builds.published_at, excluded.published_at)`
+    )
+      .bind(storeRow.slug, storeRow.owner_id, templateId, fallbackBuild.docJson, htmlToServe, now, now)
+      .run()
+      .catch(() => null);
   }
 
-  const cleanHtml = sanitizeStorefrontHtmlWorker(String(buildRow.published_html));
+  const cleanHtml = sanitizeStorefrontHtmlWorker(htmlToServe);
   return new Response(cleanHtml, {
     status: 200,
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
       'Content-Security-Policy': STOREFRONT_CSP,
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'strict-origin-when-cross-origin',
       'Cache-Control': 'public, max-age=60',
     },
   });

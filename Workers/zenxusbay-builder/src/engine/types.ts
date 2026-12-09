@@ -654,4 +654,5 @@ export interface BuilderBootstrapResponse {
   doc: StoreDocument;
   templateId: DigitalTemplateMode;
   publishedAt: string | null;
+  updatedAt?: string | null;
 }

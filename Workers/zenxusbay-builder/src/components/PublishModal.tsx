@@ -104,7 +104,7 @@ export const PublishModal: React.FC<PublishModalProps> = ({
       const publishedAt = data.publishedAt || new Date().toISOString();
       setPublishResult({
         slug,
-        liveUrl: data.liveUrl || `/s/${slug}`,
+        liveUrl: data.liveUrl || data.storeUrl || `/s/${slug}`,
         bundleSizeKb: computedKb,
         publishedAt,
       });
@@ -146,7 +146,12 @@ export const PublishModal: React.FC<PublishModalProps> = ({
     if (!clean) return;
     setDomainBusy(true);
     try {
-      const res = await fetch('/api/vendor/store/verify-dns', {
+      const rawApiUrl = (import.meta.env.VITE_API_URL || '').trim();
+      const apiBase =
+        !rawApiUrl || rawApiUrl.includes('your-worker.workers.dev')
+          ? ''
+          : rawApiUrl.replace(/\/+$/, '');
+      const res = await fetch(`${apiBase}/api/vendor/store/verify-dns`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -157,9 +162,10 @@ export const PublishModal: React.FC<PublishModalProps> = ({
       const data = await res.json();
       if (res.ok && (data.domain || data.verified !== undefined)) {
         const verifiedDomain = data.domain || clean;
+        const cnameHint = data.cnameTarget ? `CNAME @ -> ${data.cnameTarget}` : 'CNAME @ -> shops.nexusbyte.de5.net';
         const msg =
           data.message ||
-          (data.verified ? 'DNS Verified & Bound' : 'Pending DNS propagation');
+          (data.verified ? 'DNS Verified & Bound' : `Pending DNS propagation (${cnameHint})`);
         setDomainInstructions(msg);
         onUpdateCustomDomain?.({
           domain: verifiedDomain,
@@ -393,7 +399,7 @@ export const PublishModal: React.FC<PublishModalProps> = ({
                     </button>
                   </div>
                   <div className="text-[10px] text-zinc-400 font-mono">
-                    {domainInstructions || 'CNAME @ -> stores.zenxusbay.com'}
+                    {domainInstructions || 'CNAME @ -> shops.nexusbyte.de5.net'}
                   </div>
                 </div>
               </div>

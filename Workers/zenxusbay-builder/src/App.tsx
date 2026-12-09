@@ -99,6 +99,7 @@ import {
 } from './engine/pluginEngine';
 import { createDefaultFreeformSection, createFreeformElement } from './engine/freeformEngine';
 import { callUnifiedAi, extractJsonFromText, getAuthHeaders, loadByokConfig } from './engine/aiProviderClient';
+import { shouldUseLocalDraftOverServer } from './engine/workerSecurity';
 import { tr } from './i18n/translations';
 import { TopBar } from './components/TopBar';
 import { HierarchyPanel } from './components/HierarchyPanel';
@@ -202,6 +203,8 @@ export default function App() {
   const [contentDrawerOpen, setContentDrawerOpen] = useState(false);
 
   const syncTimerRef = useRef<number | null>(null);
+  const remoteSaveTimerRef = useRef<number | null>(null);
+  const lastRemoteDocJsonRef = useRef<string>('');
   const toastTimerRef = useRef<number | null>(null);
   const circuitBreakerRef = useRef<RsiAutoHealCircuitBreaker>(new RsiAutoHealCircuitBreaker());
   const hydratedSlugRef = useRef<string | null>(null);
@@ -215,6 +218,7 @@ export default function App() {
   useEffect(() => {
     return () => {
       if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
+      if (remoteSaveTimerRef.current) window.clearTimeout(remoteSaveTimerRef.current);
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
   }, []);
@@ -296,7 +300,12 @@ export default function App() {
           const rawSaved = localStorage.getItem(getWorkspaceStorageKey(data.store.slug));
           if (rawSaved) {
             const parsed = JSON.parse(rawSaved) as PersistedWorkspaceSnapshot;
-            if (parsed.doc && parsed.templateId === serverTemplateId) {
+            const serverTs = data.updatedAt || data.publishedAt;
+            if (
+              parsed.doc &&
+              parsed.templateId === serverTemplateId &&
+              shouldUseLocalDraftOverServer(parsed.updatedAt, serverTs)
+            ) {
               initialDoc = syncGridCardsWithCatalog(
                 migrateStoreDocument(parsed.doc),
                 liveCatalog,
@@ -321,6 +330,7 @@ export default function App() {
 
         if (cancelled) return;
         hydratedSlugRef.current = data.store.slug;
+        lastRemoteDocJsonRef.current = JSON.stringify(initialDoc);
         setStoreInfo(data.store);
         setTemplateId(serverTemplateId);
         setCatalog(liveCatalog);
@@ -374,6 +384,37 @@ export default function App() {
     } catch {
       // ignore storage quota errors
     }
+
+    const serializedDoc = JSON.stringify(doc);
+    if (serializedDoc === lastRemoteDocJsonRef.current) return;
+
+    if (remoteSaveTimerRef.current) window.clearTimeout(remoteSaveTimerRef.current);
+    remoteSaveTimerRef.current = window.setTimeout(() => {
+      void (async () => {
+        try {
+          setSyncStatus('saving');
+          const res = await fetch('/builder/api/save-draft', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...getAuthHeaders(),
+            },
+            body: JSON.stringify({
+              slug: storeInfo.slug,
+              templateId,
+              doc,
+            }),
+          });
+          if (res.ok) {
+            lastRemoteDocJsonRef.current = serializedDoc;
+          }
+        } catch {
+          // keep local snapshot when offline
+        } finally {
+          setSyncStatus('saved');
+        }
+      })();
+    }, 1200);
   }, [
     bootstrapLoading,
     customMedia,

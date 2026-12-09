@@ -1,0 +1,10 @@
+{
+  "name": "nexusbyte-backend",
+  "private": true,
+  "version": "2.0.0",
+  "type": "module",
+  "scripts": {
+    "test": "node --test worker.test.mjs",
+    "check": "node --check worker.js && node --check lib/productionGuards.mjs && node --test worker.test.mjs"
+  }
+}

@@ -153,6 +153,7 @@ export default function StorefrontRoute({
         storeSlug: storeRecord.slug,
         gateway: storeRecord.paymentConfig.gateway,
         isStandalone: mode === 'standalone',
+        hasApiKey: storeRecord.paymentConfig.hasApiKey,
       },
     });
   };

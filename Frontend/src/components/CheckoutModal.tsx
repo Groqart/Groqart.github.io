@@ -108,7 +108,9 @@ export const CheckoutModal: React.FC = () => {
                 {storeContext ? `${storeContext.storeName} · Crypto Checkout` : gatewayTitle}
               </h3>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                1-Click Guest Invoice · Instant Digital Delivery
+                {storeContext?.hasApiKey
+                  ? 'Direct Merchant Gateway · 0% Platform Fee · Instant Delivery'
+                  : '1-Click Guest Invoice · Instant Digital Delivery'}
               </p>
             </div>
           </div>

@@ -20,14 +20,20 @@ export const SecuritySettingsPanel: React.FC = () => {
   const {
     user,
     setAccountPassword,
+    linkAccountEmail,
     setupTwoFactor,
     confirmTwoFactor,
     disableTwoFactor,
     showToast,
   } = useMarketplace();
 
-  // Password form state
+  // Standalone Email linking form state
   const [emailInput, setEmailInput] = useState(user?.email || '');
+  const [emailBusy, setEmailBusy] = useState(false);
+  const [emailError, setEmailError] = useState<string | null>(null);
+  const [emailSavedMsg, setEmailSavedMsg] = useState<string | null>(null);
+
+  // Password form state
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -48,6 +54,25 @@ export const SecuritySettingsPanel: React.FC = () => {
 
   const loginIdentifiers = [user.email, user.walletAddress].filter(Boolean) as string[];
 
+  const handleLinkEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setEmailError(null);
+    setEmailSavedMsg(null);
+    const cleaned = emailInput.trim().toLowerCase();
+    if (!cleaned || !cleaned.includes('@')) {
+      setEmailError('Enter a valid email address.');
+      return;
+    }
+    setEmailBusy(true);
+    const res = await linkAccountEmail(cleaned);
+    setEmailBusy(false);
+    if (!res.ok) {
+      setEmailError(res.error || 'Could not link email address');
+      return;
+    }
+    setEmailSavedMsg(`Linked ${cleaned} to your account.`);
+  };
+
   const handleSavePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setPasswordError(null);
@@ -64,7 +89,6 @@ export const SecuritySettingsPanel: React.FC = () => {
     const res = await setAccountPassword({
       currentPassword: user.hasPassword ? currentPassword : undefined,
       newPassword,
-      email: emailInput.trim() && emailInput.trim() !== (user.email || '') ? emailInput.trim() : undefined,
     });
     setPasswordBusy(false);
 
@@ -185,6 +209,62 @@ export const SecuritySettingsPanel: React.FC = () => {
         </div>
       </div>
 
+      {/* Standalone Email Linking Card */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-[#111827]">
+        <div className="flex items-center justify-between gap-2 mb-2">
+          <h3 className="font-display text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+            <Mail className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />
+            <span>Link Email Address</span>
+          </h3>
+          <span
+            className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase ${
+              user.email
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300'
+                : 'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300'
+            }`}
+          >
+            {user.email ? 'Linked' : 'Unlinked'}
+          </span>
+        </div>
+        <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed mb-4">
+          {user.email
+            ? 'Update or confirm your recovery email to sync guest checkout orders and magic link login without changing your password.'
+            : 'Signed in with Telegram or Web3 Wallet? Link an email address below (no password required) to sync your purchases and enable email login.'}
+        </p>
+        {emailError && (
+          <div className="mb-3 flex items-center gap-2 rounded-xl border border-rose-300 bg-rose-50 p-3 text-xs text-rose-700 dark:border-rose-500/40 dark:bg-rose-950/40 dark:text-rose-300">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>{emailError}</span>
+          </div>
+        )}
+        {emailSavedMsg && (
+          <div className="mb-3 flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-950/30 dark:text-emerald-300">
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+            <span>{emailSavedMsg}</span>
+          </div>
+        )}
+        <form onSubmit={handleLinkEmail} className="flex flex-col sm:flex-row gap-2.5 text-xs">
+          <input
+            id="sec-bind-email"
+            type="email"
+            required
+            aria-label="Account email address"
+            value={emailInput}
+            onChange={(e) => setEmailInput(e.target.value)}
+            placeholder="you@example.com"
+            className="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-800 dark:bg-slate-950 dark:text-white"
+          />
+          <button
+            type="submit"
+            disabled={emailBusy}
+            className="inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-5 py-2.5 font-bold text-white hover:bg-slate-800 dark:bg-white dark:text-slate-950 disabled:opacity-50 transition cursor-pointer"
+          >
+            {emailBusy && <Loader2 className="h-4 w-4 animate-spin" />}
+            <span>{user.email ? 'Update Email' : 'Link Email'}</span>
+          </button>
+        </form>
+      </div>
+
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Password Sign-In Setup */}
         <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-[#111827]">
@@ -211,7 +291,7 @@ export const SecuritySettingsPanel: React.FC = () => {
                 {loginIdentifiers.join(' or ')}
               </span>
             ) : (
-              'an email address you link below'
+              'an email address linked above'
             )}
             .
           </p>
@@ -224,24 +304,6 @@ export const SecuritySettingsPanel: React.FC = () => {
           )}
 
           <form onSubmit={handleSavePassword} className="space-y-3.5 text-xs">
-            {!user.email && (
-              <div>
-                <label
-                  htmlFor="sec-bind-email"
-                  className="block font-semibold text-slate-700 dark:text-slate-300 mb-1"
-                >
-                  Link Email Address (Optional, unlocks email login &amp; order sync)
-                </label>
-                <input
-                  id="sec-bind-email"
-                  type="email"
-                  value={emailInput}
-                  onChange={(e) => setEmailInput(e.target.value)}
-                  placeholder="you@example.com"
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-800 dark:bg-slate-950 dark:text-white"
-                />
-              </div>
-            )}
 
             {user.hasPassword && (
               <div>

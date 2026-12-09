@@ -13,12 +13,51 @@ export interface AuthUser {
   createdAt: string;
 }
 
+export type SellerPlan = 'free' | 'pro';
+
+export type CreditLedgerType =
+  | 'topup_invoice'
+  | 'transfer_from_earnings'
+  | 'ai_usage'
+  | 'storage_overage'
+  | 'expiry';
+
+export interface CreditLedgerEntry {
+  id: string;
+  sellerId: string;
+  type: CreditLedgerType;
+  amountCents: number;
+  meta: Record<string, unknown> | null;
+  createdAt: string;
+}
+
+export interface BillingInvoiceRecord {
+  id: string;
+  sellerId: string;
+  kind: 'pro_monthly' | 'pro_yearly' | 'credits_topup';
+  amountCents: number;
+  status: 'pending' | 'paid';
+  invoiceUrl: string;
+  createdAt: string;
+  paidAt?: string | null;
+}
+
 export interface SellerProfile {
   id: string;
   displayName: string;
   walletAddress: string;
   balanceUSD: number;
   isTrusted?: boolean;
+  plan: SellerPlan;
+  planExpiresAt: string | null;
+  graceUntil: string | null;
+  planActive?: boolean;
+  inGracePeriod?: boolean;
+  creditsCents: number;
+  creditsUSD?: number;
+  extraStorageGb: number;
+  storageUsedBytes?: number;
+  storageQuotaBytes?: number;
   createdAt: string;
 }
 
@@ -44,6 +83,8 @@ export interface VendorRecentOrder {
   productTitle: string;
   totalUSD: number;
   sellerShareUSD: number;
+  paymentMode?: 'platform_escrow' | 'merchant_direct';
+  platformFeePct?: number;
   status: string;
   payCurrency?: string | null;
   buyerEmailMasked: string;
@@ -56,6 +97,16 @@ export interface VendorStats {
   displayName: string;
   walletAddress: string;
   isTrusted?: boolean;
+  plan: SellerPlan;
+  planExpiresAt: string | null;
+  graceUntil: string | null;
+  creditsCents: number;
+  creditsUSD: number;
+  extraStorageGb: number;
+  storageUsedBytes: number;
+  storageQuotaBytes: number;
+  creditLedger: CreditLedgerEntry[];
+  pendingBillingInvoices?: BillingInvoiceRecord[];
   totalProducts: number;
   totalSalesCount: number;
   totalRevenueUSD: number;
@@ -107,6 +158,7 @@ export interface Product {
   status?: ProductStatus;
   rejectionReason?: string;
   b2FileKey?: string;
+  fileSizeBytes?: number;
   storeId?: string;
   storeSlug?: string;
   demoUrl?: string;
@@ -301,6 +353,8 @@ export interface Order {
   paymentMeta?: {
     trackId: string;
     cryptoCurrency: string;
+    paymentMode?: 'platform_escrow' | 'merchant_direct';
+    platformFeePct?: number;
   };
   secureDelivery?: {
     downloadUrl?: string;

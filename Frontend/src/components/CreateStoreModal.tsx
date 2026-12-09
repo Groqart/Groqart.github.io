@@ -34,6 +34,7 @@ const ACCENT_SWATCHES = ['#3B82F6', '#18181B', '#FF3E00', '#2563EB', '#78350F', 
 export const CreateStoreModal: React.FC = () => {
   const {
     user,
+    seller,
     authToken,
     vendorStore,
     isCreateStoreOpen,
@@ -621,18 +622,23 @@ export const CreateStoreModal: React.FC = () => {
                     htmlFor="store-wizard-apikey"
                     className="block font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
                   >
-                    Payment Gateway API Key (Optional)
+                    Payment Gateway API Key {seller?.planActive || seller?.inGracePeriod ? '(Optional · 0% fee)' : '(Pro Plan Only)'}
                   </label>
                   <input
                     id="store-wizard-apikey"
                     type="password"
+                    disabled={Boolean(seller && !seller.planActive && !seller.inGracePeriod)}
                     value={apiKey}
                     onChange={(e) => {
                       hasEditedRef.current = true;
                       setApiKey(e.target.value);
                     }}
-                    placeholder="Leave blank to keep existing or use managed platform gateway"
-                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 font-mono text-xs text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-800 dark:bg-slate-950 dark:text-white"
+                    placeholder={
+                      seller && !seller.planActive && !seller.inGracePeriod
+                        ? 'Upgrade to Pro ($19/mo) later to connect a custom API key'
+                        : 'Leave blank to keep existing or use managed platform gateway'
+                    }
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 font-mono text-xs text-slate-900 focus:border-cyan-500 focus:outline-none disabled:opacity-60 dark:border-slate-800 dark:bg-slate-950 dark:text-white"
                   />
                 </div>
 

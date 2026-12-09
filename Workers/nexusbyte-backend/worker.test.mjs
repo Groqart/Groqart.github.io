@@ -1,15 +1,30 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  calculateAiCostCents,
   checkSlidingRateLimit,
+  checkStorageQuotaLimits,
+  computeSellerPlanLifecycleTransition,
+  decryptGatewayApiKey,
+  encryptGatewayApiKey,
+  EXTRA_STORAGE_PACK_BYTES,
+  FREE_STORAGE_QUOTA_BYTES,
+  getSellerStorageQuotaBytes,
   hasB2StorageConfig,
   hasNowPaymentsCheckoutConfig,
   hasNowPaymentsIpnConfig,
   hasNowPaymentsPayoutConfig,
   isDevSandboxEnabled,
+  isSellerProActive,
   maskBackendError,
+  parseAiMarkupMultiplier,
+  PRO_GRACE_MS,
+  PRO_STORAGE_QUOTA_BYTES,
   resolveCorsOrigin,
+  resolvePaymentRouting,
+  resolveSitemapOrigin,
   verifyDomainDnsRecords,
+  verifyStoreGatewayWebhookSignature,
 } from './lib/productionGuards.mjs';
 
 test('production env gates sandbox modes and localhost CORS origins', () => {
@@ -117,3 +132,171 @@ test('maskBackendError strips raw errors in production', () => {
   assert.equal(maskBackendError(err, { ENVIRONMENT: 'production' }), 'Internal service error');
   assert.equal(maskBackendError(err, { ENVIRONMENT: 'development' }), 'SQLITE_CONSTRAINT');
 });
+
+test('Pro plan lifecycle handles active window, 48h grace period, and post-grace downgrade', () => {
+  const now = 1_750_000_000_000;
+  const activePro = {
+    plan: 'pro',
+    plan_expires_at: new Date(now + 3600_000).toISOString(),
+    grace_until: new Date(now + 3600_000 + PRO_GRACE_MS).toISOString(),
+  };
+  assert.equal(isSellerProActive(activePro, now), true);
+  assert.equal(computeSellerPlanLifecycleTransition(activePro, now).changed, false);
+
+  const inGraceMissingField = {
+    plan: 'pro',
+    plan_expires_at: new Date(now - 60_000).toISOString(),
+    grace_until: null,
+  };
+  assert.equal(isSellerProActive(inGraceMissingField, now), true);
+  const enteredGrace = computeSellerPlanLifecycleTransition(inGraceMissingField, now);
+  assert.equal(enteredGrace.changed, true);
+  assert.equal(enteredGrace.expiredFromGrace, false);
+  assert.equal(enteredGrace.nextPlan, 'pro');
+
+  const pastGrace = {
+    plan: 'pro',
+    plan_expires_at: new Date(now - PRO_GRACE_MS - 120_000).toISOString(),
+    grace_until: new Date(now - 60_000).toISOString(),
+  };
+  assert.equal(isSellerProActive(pastGrace, now), false);
+  const downgraded = computeSellerPlanLifecycleTransition(pastGrace, now);
+  assert.equal(downgraded.changed, true);
+  assert.equal(downgraded.expiredFromGrace, true);
+  assert.equal(downgraded.nextPlan, 'free');
+  assert.equal(downgraded.nextGraceUntil, null);
+});
+
+test('Storage quota calculation & per-file/cumulative enforcement work cleanly', () => {
+  const now = 1_750_000_000_000;
+  const freeSeller = { plan: 'free', extra_storage_gb: 2 };
+  assert.equal(
+    getSellerStorageQuotaBytes(freeSeller, now),
+    FREE_STORAGE_QUOTA_BYTES + 2 * EXTRA_STORAGE_PACK_BYTES,
+  );
+
+  const proSeller = {
+    plan: 'pro',
+    plan_expires_at: new Date(now + 86_400_000).toISOString(),
+    extra_storage_gb: 1,
+  };
+  assert.equal(
+    getSellerStorageQuotaBytes(proSeller, now),
+    PRO_STORAGE_QUOTA_BYTES + EXTRA_STORAGE_PACK_BYTES,
+  );
+
+  const tooBigSingle = checkStorageQuotaLimits(0, 550 * 1024 * 1024, FREE_STORAGE_QUOTA_BYTES);
+  assert.equal(tooBigSingle.ok, false);
+  assert.equal(tooBigSingle.status, 413);
+
+  const quotaExceeded = checkStorageQuotaLimits(
+    FREE_STORAGE_QUOTA_BYTES - 1024,
+    2048,
+    FREE_STORAGE_QUOTA_BYTES,
+  );
+  assert.equal(quotaExceeded.ok, false);
+  assert.equal(quotaExceeded.code, 'STORAGE_QUOTA_EXCEEDED');
+
+  const withinLimit = checkStorageQuotaLimits(1024, 2048, FREE_STORAGE_QUOTA_BYTES);
+  assert.equal(withinLimit.ok, true);
+});
+
+test('AI markup calculation uses OpenRouter usage cost and safely falls back to token estimate', () => {
+  assert.equal(parseAiMarkupMultiplier('2.5'), 2.5);
+  assert.equal(parseAiMarkupMultiplier('0.2'), 2.0);
+
+  const fromUsage = calculateAiCostCents({ costUsd: 0.015, markupMultiplier: 2 });
+  assert.deepEqual(fromUsage, { costCents: 3, costSource: 'openrouter_usage' });
+
+  const fallback = calculateAiCostCents({
+    promptTokens: 5000,
+    completionTokens: 5000,
+    markupMultiplier: 2,
+  });
+  assert.equal(fallback.costSource, 'token_estimate_fallback');
+  assert.ok(fallback.costCents >= 1);
+});
+
+test('AES-256-GCM gateway API key encryption round-trips and rejects wrong secret', async () => {
+  const secret = 'super-secret-master-key-32-bytes';
+  const plaintext = 'np_live_secret_api_key_12345';
+  const encrypted = await encryptGatewayApiKey(plaintext, secret);
+  assert.ok(encrypted && encrypted.startsWith('v1.'));
+  assert.equal(await decryptGatewayApiKey(encrypted, secret), plaintext);
+  assert.equal(await encryptGatewayApiKey('', secret), null);
+  await assert.rejects(() => decryptGatewayApiKey(encrypted, 'wrong-secret'));
+});
+
+test('BYOG webhook HMAC verification validates NOWPayments SHA-512 and Cryptomus SHA-256', async () => {
+  const key = 'merchant-secret-key';
+  const payload = { order_id: 'ORD-123', payment_status: 'finished', pay_currency: 'usdttrc20' };
+  const rawBody = JSON.stringify(payload);
+
+  const encoder = new TextEncoder();
+  const cryptoKey = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(key),
+    { name: 'HMAC', hash: 'SHA-512' },
+    false,
+    ['sign'],
+  );
+  const sigBytes = new Uint8Array(await crypto.subtle.sign('HMAC', cryptoKey, encoder.encode(rawBody)));
+  const npSig = [...sigBytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+
+  assert.equal(
+    await verifyStoreGatewayWebhookSignature('nowpayments', key, rawBody, { 'x-nowpayments-sig': npSig }, payload),
+    true,
+  );
+  assert.equal(
+    await verifyStoreGatewayWebhookSignature('nowpayments', key, rawBody, { 'x-nowpayments-sig': 'deadbeef' }, payload),
+    false,
+  );
+
+  const cKey = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(key),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const cBytes = new Uint8Array(await crypto.subtle.sign('HMAC', cKey, encoder.encode(rawBody)));
+  const cryptomusSig = [...cBytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+  assert.equal(
+    await verifyStoreGatewayWebhookSignature('cryptomus', key, rawBody, { 'x-cryptomus-sign': cryptomusSig }, payload),
+    true,
+  );
+});
+
+test('resolvePaymentRouting selects 0% merchant_direct only for active Pro with gateway key', () => {
+  const now = 1_750_000_000_000;
+  const activePro = { plan: 'pro', plan_expires_at: new Date(now + 60_000).toISOString() };
+  const expiredPro = { plan: 'pro', plan_expires_at: new Date(now - PRO_GRACE_MS - 60_000).toISOString() };
+  const storeRow = { gateway: 'cryptomus' };
+
+  assert.deepEqual(resolvePaymentRouting(activePro, storeRow, 'api-key', now), {
+    paymentMode: 'merchant_direct',
+    platformFeePct: 0,
+    gateway: 'cryptomus',
+  });
+  assert.deepEqual(resolvePaymentRouting(expiredPro, storeRow, 'api-key', now), {
+    paymentMode: 'platform_escrow',
+    platformFeePct: 5,
+    gateway: 'cryptomus',
+  });
+  assert.deepEqual(resolvePaymentRouting(activePro, storeRow, null, now), {
+    paymentMode: 'platform_escrow',
+    platformFeePct: 5,
+    gateway: 'cryptomus',
+  });
+});
+
+test('resolveSitemapOrigin respects x-forwarded-proto and x-forwarded-host', () => {
+  const req = new Request('http://internal.worker/api/sitemap.xml', {
+    headers: {
+      'x-forwarded-proto': 'https',
+      'x-forwarded-host': 'shop.nexusbyte.de5.net',
+    },
+  });
+  assert.equal(resolveSitemapOrigin(req, {}), 'https://shop.nexusbyte.de5.net');
+});
+

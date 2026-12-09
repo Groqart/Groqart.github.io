@@ -145,8 +145,9 @@ export const AiAuditModal: React.FC<AiAuditModalProps> = ({
               data-testid="audit-provider-badge"
               className="px-1.5 py-0.5 rounded bg-[#0D0F13] border border-white/10 font-mono text-[10px] text-zinc-300 shrink-0"
             >
-              {activeConfig.provider}:{activeConfig.model}
-              {activeConfig.apiKey.trim() ? ' (BYOK)' : ' (Server)'}
+              {activeConfig.apiKey.trim()
+                ? `${activeConfig.provider}:${activeConfig.model} (BYOK)`
+                : 'openrouter (Platform Credits)'}
             </span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">

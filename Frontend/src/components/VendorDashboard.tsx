@@ -24,8 +24,19 @@ import {
   Globe,
   CreditCard,
   ShieldCheck,
+  Crown,
+  HardDrive,
+  Coins,
+  ArrowRightLeft,
 } from 'lucide-react';
-import type { Product, ProductStatus, VendorStats } from '../types/marketplace';
+import type {
+  BillingInvoiceRecord,
+  CreditLedgerEntry,
+  Product,
+  ProductStatus,
+  SellerPlan,
+  VendorStats,
+} from '../types/marketplace';
 import { VendorUploadModal } from './VendorUploadModal';
 import { VendorEditProductModal } from './VendorEditProductModal';
 import { AuthCard } from './AuthCard';
@@ -77,6 +88,8 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
     isAuthLoading,
     completeVendorOnboarding,
     setIsCreateStoreOpen,
+    refreshAuth,
+    fetchVendorStore,
     showToast,
   } = useMarketplace();
 
@@ -121,10 +134,35 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
   const [isSavingSeller, setIsSavingSeller] = useState(false);
 
   const [vendorInventory, setVendorInventory] = useState<Product[]>([]);
+  const [billing, setBilling] = useState<{
+    plan: SellerPlan;
+    planExpiresAt: number | null;
+    graceUntil: number | null;
+    creditsCents: number;
+    creditsUSD: number;
+    extraStorageGb: number;
+    storageUsedBytes: number;
+    storageQuotaBytes: number;
+    ledger: CreditLedgerEntry[];
+    invoices: BillingInvoiceRecord[];
+  } | null>(null);
+  const [billingBusy, setBillingBusy] = useState(false);
+  const [billingError, setBillingError] = useState<string | null>(null);
+  const [transferAmountUsd, setTransferAmountUsd] = useState<number>(5);
+
   const [stats, setStats] = useState<VendorStats>({
     sellerId: '',
     displayName: '',
     walletAddress: '',
+    plan: 'free',
+    planExpiresAt: null,
+    graceUntil: null,
+    creditsCents: 0,
+    creditsUSD: 0,
+    extraStorageGb: 0,
+    storageUsedBytes: 0,
+    storageQuotaBytes: 1024 * 1024 * 1024,
+    creditLedger: [],
     totalProducts: 0,
     totalSalesCount: 0,
     totalRevenueUSD: 0,
@@ -153,11 +191,14 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
   const fetchVendorData = useCallback(async () => {
     if (!authToken || !seller) return;
     try {
-      const [statsRes, prodsRes] = await Promise.all([
+      const [statsRes, prodsRes, billingRes] = await Promise.all([
         fetch(`${API_BASE}/api/vendor/stats`, {
           headers: { Authorization: `Bearer ${authToken}` },
         }),
         fetch(`${API_BASE}/api/vendor/products`, {
+          headers: { Authorization: `Bearer ${authToken}` },
+        }),
+        fetch(`${API_BASE}/api/vendor/billing`, {
           headers: { Authorization: `Bearer ${authToken}` },
         }),
       ]);
@@ -171,6 +212,21 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
           setVendorInventory(pData.products);
         }
       }
+      if (billingRes.ok) {
+        const bData = await billingRes.json();
+        setBilling({
+          plan: bData.plan || 'free',
+          planExpiresAt: bData.planExpiresAt ?? null,
+          graceUntil: bData.graceUntil ?? null,
+          creditsCents: Number(bData.creditsCents || 0),
+          creditsUSD: Number(bData.creditsUSD || 0),
+          extraStorageGb: Number(bData.extraStorageGb || 0),
+          storageUsedBytes: Number(bData.storageUsedBytes || 0),
+          storageQuotaBytes: Number(bData.storageQuotaBytes || 1073741824),
+          ledger: Array.isArray(bData.ledger) ? bData.ledger : [],
+          invoices: Array.isArray(bData.invoices) ? bData.invoices : [],
+        });
+      }
     } catch {
       // ignore offline
     }
@@ -179,6 +235,146 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
   useEffect(() => {
     fetchVendorData();
   }, [products, seller, fetchVendorData]);
+
+  const syncAfterBillingMutation = async () => {
+    await Promise.all([fetchVendorData(), fetchVendorStore(), refreshAuth()]);
+  };
+
+  const handleCreateProInvoice = async (interval: 'monthly' | 'yearly') => {
+    if (!authToken) return;
+    setBillingError(null);
+    setBillingBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/vendor/billing/pro-invoice`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ interval }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBillingError(data.error || 'Could not create Pro invoice');
+      } else {
+        showToast(`Created Pro ${interval} invoice (${data.invoice?.id}). Confirm below in sandbox.`);
+        await fetchVendorData();
+      }
+    } catch {
+      setBillingError('Network error creating Pro invoice');
+    } finally {
+      setBillingBusy(false);
+    }
+  };
+
+  const handleCreateCreditsInvoice = async (amountUSD: 5 | 10 | 25) => {
+    if (!authToken) return;
+    setBillingError(null);
+    setBillingBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/vendor/billing/credits-invoice`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ amountUSD }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBillingError(data.error || 'Could not create credits invoice');
+      } else {
+        showToast(`Created $${amountUSD} Credits invoice (${data.invoice?.id}). Confirm below in sandbox.`);
+        await fetchVendorData();
+      }
+    } catch {
+      setBillingError('Network error creating credits invoice');
+    } finally {
+      setBillingBusy(false);
+    }
+  };
+
+  const handleConfirmBillingInvoice = async (invoiceId: string) => {
+    if (!authToken) return;
+    setBillingError(null);
+    setBillingBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/vendor/billing/confirm-invoice`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ invoiceId }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBillingError(data.error || 'Could not confirm billing invoice');
+      } else {
+        showToast('Billing invoice confirmed & applied!');
+        await syncAfterBillingMutation();
+      }
+    } catch {
+      setBillingError('Network error confirming billing invoice');
+    } finally {
+      setBillingBusy(false);
+    }
+  };
+
+  const handleTransferToCredits = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!authToken) return;
+    setBillingError(null);
+    setBillingBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/vendor/billing/transfer-credits`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ amountUSD: Number(transferAmountUsd) }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBillingError(data.error || 'Transfer failed');
+      } else {
+        showToast(`Transferred $${Number(transferAmountUsd).toFixed(2)} to Prepaid Credits`);
+        await syncAfterBillingMutation();
+      }
+    } catch {
+      setBillingError('Network error transferring earnings to credits');
+    } finally {
+      setBillingBusy(false);
+    }
+  };
+
+  const handleBuyStoragePack = async () => {
+    if (!authToken) return;
+    setBillingError(null);
+    setBillingBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/vendor/billing/storage-pack`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ packs: 1 }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBillingError(data.error || 'Could not purchase storage pack');
+      } else {
+        showToast('Added +1 GB storage pack using $1.00 Prepaid Credits');
+        await syncAfterBillingMutation();
+      }
+    } catch {
+      setBillingError('Network error purchasing storage pack');
+    } finally {
+      setBillingBusy(false);
+    }
+  };
 
   const handleSaveSellerProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -422,6 +618,20 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
               {seller.displayName}
               {seller.isTrusted && <BadgeCheck className="h-3.5 w-3.5 text-cyan-500 dark:text-cyan-300" />}
             </span>
+            <span
+              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-bold uppercase ${
+                seller.planActive
+                  ? 'border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300'
+                  : seller.inGracePeriod
+                  ? 'border-amber-300 bg-amber-50 text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300'
+                  : 'border-slate-200 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+              }`}
+            >
+              <Crown className="h-3 w-3" />
+              <span>
+                {seller.planActive ? 'Pro Plan' : seller.inGracePeriod ? 'Pro (Grace)' : 'Free Plan'}
+              </span>
+            </span>
           </div>
           <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-1">
             Payout wallet:{' '}
@@ -522,11 +732,15 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
 
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900/60">
           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 mb-2">
-            <span>Net Earnings (95%)</span>
+            <span>Net Earnings</span>
             <TrendingUp className="h-4 w-4 text-blue-500 dark:text-blue-400" />
           </div>
           <div className="text-2xl font-extrabold text-slate-900 dark:text-white">${stats.netEarningsUSD.toFixed(2)}</div>
-          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">5% platform fee</p>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+            {vendorStore?.paymentConfig.hasApiKey && (seller.planActive || seller.inGracePeriod)
+              ? 'Direct gateway: 0% fee · Escrow: 5%'
+              : '5% platform fee on escrow'}
+          </p>
         </div>
 
         <div className="rounded-2xl border border-cyan-200 bg-gradient-to-br from-cyan-50 to-sky-50 p-5 shadow-sm dark:border-cyan-800/40 dark:from-cyan-950/30 dark:to-blue-950/30">
@@ -535,17 +749,20 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
             <Zap className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />
           </div>
           <div className="text-2xl font-extrabold text-cyan-800 dark:text-cyan-300">${stats.availableBalanceUSD.toFixed(2)}</div>
-          <p className="text-[11px] text-cyan-700/80 dark:text-cyan-400/80 mt-1">Min payout: $5.00 USDC</p>
+          <p className="text-[11px] text-cyan-700/80 dark:text-cyan-400/80 mt-1">
+            Credits: ${(billing?.creditsUSD ?? seller.creditsUSD ?? 0).toFixed(2)} (non-withdrawable)
+          </p>
         </div>
 
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900/60">
           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 mb-2">
-            <span>My Listings</span>
+            <span>Listings &amp; Storage</span>
             <Package className="h-4 w-4 text-purple-500 dark:text-purple-400" />
           </div>
           <div className="text-2xl font-extrabold text-slate-900 dark:text-white">{vendorProducts.length}</div>
           <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-            {vendorProducts.filter((p) => (p.status || 'published') === 'published').length} published
+            {((billing?.storageUsedBytes ?? seller.storageUsedBytes ?? 0) / (1024 * 1024)).toFixed(1)} MB /{' '}
+            {((billing?.storageQuotaBytes ?? seller.storageQuotaBytes ?? 1073741824) / (1024 * 1024 * 1024)).toFixed(0)} GB used
           </p>
         </div>
       </div>
@@ -558,8 +775,237 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
       {/* Tab 3: Visibility & Domains */}
       {activeTab === 'domains' && <StoreDomainsPanel />}
 
-      {/* Tab 4: Gateway Settings */}
-      {activeTab === 'payouts' && <StoreGatewaySettingsPanel />}
+      {/* Tab 4: Plan, Credits, Storage & Gateway Settings */}
+      {activeTab === 'payouts' && (
+        <div className="space-y-6">
+          {billingError && (
+            <div className="flex items-center gap-2 rounded-xl border border-rose-300 bg-rose-50 p-3 text-xs text-rose-700 dark:border-rose-500/40 dark:bg-rose-950/40 dark:text-rose-300">
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              <span>{billingError}</span>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            {/* Plan Card */}
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3 dark:border-slate-800 dark:bg-[#111827]">
+              <div className="flex items-center justify-between">
+                <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                  <Crown className="h-4 w-4 text-amber-500" />
+                  <span>Seller Plan</span>
+                </h2>
+                <span className="font-mono text-xs font-bold uppercase text-cyan-700 dark:text-cyan-300">
+                  {billing?.plan || seller.plan || 'free'}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                {seller.planActive && billing?.planExpiresAt
+                  ? `Active until ${new Date(billing.planExpiresAt).toLocaleDateString()} · 30 GB storage, custom domains, private feed, 0% BYOG fee.`
+                  : seller.inGracePeriod && billing?.graceUntil
+                  ? `48h grace period ends ${new Date(billing.graceUntil).toLocaleString()}. Renew now to keep custom domains & private feed.`
+                  : 'Free includes 1 GB storage & public storefront. Pro ($19/mo or $180/yr) unlocks 30 GB, custom domains, hidden feed, and 0% direct gateway fees.'}
+              </p>
+              <div className="flex flex-wrap gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={billingBusy}
+                  onClick={() => handleCreateProInvoice('monthly')}
+                  className="rounded-xl bg-[#0EA5E9] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#0284C7] disabled:opacity-50 transition cursor-pointer"
+                >
+                  {seller.planActive ? 'Extend Pro Monthly ($19)' : 'Upgrade Pro Monthly ($19)'}
+                </button>
+                <button
+                  type="button"
+                  disabled={billingBusy}
+                  onClick={() => handleCreateProInvoice('yearly')}
+                  className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-bold text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 disabled:opacity-50 transition cursor-pointer"
+                >
+                  Pro Yearly ($180)
+                </button>
+              </div>
+            </div>
+
+            {/* Prepaid Infrastructure Credits Wallet */}
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3 dark:border-slate-800 dark:bg-[#111827]">
+              <div className="flex items-center justify-between">
+                <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                  <Coins className="h-4 w-4 text-emerald-500" />
+                  <span>Prepaid Credits</span>
+                </h2>
+                <span className="font-mono text-base font-extrabold text-emerald-600 dark:text-emerald-400 tabular-nums">
+                  ${(billing?.creditsUSD ?? seller.creditsUSD ?? 0).toFixed(2)}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                Covers Builder AI usage (when not using BYOK) and +1 GB storage packs. Non-withdrawable; batches expire 12 months FIFO.
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {([5, 10, 25] as const).map((amt) => (
+                  <button
+                    key={amt}
+                    type="button"
+                    disabled={billingBusy}
+                    onClick={() => handleCreateCreditsInvoice(amt)}
+                    className="rounded-lg border border-emerald-500/40 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-100 dark:bg-emerald-500/15 dark:text-emerald-300 disabled:opacity-50 cursor-pointer"
+                  >
+                    + ${amt} Credits
+                  </button>
+                ))}
+              </div>
+              <form onSubmit={handleTransferToCredits} className="flex items-center gap-2 pt-1 text-xs">
+                <input
+                  type="number"
+                  min="1"
+                  step="0.5"
+                  aria-label="Transfer USD from earnings to credits"
+                  value={transferAmountUsd}
+                  onChange={(e) => setTransferAmountUsd(Number(e.target.value) || 0)}
+                  className="w-24 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                />
+                <button
+                  type="submit"
+                  disabled={billingBusy || transferAmountUsd <= 0}
+                  className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-slate-800 dark:bg-white dark:text-slate-950 disabled:opacity-50 cursor-pointer"
+                >
+                  <ArrowRightLeft className="h-3 w-3" />
+                  <span>Move Earnings → Credits</span>
+                </button>
+              </form>
+            </div>
+
+            {/* Storage Quota Card */}
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3 dark:border-slate-800 dark:bg-[#111827]">
+              <div className="flex items-center justify-between">
+                <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                  <HardDrive className="h-4 w-4 text-cyan-500" />
+                  <span>Storage Quota</span>
+                </h2>
+                <span className="font-mono text-xs font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
+                  {((billing?.storageUsedBytes ?? seller.storageUsedBytes ?? 0) / (1024 * 1024)).toFixed(1)} MB /{' '}
+                  {((billing?.storageQuotaBytes ?? seller.storageQuotaBytes ?? 1073741824) / (1024 * 1024 * 1024)).toFixed(1)} GB
+                </span>
+              </div>
+              {(() => {
+                const used = billing?.storageUsedBytes ?? seller.storageUsedBytes ?? 0;
+                const quota = Math.max(1, billing?.storageQuotaBytes ?? seller.storageQuotaBytes ?? 1073741824);
+                const pct = Math.min(100, Math.round((used / quota) * 100));
+                return (
+                  <div className="h-2.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                    <div
+                      className={`h-full transition-all ${pct >= 90 ? 'bg-rose-500' : 'bg-cyan-500'}`}
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                );
+              })()}
+              <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                Includes active and archived deliverables ({billing?.extraStorageGb ?? seller.extraStorageGb ?? 0} extra GB packs attached).
+              </p>
+              <button
+                type="button"
+                disabled={billingBusy || (billing?.creditsCents ?? seller.creditsCents ?? 0) < 100}
+                onClick={handleBuyStoragePack}
+                className="rounded-xl border border-cyan-500/40 bg-cyan-50 px-3.5 py-2 text-xs font-bold text-cyan-800 hover:bg-cyan-100 dark:bg-cyan-500/15 dark:text-cyan-300 disabled:opacity-45 cursor-pointer"
+              >
+                +1 GB Storage Pack ($1.00 from Credits)
+              </button>
+            </div>
+          </div>
+
+          {/* Pending Sandbox Invoices */}
+          {billing && billing.invoices.some((inv) => inv.status === 'pending') && (
+            <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 space-y-2.5 text-xs dark:border-amber-500/40 dark:bg-amber-950/30">
+              <div className="font-bold text-amber-900 dark:text-amber-200">
+                Pending Billing Invoices (Sandbox Test Mode)
+              </div>
+              <div className="space-y-2">
+                {billing.invoices
+                  .filter((inv) => inv.status === 'pending')
+                  .map((inv) => (
+                    <div
+                      key={inv.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-white px-3.5 py-2.5 dark:border-amber-500/30 dark:bg-slate-900"
+                    >
+                      <div>
+                        <span className="font-mono font-bold text-slate-900 dark:text-white">{inv.id}</span>
+                        <span className="ml-2 text-slate-600 dark:text-slate-300">
+                          {inv.kind.replace('_', ' ')} · ${(inv.amountCents / 100).toFixed(2)} USD
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={billingBusy}
+                        onClick={() => handleConfirmBillingInvoice(inv.id)}
+                        className="rounded-lg bg-emerald-600 px-3.5 py-1.5 font-bold text-white hover:bg-emerald-500 disabled:opacity-50 cursor-pointer"
+                      >
+                        Confirm Sandbox Payment
+                      </button>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
+
+          {/* Credit Ledger */}
+          {billing && billing.ledger.length > 0 && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900/60">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white mb-3">
+                Credit Ledger ({billing.ledger.length})
+              </h3>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs tabular-nums">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                      <th className="pb-2 font-semibold">Date</th>
+                      <th className="pb-2 font-semibold">Type</th>
+                      <th className="pb-2 font-semibold">Details</th>
+                      <th className="pb-2 font-semibold text-right">Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800/60">
+                    {billing.ledger.slice(0, 12).map((entry) => {
+                      const detailText =
+                        entry.meta && typeof entry.meta.model === 'string'
+                          ? `AI (${entry.meta.model})`
+                          : entry.meta && typeof entry.meta.invoiceId === 'string'
+                          ? `Invoice ${entry.meta.invoiceId}`
+                          : entry.meta && typeof entry.meta.addedGb === 'number'
+                          ? `+${entry.meta.addedGb} GB storage`
+                          : entry.type === 'transfer_from_earnings'
+                          ? 'Earnings to credits transfer'
+                          : entry.type === 'expiry'
+                          ? '12-month credit batch expired'
+                          : 'Credit transaction';
+                      return (
+                        <tr key={entry.id}>
+                          <td className="py-2 pr-3 text-slate-500 dark:text-slate-400">
+                            {new Date(entry.createdAt).toLocaleDateString()}
+                          </td>
+                          <td className="py-2 pr-3 font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                            {entry.type}
+                          </td>
+                          <td className="py-2 pr-3 text-slate-600 dark:text-slate-300">{detailText}</td>
+                          <td
+                            className={`py-2 text-right font-mono font-bold ${
+                              entry.amountCents >= 0
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-rose-600 dark:text-rose-400'
+                            }`}
+                          >
+                            {entry.amountCents >= 0 ? '+' : '-'}$
+                            {(Math.abs(entry.amountCents) / 100).toFixed(2)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          <StoreGatewaySettingsPanel />
+        </div>
+      )}
 
       {/* Tab 5: Account Security & 2FA */}
       {activeTab === 'security' && <SecuritySettingsPanel />}
@@ -686,7 +1132,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
                   <th className="pb-3 font-semibold">Product</th>
                   <th className="pb-3 font-semibold">Buyer</th>
                   <th className="pb-3 font-semibold">Gross</th>
-                  <th className="pb-3 font-semibold">Your Share (95%)</th>
+                  <th className="pb-3 font-semibold">Your Share</th>
                   <th className="pb-3 font-semibold text-right">Status</th>
                 </tr>
               </thead>
@@ -702,7 +1148,10 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
                     <td className="py-3 pr-3 font-mono text-slate-700 dark:text-slate-300">{ord.buyerEmailMasked}</td>
                     <td className="py-3 pr-3 text-slate-700 dark:text-slate-300">${ord.totalUSD.toFixed(2)}</td>
                     <td className="py-3 pr-3 font-bold text-emerald-600 dark:text-emerald-400">
-                      +${ord.sellerShareUSD.toFixed(2)}
+                      +${ord.sellerShareUSD.toFixed(2)}{' '}
+                      <span className="text-[10px] font-normal text-slate-500">
+                        ({ord.paymentMode === 'merchant_direct' ? '0% direct' : '95% escrow'})
+                      </span>
                     </td>
                     <td className="py-3 text-right">
                       <span

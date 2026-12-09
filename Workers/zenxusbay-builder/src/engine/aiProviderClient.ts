@@ -27,7 +27,7 @@ export const AI_PROVIDER_CATALOG: Record<AiProviderId, AiProviderMeta> = {
     id: 'gemini',
     label: 'Google Gemini',
     keyPlaceholder: 'AIzaSy...',
-    docsHint: 'Uses your Gemini key (or server fallback if left blank)',
+    docsHint: 'Direct BYOK via Google Gemini API (or leave key blank to use Platform AI Credits via OpenRouter)',
     models: [
       { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Fast & Tool Calling)' },
       { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro (Advanced Coding)' },
@@ -38,7 +38,7 @@ export const AI_PROVIDER_CATALOG: Record<AiProviderId, AiProviderMeta> = {
     id: 'openai',
     label: 'OpenAI',
     keyPlaceholder: 'sk-proj-...',
-    docsHint: 'Direct BYOK via OpenAI Chat Completions API',
+    docsHint: 'Direct BYOK via OpenAI Chat Completions API (or leave key blank for Platform AI Credits)',
     models: [
       { id: 'gpt-4.1', label: 'GPT-4.1' },
       { id: 'gpt-4.1-mini', label: 'GPT-4.1 Mini' },
@@ -50,7 +50,7 @@ export const AI_PROVIDER_CATALOG: Record<AiProviderId, AiProviderMeta> = {
     id: 'anthropic',
     label: 'Anthropic Claude',
     keyPlaceholder: 'sk-ant-api03-...',
-    docsHint: 'Direct BYOK via Anthropic Messages API',
+    docsHint: 'Direct BYOK via Anthropic Messages API (or leave key blank for Platform AI Credits)',
     models: [
       { id: 'claude-sonnet-4-20250514', label: 'Claude Sonnet 4' },
       { id: 'claude-3-7-sonnet-20250219', label: 'Claude 3.7 Sonnet' },
@@ -61,7 +61,7 @@ export const AI_PROVIDER_CATALOG: Record<AiProviderId, AiProviderMeta> = {
     id: 'openrouter',
     label: 'OpenRouter',
     keyPlaceholder: 'sk-or-v1-...',
-    docsHint: 'Multi-model routing via OpenRouter API',
+    docsHint: 'Multi-model routing via OpenRouter API (also powers Platform AI Credits when BYOK is empty)',
     models: [
       { id: 'anthropic/claude-sonnet-4', label: 'Claude Sonnet 4 (OpenRouter)' },
       { id: 'openai/gpt-4.1', label: 'GPT-4.1 (OpenRouter)' },
@@ -71,7 +71,7 @@ export const AI_PROVIDER_CATALOG: Record<AiProviderId, AiProviderMeta> = {
   },
 };
 
-export function getDefaultAiProviderConfig(provider: AiProviderId = 'gemini'): AiProviderConfig {
+export function getDefaultAiProviderConfig(provider: AiProviderId = 'openrouter'): AiProviderConfig {
   return {
     provider,
     model: AI_PROVIDER_CATALOG[provider].models[0].id,
@@ -81,16 +81,16 @@ export function getDefaultAiProviderConfig(provider: AiProviderId = 'gemini'): A
 
 export function loadByokConfig(): AiProviderConfig {
   if (typeof window === 'undefined' || !window.localStorage) {
-    return getDefaultAiProviderConfig('gemini');
+    return getDefaultAiProviderConfig('openrouter');
   }
   try {
     const raw = window.localStorage.getItem(BYOK_STORAGE_KEY);
-    if (!raw) return getDefaultAiProviderConfig('gemini');
+    if (!raw) return getDefaultAiProviderConfig('openrouter');
     const parsed = JSON.parse(raw) as Partial<AiProviderConfig>;
     const provider: AiProviderId =
       parsed.provider && parsed.provider in AI_PROVIDER_CATALOG
         ? parsed.provider
-        : 'gemini';
+        : 'openrouter';
     return {
       provider,
       model: parsed.model?.trim() || AI_PROVIDER_CATALOG[provider].models[0].id,
@@ -98,7 +98,7 @@ export function loadByokConfig(): AiProviderConfig {
       baseUrl: typeof parsed.baseUrl === 'string' ? parsed.baseUrl : undefined,
     };
   } catch {
-    return getDefaultAiProviderConfig('gemini');
+    return getDefaultAiProviderConfig('openrouter');
   }
 }
 
@@ -159,7 +159,13 @@ export interface UnifiedAiResponse {
   toolCalls: UnifiedToolCall[];
   provider: AiProviderId;
   model: string;
+  mode?: 'byok' | 'platform_credits';
   usedServerFallback?: boolean;
+  billing?: {
+    costCents?: number;
+    remainingCreditsCents?: number;
+    estimated?: boolean;
+  };
 }
 
 export function extractJsonFromText(raw: string): unknown | undefined {
@@ -197,12 +203,20 @@ export function extractJsonFromText(raw: string): unknown | undefined {
 export async function callUnifiedAi(
   request: UnifiedAiRequest,
   config?: AiProviderConfig,
-  options?: { allowServerFallback?: boolean; storeSlug?: string },
+  options?: { allowServerFallback?: boolean; storeSlug?: string; mode?: 'byok' | 'platform_credits' },
 ): Promise<UnifiedAiResponse> {
   const active = config ?? loadByokConfig();
-  const allowServerFallback = options?.allowServerFallback ?? true;
+  const hasUserKey = Boolean(active.apiKey.trim());
+  const resolvedMode: 'byok' | 'platform_credits' =
+    options?.mode ?? (hasUserKey ? 'byok' : 'platform_credits');
 
-  if (!active.apiKey.trim() && (!allowServerFallback || active.provider !== 'gemini')) {
+  if (resolvedMode === 'byok' && !hasUserKey) {
+    throw new Error(
+      `API key is required for ${AI_PROVIDER_CATALOG[active.provider].label} in BYOK mode. Enter your key or switch to Platform AI Credits.`,
+    );
+  }
+
+  if (!hasUserKey && options?.allowServerFallback === false) {
     throw new Error(
       `API key is required for ${AI_PROVIDER_CATALOG[active.provider].label}. Enter your BYOK key first.`,
     );
@@ -221,17 +235,24 @@ export async function callUnifiedAi(
     },
     body: JSON.stringify({
       slug: options?.storeSlug || slugFromUrl || undefined,
-      provider: active.provider,
+      mode: resolvedMode,
+      provider: resolvedMode === 'platform_credits' ? 'openrouter' : active.provider,
       model: active.model,
-      apiKey: active.apiKey.trim(),
+      apiKey: resolvedMode === 'byok' ? active.apiKey.trim() : '',
       baseUrl: active.baseUrl?.trim() || undefined,
-      allowServerFallback,
+      allowServerFallback: resolvedMode === 'platform_credits',
       request,
     }),
   });
 
   const data = await res.json();
   if (!res.ok) {
+    if (res.status === 402) {
+      throw new Error(
+        data?.error ||
+          'Insufficient prepaid AI credits. Top up your credits in Vendor Dashboard (/vendor?tab=payouts) or enter your own BYOK key in AI Settings.',
+      );
+    }
     throw new Error(data?.error || `AI request failed with status ${res.status}`);
   }
 
@@ -246,10 +267,12 @@ export async function testAiConnection(
   model: string;
   reply: string;
   latencyMs: number;
+  mode: 'byok' | 'platform_credits';
   usedServerFallback: boolean;
 }> {
   const started = Date.now();
   const hasUserKey = Boolean(config.apiKey.trim());
+  const mode: 'byok' | 'platform_credits' = hasUserKey ? 'byok' : 'platform_credits';
   const response = await callUnifiedAi(
     {
       systemPrompt: 'You are verifying an API connection. Reply concisely in one short sentence.',
@@ -262,7 +285,7 @@ export async function testAiConnection(
       maxTokens: 120,
     },
     config,
-    { allowServerFallback: !hasUserKey && config.provider === 'gemini' },
+    { mode, allowServerFallback: !hasUserKey },
   );
 
   return {
@@ -271,7 +294,8 @@ export async function testAiConnection(
     model: response.model,
     reply: response.text || 'Connection verified.',
     latencyMs: Math.max(1, Date.now() - started),
-    usedServerFallback: Boolean(response.usedServerFallback),
+    mode: response.mode ?? mode,
+    usedServerFallback: Boolean(response.usedServerFallback || mode === 'platform_credits'),
   };
 }
 

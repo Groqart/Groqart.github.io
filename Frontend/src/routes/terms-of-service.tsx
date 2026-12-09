@@ -48,8 +48,20 @@ const TERMS_SECTIONS: LegalSection[] = [
     ],
   },
   {
+    id: 'prepaid-credits',
+    title: '5. Prepaid Infrastructure Credits & Plans',
+    paragraphs: [
+      'Creators may hold prepaid infrastructure credits to pay for platform AI generation and storage packs beyond the free tier quota. Prepaid credits are separate from withdrawable sales earnings and cannot be cashed out.',
+    ],
+    bullets: [
+      'Each credit top-up or transfer batch remains valid for 12 months from the date of issuance.',
+      'Credits are deducted strictly on a First-In, First-Out (FIFO) basis starting from the oldest active batch.',
+      'Unused credit batches automatically expire after 12 months and are removed from your available credit balance.',
+    ],
+  },
+  {
     id: 'limitation-of-liability',
-    title: '5. Platform Availability & Liability',
+    title: '6. Platform Availability & Liability',
     paragraphs: [
       'ZenxusBay provides marketplace infrastructure on an "as is" and "as available" basis. To the fullest extent permitted by law, ZenxusBay is not liable for indirect or consequential damages, blockchain network congestion, or third-party wallet errors.',
     ],

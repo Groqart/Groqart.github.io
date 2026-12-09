@@ -4,22 +4,31 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import type { Plugin } from 'vite';
 import {
+  authorizeBuilderAiCreditsInStore,
+  billBuilderAiUsageInStore,
   builderApplyTemplateInStore,
   builderBootstrapInStore,
   builderPublishInStore,
   builderSaveDraftInStore,
+  buyExtraStoragePackInStore,
+  calculateAiCostCents,
   checkBuilderAiRateLimitInStore,
+  checkSellerStorageQuotaInStore,
   checkStoreSlugInStore,
   confirm2faInStore,
+  confirmBillingInvoiceInStore,
+  createCreditsTopupInvoiceInStore,
   createMarketplaceStore,
   createPaymentInStore,
   createProductInStore,
+  createProPlanInvoiceInStore,
   createReportInStore,
   createReviewInStore,
   createStoreInStore,
   createWalletNonceInStore,
   deleteProductInStore,
   disable2faInStore,
+  enforceSellerPlanLifecycle,
   findOrCreateOAuthUserInStore,
   findStoreByOwner,
   findTransaction,
@@ -31,12 +40,17 @@ import {
   getPublishedProductsFromStore,
   getPublishedStorefrontHtmlInStore,
   getStoreBySlugOrHostInStore,
+  getVendorBillingSummaryInStore,
   getVendorProductsFromStore,
   getVendorStatsFromStore,
+  handleStoreWebhookInStore,
+  linkEmailInStore,
   loginWithPasswordInStore,
   loginWithTelegramInStore,
+  MAX_UPLOAD_BYTES,
   moderateProductInStore,
   onboardSellerInStore,
+  parseAiMarkupMultiplier,
   requestMagicLinkInStore,
   resolveReportInStore,
   retryWithdrawVerifyInStore,
@@ -46,6 +60,7 @@ import {
   setup2faInStore,
   signJwt,
   toClientOrder,
+  transferEarningsToCreditsInStore,
   updateProductInStore,
   updateVendorStoreInStore,
   verify2faLoginInStore,
@@ -224,134 +239,231 @@ function buildOpenAiAiPayload(model: string, aiReq: Record<string, unknown>): Re
   return payload;
 }
 
-async function handleBuilderAiProxy(body: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const provider = String(body?.provider || 'gemini');
+async function handleBuilderAiProxy(
+  body: Record<string, unknown>,
+  userId: string
+): Promise<{ status: number; body: Record<string, unknown> }> {
   const apiKey = String(body?.apiKey || '').trim();
-  const requestedModel = String(body?.model || process.env.AI_MODEL || 'gemini-2.5-flash').trim();
+  const explicitMode = body?.mode === 'byok' || body?.mode === 'platform_credits'
+    ? body.mode
+    : apiKey
+    ? 'byok'
+    : 'platform_credits';
   const aiReq = (body?.request && typeof body.request === 'object' ? body.request : {}) as Record<string, unknown>;
   const expectJson = Boolean(aiReq?.jsonSchema);
 
-  if (provider === 'openai' || provider === 'openrouter') {
-    if (!apiKey) throw new Error(`API key is required for ${provider}.`);
-    const endpoint =
-      provider === 'openrouter'
-        ? 'https://openrouter.ai/api/v1/chat/completions'
-        : `${String(body?.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '')}/chat/completions`;
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify(buildOpenAiAiPayload(requestedModel, aiReq)),
-    });
-    const raw = (await res.json()) as { error?: { message?: string }; choices?: Array<{ message?: { content?: string } }> };
-    if (!res.ok) {
-      throw new Error(raw?.error?.message || `AI upstream returned ${res.status}`);
+  if (explicitMode === 'byok') {
+    if (!apiKey) {
+      return {
+        status: 400,
+        body: { error: 'Your own API key is required when using BYOK mode.' },
+      };
     }
-    const text = String(raw?.choices?.[0]?.message?.content || '');
+    const provider = String(body?.provider || 'gemini');
+    const requestedModel = String(body?.model || 'gemini-2.5-flash').trim();
+
+    if (provider === 'openai' || provider === 'openrouter') {
+      const endpoint =
+        provider === 'openrouter'
+          ? 'https://openrouter.ai/api/v1/chat/completions'
+          : `${String(body?.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '')}/chat/completions`;
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(buildOpenAiAiPayload(requestedModel, aiReq)),
+      });
+      const raw = (await res.json()) as {
+        error?: { message?: string };
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      if (!res.ok) {
+        return { status: 502, body: { error: raw?.error?.message || `AI upstream returned ${res.status}` } };
+      }
+      const text = String(raw?.choices?.[0]?.message?.content || '');
+      let jsonVal: unknown;
+      if (expectJson) {
+        try {
+          jsonVal = JSON.parse(text);
+        } catch {
+          // fallback handled by client
+        }
+      }
+      return {
+        status: 200,
+        body: {
+          text,
+          json: jsonVal,
+          toolCalls: [],
+          provider,
+          mode: 'byok',
+          model: requestedModel,
+          usedServerFallback: false,
+        },
+      };
+    }
+
+    if (provider === 'anthropic') {
+      const jsonSchema = aiReq?.jsonSchema as Record<string, unknown> | undefined;
+      const systemText = [
+        typeof aiReq?.systemPrompt === 'string' ? aiReq.systemPrompt : '',
+        jsonSchema ? `Respond strictly with valid JSON matching this schema:\n${JSON.stringify(jsonSchema.schema)}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+      const rawMsgs = Array.isArray(aiReq?.messages) ? (aiReq.messages as Array<Record<string, unknown>>) : [];
+      const res = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model: requestedModel,
+          max_tokens: typeof aiReq?.maxTokens === 'number' ? aiReq.maxTokens : 4096,
+          ...(systemText ? { system: systemText } : {}),
+          messages: rawMsgs.map((m) => ({
+            role: m.role === 'assistant' ? 'assistant' : 'user',
+            content: String(m.content || ''),
+          })),
+        }),
+      });
+      const raw = (await res.json()) as {
+        error?: { message?: string };
+        content?: Array<{ type?: string; text?: string }>;
+      };
+      if (!res.ok) {
+        return { status: 502, body: { error: raw?.error?.message || `Anthropic returned ${res.status}` } };
+      }
+      const text = Array.isArray(raw?.content)
+        ? raw.content
+            .filter((b) => b?.type === 'text')
+            .map((b) => String(b.text || ''))
+            .join('\n')
+        : '';
+      return {
+        status: 200,
+        body: { text, toolCalls: [], provider: 'anthropic', mode: 'byok', model: requestedModel, usedServerFallback: false },
+      };
+    }
+
+    // BYOK Gemini (strictly user's own key, no platform env fallback)
+    const geminiModel = requestedModel.startsWith('gemini-') ? requestedModel : 'gemini-2.5-flash';
+    const rawMsgs = Array.isArray(aiReq?.messages) ? (aiReq.messages as Array<Record<string, unknown>>) : [];
+    const contents = rawMsgs.map((m) => {
+      const parts: Record<string, unknown>[] = [];
+      const imgs = Array.isArray(m.images) ? (m.images as Array<Record<string, unknown>>) : [];
+      for (const img of imgs) {
+        parts.push({
+          inlineData: {
+            mimeType: img.mimeType,
+            data: img.dataBase64,
+          },
+        });
+      }
+      parts.push({ text: String(m.content || '') });
+      return {
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts,
+      };
+    });
+
+    const payload: Record<string, unknown> = {
+      contents,
+      generationConfig: {
+        ...(typeof aiReq?.maxTokens === 'number' ? { maxOutputTokens: aiReq.maxTokens } : {}),
+        ...(expectJson ? { responseMimeType: 'application/json' } : {}),
+      },
+    };
+    if (typeof aiReq?.systemPrompt === 'string' && aiReq.systemPrompt) {
+      payload.systemInstruction = { parts: [{ text: aiReq.systemPrompt }] };
+    }
+
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    );
+    const raw = (await res.json()) as {
+      error?: { message?: string };
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    if (!res.ok) {
+      return { status: 502, body: { error: raw?.error?.message || `Gemini API returned ${res.status}` } };
+    }
+    const text = String(raw?.candidates?.[0]?.content?.parts?.[0]?.text || '');
     let jsonVal: unknown;
     if (expectJson) {
       try {
         jsonVal = JSON.parse(text);
       } catch {
-        // fallback handled by client
+        // client handles fence extraction
       }
     }
-    return { text, json: jsonVal, toolCalls: [], provider, model: requestedModel, usedServerFallback: false };
-  }
-
-  if (provider === 'anthropic') {
-    if (!apiKey) throw new Error('API key is required for Anthropic.');
-    const jsonSchema = aiReq?.jsonSchema as Record<string, unknown> | undefined;
-    const systemText = [
-      typeof aiReq?.systemPrompt === 'string' ? aiReq.systemPrompt : '',
-      jsonSchema ? `Respond strictly with valid JSON matching this schema:\n${JSON.stringify(jsonSchema.schema)}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n\n');
-    const rawMsgs = Array.isArray(aiReq?.messages) ? (aiReq.messages as Array<Record<string, unknown>>) : [];
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model: requestedModel,
-        max_tokens: typeof aiReq?.maxTokens === 'number' ? aiReq.maxTokens : 4096,
-        ...(systemText ? { system: systemText } : {}),
-        messages: rawMsgs.map((m) => ({
-          role: m.role === 'assistant' ? 'assistant' : 'user',
-          content: String(m.content || ''),
-        })),
-      }),
-    });
-    const raw = (await res.json()) as { error?: { message?: string }; content?: Array<{ type?: string; text?: string }> };
-    if (!res.ok) {
-      throw new Error(raw?.error?.message || `Anthropic returned ${res.status}`);
-    }
-    const text = Array.isArray(raw?.content)
-      ? raw.content
-          .filter((b) => b?.type === 'text')
-          .map((b) => String(b.text || ''))
-          .join('\n')
-      : '';
-    return { text, toolCalls: [], provider: 'anthropic', model: requestedModel, usedServerFallback: false };
-  }
-
-  const effectiveKey = apiKey || String(process.env.GEMINI_API_KEY || '').trim();
-  if (!effectiveKey) {
-    throw new Error('GEMINI_API_KEY is not configured. Provide a BYOK Gemini key in AI / BYOK settings.');
-  }
-  const geminiModel = requestedModel.startsWith('gemini-') ? requestedModel : 'gemini-2.5-flash';
-  const rawMsgs = Array.isArray(aiReq?.messages) ? (aiReq.messages as Array<Record<string, unknown>>) : [];
-  const contents = rawMsgs.map((m) => {
-    const parts: Record<string, unknown>[] = [];
-    const imgs = Array.isArray(m.images) ? (m.images as Array<Record<string, unknown>>) : [];
-    for (const img of imgs) {
-      parts.push({
-        inlineData: {
-          mimeType: img.mimeType,
-          data: img.dataBase64,
-        },
-      });
-    }
-    parts.push({ text: String(m.content || '') });
     return {
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts,
+      status: 200,
+      body: {
+        text,
+        json: jsonVal,
+        toolCalls: [],
+        provider: 'gemini',
+        mode: 'byok',
+        model: geminiModel,
+        usedServerFallback: false,
+      },
     };
-  });
-
-  const payload: Record<string, unknown> = {
-    contents,
-    generationConfig: {
-      ...(typeof aiReq?.maxTokens === 'number' ? { maxOutputTokens: aiReq.maxTokens } : {}),
-      ...(expectJson ? { responseMimeType: 'application/json' } : {}),
-    },
-  };
-  if (typeof aiReq?.systemPrompt === 'string' && aiReq.systemPrompt) {
-    payload.systemInstruction = { parts: [{ text: aiReq.systemPrompt }] };
   }
 
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(effectiveKey)}`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    }
-  );
+  // Platform credits mode -> check credits first, then route exclusively to OpenRouter
+  const creditAuth = authorizeBuilderAiCreditsInStore(store, userId);
+  if (!creditAuth.ok) {
+    return { status: creditAuth.status, body: creditAuth.body };
+  }
+
+  const openRouterKey = String(process.env.OPENROUTER_API_KEY || '').trim();
+  if (!openRouterKey) {
+    return {
+      status: 503,
+      body: {
+        error: 'OPENROUTER_API_KEY is not configured on the server. Provide your own BYOK key in AI Settings to continue.',
+      },
+    };
+  }
+
+  const requestedModel = String(
+    body?.model || process.env.OPENROUTER_AI_MODEL || 'google/gemini-2.5-flash'
+  ).trim();
+  const payload = {
+    ...buildOpenAiAiPayload(requestedModel, aiReq),
+    usage: { include: true },
+  };
+
+  const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${openRouterKey}`,
+      'HTTP-Referer': 'https://zenxusbay.com',
+      'X-Title': 'ZenxusBay Store Engine',
+    },
+    body: JSON.stringify(payload),
+  });
   const raw = (await res.json()) as {
     error?: { message?: string };
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    choices?: Array<{ message?: { content?: string } }>;
+    usage?: { prompt_tokens?: number; completion_tokens?: number; cost?: number };
   };
   if (!res.ok) {
-    throw new Error(raw?.error?.message || `Gemini API returned ${res.status}`);
+    return { status: 502, body: { error: raw?.error?.message || `OpenRouter returned ${res.status}` } };
   }
-  const text = String(raw?.candidates?.[0]?.content?.parts?.[0]?.text || '');
+
+  const text = String(raw?.choices?.[0]?.message?.content || '');
   let jsonVal: unknown;
   if (expectJson) {
     try {
@@ -360,13 +472,39 @@ async function handleBuilderAiProxy(body: Record<string, unknown>): Promise<Reco
       // client handles fence extraction
     }
   }
+
+  const markupMultiplier = parseAiMarkupMultiplier();
+  const { costCents, costSource } = calculateAiCostCents({
+    costUsd: raw?.usage?.cost,
+    promptTokens: raw?.usage?.prompt_tokens,
+    completionTokens: raw?.usage?.completion_tokens,
+    markupMultiplier,
+  });
+
+  const billed = billBuilderAiUsageInStore(store, creditAuth.seller.id, costCents, {
+    provider: 'openrouter',
+    model: requestedModel,
+    promptTokens: raw?.usage?.prompt_tokens ?? null,
+    completionTokens: raw?.usage?.completion_tokens ?? null,
+    providerCostUsd: raw?.usage?.cost ?? null,
+    costSource,
+    markupMultiplier,
+    actualCostCents: costCents,
+  });
+
   return {
-    text,
-    json: jsonVal,
-    toolCalls: [],
-    provider: 'gemini',
-    model: geminiModel,
-    usedServerFallback: !apiKey,
+    status: 200,
+    body: {
+      text,
+      json: jsonVal,
+      toolCalls: [],
+      provider: 'openrouter',
+      mode: 'platform_credits',
+      model: requestedModel,
+      chargedCents: billed.chargedCents,
+      remainingCreditsCents: billed.remainingCreditsCents,
+      costSource,
+    },
   };
 }
 
@@ -559,8 +697,8 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
               return true;
             }
           }
-          const result = await handleBuilderAiProxy(body);
-          sendJson(res, 200, result);
+          const result = await handleBuilderAiProxy(body, auth.user.id);
+          sendJson(res, result.status, result.body);
           return true;
         }
 
@@ -617,7 +755,12 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
   try {
     // 0. Dynamic Sitemap
     if ((pathname === '/api/sitemap.xml' || pathname === '/sitemap.xml') && method === 'GET') {
-      const origin = `http://${req.headers.host || 'localhost:3000'}`;
+      const proto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim() || 'http';
+      const host =
+        String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000')
+          .split(',')[0]
+          .trim() || 'localhost:3000';
+      const origin = `${proto}://${host}`;
       const published = getPublishedProductsFromStore(store);
       const urls = [
         `<url><loc>${origin}/</loc><changefreq>daily</changefreq></url>`,
@@ -670,10 +813,11 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         sendJson(res, 401, { error: 'Unauthorized' });
         return true;
       }
+      enforceSellerPlanLifecycle(store, auth.user.id);
       const ownedStore = findStoreByOwner(store, auth.user.id);
       sendJson(res, 200, {
         user: formatAuthUser(auth.user),
-        seller: auth.seller ? formatSellerProfile(auth.seller) : null,
+        seller: auth.seller ? formatSellerProfile(auth.seller, store) : null,
         store: ownedStore ? formatStoreRecord(ownedStore) : null,
       });
       return true;
@@ -979,6 +1123,18 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       return true;
     }
 
+    if (pathname === '/api/auth/security/link-email' && method === 'POST') {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const result = linkEmailInStore(store, auth.user.id, String(body.email || ''));
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
     if (pathname === '/api/auth/security/set-password' && method === 'POST') {
       const auth = authenticateRequest(req);
       if (!auth) {
@@ -1141,7 +1297,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       return true;
     }
 
-    // 7. Upload URL (Seller JWT required)
+    // 7. Upload URL (Seller JWT required + storage quota check)
     if (pathname === '/api/upload-url' && method === 'POST') {
       const auth = authenticateRequest(req);
       if (!auth) {
@@ -1153,6 +1309,19 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         return true;
       }
       const body = await readJsonBody(req);
+      const fileSizeBytes = Number(body.fileSizeBytes || body.fileSize || 0);
+      if (Number.isFinite(fileSizeBytes) && fileSizeBytes > 0) {
+        const quotaCheck = checkSellerStorageQuotaInStore(
+          store,
+          auth.seller,
+          fileSizeBytes,
+          typeof body.replacingProductId === 'string' ? body.replacingProductId : undefined
+        );
+        if (!quotaCheck.ok) {
+          sendJson(res, quotaCheck.status, quotaCheck.body);
+          return true;
+        }
+      }
       const fileName = String(body.fileName || 'package.zip');
       const safeName = fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
       const fileKey = `products/${auth.seller.id}/${Date.now()}_${safeName}`;
@@ -1163,11 +1332,29 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       return true;
     }
 
-    // 7b. Mock B2 PUT upload receiver
+    // 7b. PUT file upload receiver (enforces max file size and seller storage quota)
     if (pathname.startsWith('/api/mock-b2-upload/') && method === 'PUT') {
       const fileKey = decodeURIComponent(pathname.replace('/api/mock-b2-upload/', ''));
       const buf = await readRawBody(req);
-      const fileName = fileKey.split('/').pop() || 'package.zip';
+      if (buf.byteLength <= 0) {
+        sendJson(res, 400, { error: 'Uploaded file cannot be empty' });
+        return true;
+      }
+      if (buf.byteLength > MAX_UPLOAD_BYTES) {
+        sendJson(res, 413, { error: 'Uploaded file exceeds the 500 MB limit' });
+        return true;
+      }
+      const keyParts = fileKey.split('/');
+      const keySellerId = keyParts[0] === 'products' ? keyParts[1] : '';
+      const keySeller = keySellerId ? store.sellers.get(keySellerId) : undefined;
+      if (keySeller) {
+        const quotaCheck = checkSellerStorageQuotaInStore(store, keySeller, buf.byteLength);
+        if (!quotaCheck.ok) {
+          sendJson(res, quotaCheck.status, quotaCheck.body);
+          return true;
+        }
+      }
+      const fileName = keyParts.pop() || 'package.zip';
       store.uploadedFiles.set(fileKey, { fileName, content: buf });
       res.statusCode = 200;
       res.end('OK');
@@ -1266,7 +1453,13 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         }
       }
       orders.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-      sendJson(res, 200, { orders });
+      sendJson(res, 200, {
+        orders,
+        emailLinked: Boolean(userEmail),
+        hint: userEmail
+          ? null
+          : 'No email address is linked to this account yet. Link an email in Account & Security to access purchases delivered to your email.',
+      });
       return true;
     }
 
@@ -1426,6 +1619,126 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         return true;
       }
       sendJson(res, 200, getVendorStatsFromStore(store, auth.seller));
+      return true;
+    }
+
+    // 14b. Vendor Billing Plans, Prepaid Credits & Storage Packs
+    if (pathname === '/api/vendor/billing' && method === 'GET') {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      const result = getVendorBillingSummaryInStore(store, auth.user.id);
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    if (pathname === '/api/vendor/billing/pro-invoice' && method === 'POST') {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const result = createProPlanInvoiceInStore(
+        store,
+        auth.user.id,
+        body.interval === 'yearly' ? 'yearly' : 'monthly'
+      );
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    if (pathname === '/api/vendor/billing/credits-invoice' && method === 'POST') {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const result = createCreditsTopupInvoiceInStore(
+        store,
+        auth.user.id,
+        Number(body.amountUSD ?? body.amountCents ?? 0),
+        body.amountUSD === undefined
+      );
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    if (pathname === '/api/vendor/billing/confirm-invoice' && method === 'POST') {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const result = confirmBillingInvoiceInStore(
+        store,
+        String(body.invoiceId || body.invoice_id || ''),
+        auth.user.id
+      );
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    if (pathname === '/api/vendor/billing/transfer-credits' && method === 'POST') {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const result = transferEarningsToCreditsInStore(
+        store,
+        auth.user.id,
+        Number(body.amountUSD ?? body.amountCents ?? 0),
+        body.amountUSD === undefined
+      );
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    if (pathname === '/api/vendor/billing/storage-pack' && method === 'POST') {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const result = buyExtraStoragePackInStore(store, auth.user.id, Number(body.packs ?? 1));
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    // 14c. Direct Store Gateway Webhooks (BYOG)
+    if (pathname.startsWith('/api/webhooks/') && method === 'POST') {
+      const segments = pathname.slice('/api/webhooks/'.length).split('/').filter(Boolean);
+      if (segments.length !== 2) {
+        sendJson(res, 400, { error: 'Expected /api/webhooks/:gateway/:storeSlug' });
+        return true;
+      }
+      const [gateway, storeSlug] = segments.map((s) => decodeURIComponent(s));
+      const rawBody = (await readRawBody(req)).toString('utf8');
+      let parsedBody: Record<string, unknown> = {};
+      if (rawBody.trim()) {
+        try {
+          parsedBody = JSON.parse(rawBody) as Record<string, unknown>;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON webhook body' });
+          return true;
+        }
+      }
+      const result = handleStoreWebhookInStore(
+        store,
+        gateway,
+        storeSlug,
+        rawBody,
+        req.headers as Record<string, string | string[] | undefined>,
+        parsedBody
+      );
+      sendJson(res, result.status, result.body);
       return true;
     }
 

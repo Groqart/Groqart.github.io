@@ -39,6 +39,7 @@ export interface PendingCheckout {
     storeSlug: string;
     gateway: PaymentGatewayId;
     isStandalone: boolean;
+    hasApiKey?: boolean;
   };
 }
 
@@ -46,6 +47,8 @@ interface MarketplaceContextType {
   products: Product[];
   isProductsLoading: boolean;
   orders: Order[];
+  ordersEmailLinked: boolean;
+  ordersHint: string | null;
   cart: Product[];
   isCartOpen: boolean;
   isSidebarOpen: boolean;
@@ -109,6 +112,7 @@ interface MarketplaceContextType {
     newPassword: string;
     email?: string;
   }) => Promise<{ ok: boolean; error?: string }>;
+  linkAccountEmail: (email: string) => Promise<{ ok: boolean; error?: string }>;
   setupTwoFactor: () => Promise<{
     ok: boolean;
     secret?: string;
@@ -157,6 +161,8 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
   const [products, setProducts] = useState<Product[]>([]);
   const [isProductsLoading, setIsProductsLoading] = useState(true);
   const [orders, setOrders] = useState<Order[]>([]);
+  const [ordersEmailLinked, setOrdersEmailLinked] = useState(true);
+  const [ordersHint, setOrdersHint] = useState<string | null>(null);
   const [cart, setCart] = useState<Product[]>([]);
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
@@ -234,6 +240,8 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
   const fetchOrdersWithToken = useCallback(async (token: string | null) => {
     if (!token) {
       setOrders([]);
+      setOrdersEmailLinked(true);
+      setOrdersHint(null);
       return;
     }
     try {
@@ -242,12 +250,16 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
       });
       if (res.status === 401) {
         setOrders([]);
+        setOrdersEmailLinked(true);
+        setOrdersHint(null);
         return;
       }
       const contentType = res.headers.get('content-type') || '';
       if (res.ok && contentType.includes('application/json')) {
         const data = await res.json();
         setOrders(Array.isArray(data.orders) ? data.orders : []);
+        setOrdersEmailLinked(data.emailLinked !== false);
+        setOrdersHint(typeof data.hint === 'string' ? data.hint : null);
       }
     } catch {
       // ignore transient error
@@ -263,6 +275,8 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
       setSeller(null);
       setVendorStore(null);
       setOrders([]);
+      setOrdersEmailLinked(true);
+      setOrdersHint(null);
       setIsAuthLoading(false);
       return;
     }
@@ -279,6 +293,8 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
         setSeller(null);
         setVendorStore(null);
         setOrders([]);
+        setOrdersEmailLinked(true);
+        setOrdersHint(null);
         return;
       }
       const data = await res.json();
@@ -744,6 +760,30 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
     }
   };
 
+  const linkAccountEmail: MarketplaceContextType['linkAccountEmail'] = async (emailInput) => {
+    if (!authToken) return { ok: false, error: 'Please sign in first' };
+    try {
+      const res = await fetch(`${API_BASE}/api/auth/security/link-email`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ email: emailInput.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'Failed to link email address' };
+      }
+      if (data.user) setUser(data.user);
+      await fetchOrdersWithToken(authToken);
+      showToast('Email address linked to your account');
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error linking email address' };
+    }
+  };
+
   const setupTwoFactor: MarketplaceContextType['setupTwoFactor'] = async () => {
     if (!authToken) return { ok: false, error: 'Please sign in first' };
     try {
@@ -943,6 +983,8 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
     setSeller(null);
     setVendorStore(null);
     setOrders([]);
+    setOrdersEmailLinked(true);
+    setOrdersHint(null);
     setCurrentRole('buyer');
     showToast('Signed out');
   };
@@ -968,6 +1010,8 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
         products,
         isProductsLoading,
         orders,
+        ordersEmailLinked,
+        ordersHint,
         cart,
         isCartOpen,
         isSidebarOpen,
@@ -1004,6 +1048,7 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
         loginWithTelegram,
         loginWithWallet,
         setAccountPassword,
+        linkAccountEmail,
         setupTwoFactor,
         confirmTwoFactor,
         disableTwoFactor,

@@ -21,6 +21,11 @@ CREATE TABLE IF NOT EXISTS sellers (
   wallet_address TEXT NOT NULL,
   balance_cents INTEGER NOT NULL DEFAULT 0,
   is_trusted INTEGER NOT NULL DEFAULT 0,
+  plan TEXT NOT NULL DEFAULT 'free' CHECK (plan IN ('free', 'pro')),
+  plan_expires_at TEXT,
+  grace_until TEXT,
+  credits_cents INTEGER NOT NULL DEFAULT 0,
+  extra_storage_gb INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -36,6 +41,7 @@ CREATE TABLE IF NOT EXISTS stores (
   theme_config TEXT NOT NULL DEFAULT '{}',
   gateway TEXT NOT NULL DEFAULT 'nowpayments',
   wallet_address TEXT NOT NULL,
+  gateway_api_key_enc TEXT,
   preferred_currency TEXT NOT NULL DEFAULT 'USDT',
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -51,6 +57,7 @@ CREATE TABLE IF NOT EXISTS products (
   b2_file_key TEXT NOT NULL,
   file_name TEXT NOT NULL,
   file_size TEXT NOT NULL,
+  file_size_bytes INTEGER NOT NULL DEFAULT 0,
   category TEXT NOT NULL,
   tagline TEXT NOT NULL DEFAULT '',
   description TEXT NOT NULL DEFAULT '',
@@ -92,6 +99,8 @@ CREATE TABLE IF NOT EXISTS transactions (
   total_cents INTEGER NOT NULL,
   seller_share_cents INTEGER NOT NULL,
   platform_share_cents INTEGER NOT NULL,
+  payment_mode TEXT NOT NULL DEFAULT 'platform_escrow' CHECK (payment_mode IN ('platform_escrow', 'merchant_direct')),
+  platform_fee_pct INTEGER NOT NULL DEFAULT 5,
   pay_currency TEXT,
   tx_hash TEXT,
   status TEXT NOT NULL DEFAULT 'waiting' CHECK (status IN ('waiting', 'confirming', 'confirmed', 'sending', 'partially_paid', 'finished', 'expired', 'failed')),
@@ -158,6 +167,37 @@ CREATE TABLE IF NOT EXISTS auth_nonces (
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS credit_batches (
+  id TEXT PRIMARY KEY,
+  seller_id TEXT NOT NULL REFERENCES sellers(id) ON DELETE CASCADE,
+  amount_cents INTEGER NOT NULL,
+  remaining_cents INTEGER NOT NULL,
+  source TEXT NOT NULL,
+  meta_json TEXT,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS credit_ledger (
+  id TEXT PRIMARY KEY,
+  seller_id TEXT NOT NULL REFERENCES sellers(id) ON DELETE CASCADE,
+  type TEXT NOT NULL,
+  amount_cents INTEGER NOT NULL,
+  meta_json TEXT,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS billing_invoices (
+  id TEXT PRIMARY KEY,
+  seller_id TEXT NOT NULL REFERENCES sellers(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('pro_monthly', 'pro_yearly', 'credits_topup')),
+  amount_cents INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'paid')),
+  access_token TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  paid_at TEXT
+);
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_wallet_address ON users(wallet_address);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_id ON users(telegram_id);
@@ -179,6 +219,9 @@ CREATE INDEX IF NOT EXISTS idx_reviews_product_id ON reviews(product_id);
 CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status);
 CREATE INDEX IF NOT EXISTS idx_withdrawals_seller_id ON withdrawals(seller_id);
 CREATE INDEX IF NOT EXISTS idx_magic_tokens_email ON magic_tokens(email);
+CREATE INDEX IF NOT EXISTS idx_credit_batches_seller_expires ON credit_batches(seller_id, expires_at);
+CREATE INDEX IF NOT EXISTS idx_credit_ledger_seller_created ON credit_ledger(seller_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_billing_invoices_seller_created ON billing_invoices(seller_id, created_at);
 
 CREATE TABLE IF NOT EXISTS storefront_builds (
   store_slug TEXT PRIMARY KEY,

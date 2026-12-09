@@ -1,33 +1,49 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  authorizeBuilderAiCreditsInStore,
+  billBuilderAiUsageInStore,
   builderApplyTemplateInStore,
   builderBootstrapInStore,
   builderPublishInStore,
+  buyExtraStoragePackInStore,
+  calculateAiCostCents,
+  checkSellerStorageQuotaInStore,
   checkStoreSlugInStore,
   confirm2faInStore,
+  confirmBillingInvoiceInStore,
+  createCreditsTopupInvoiceInStore,
   createMarketplaceStore,
   createPaymentInStore,
   createProductInStore,
+  createProPlanInvoiceInStore,
   createReportInStore,
   createReviewInStore,
   createStoreInStore,
   createWalletNonceInStore,
   deleteProductInStore,
   disable2faInStore,
+  enforceSellerPlanLifecycle,
   findOrCreateOAuthUserInStore,
+  findStoreByOwner,
+  FREE_STORAGE_QUOTA_BYTES,
   getAdminOverviewFromStore,
   getProductDetailFromStore,
   getPublishedProductsFromStore,
   getPublishedStorefrontHtmlInStore,
+  getSellerStorageUsageBytes,
   getStoreBySlugOrHostInStore,
+  getVendorBillingSummaryInStore,
   getVendorProductsFromStore,
   getVendorStatsFromStore,
+  handleStoreWebhookInStore,
+  linkEmailInStore,
   loginWithPasswordInStore,
   loginWithTelegramInStore,
   maskEmail,
   moderateProductInStore,
   onboardSellerInStore,
+  PRO_STORAGE_QUOTA_BYTES,
   requestMagicLinkInStore,
   resolveReportInStore,
   retryWithdrawVerifyInStore,
@@ -36,7 +52,9 @@ import {
   settleTransaction,
   setup2faInStore,
   signJwt,
+  syncSellerCreditBatches,
   toClientOrder,
+  transferEarningsToCreditsInStore,
   updateProductInStore,
   updateVendorStoreInStore,
   verify2faLoginInStore,
@@ -478,6 +496,17 @@ test('admin login shortcut, 0xadmin wallet, store builder wizard, visibility iso
   // Initially visible in ZenxusBay global catalog
   assert.equal(getPublishedProductsFromStore(store).some((p) => p.id === prodId), true);
 
+  // On Free plan, hiding from public feed or attaching custom domain / API key returns 403
+  assert.equal(updateVendorStoreInStore(store, adminUser.id, { isPublicInFeed: false }).status, 403);
+  assert.equal(updateVendorStoreInStore(store, adminUser.id, { customDomain: 'cybercode.dev' }).status, 403);
+  assert.equal(updateVendorStoreInStore(store, adminUser.id, { apiKey: 'np_live_secret_123456' }).status, 403);
+
+  // Upgrade to Pro via invoice + sandbox confirm
+  const proInv = createProPlanInvoiceInStore(store, adminUser.id, 'monthly');
+  assert.equal(proInv.status, 200);
+  const proInvId = String((proInv.body.invoice as { id: string }).id);
+  assert.equal(confirmBillingInvoiceInStore(store, proInvId, adminUser.id).status, 200);
+
   // Turning isPublicInFeed Off hides product from global catalog while keeping store route live
   const hideRes = updateVendorStoreInStore(store, adminUser.id, { isPublicInFeed: false });
   assert.equal(hideRes.status, 200);
@@ -488,7 +517,8 @@ test('admin login shortcut, 0xadmin wallet, store builder wizard, visibility iso
   assert.equal((storeView.body.products as Array<{ id: string }>).some((p) => p.id === prodId), true);
 
   // Custom domain DNS verification + host resolution
-  updateVendorStoreInStore(store, adminUser.id, { customDomain: 'cybercode.dev' });
+  const domRes = updateVendorStoreInStore(store, adminUser.id, { customDomain: 'cybercode.dev' });
+  assert.equal(domRes.status, 200);
   const dnsRes = verifyVendorStoreDnsInStore(store, adminUser.id);
   assert.equal(dnsRes.status, 200);
   assert.equal(dnsRes.body.dnsVerified, true);
@@ -784,6 +814,14 @@ test('Store Engine 2.0 integration: bootstrap auth, template switching, blank mo
   assert.equal(htmlRes.html?.includes('<script>alert'), false);
   assert.equal(htmlRes.html?.includes('onclick='), false);
 
+  // Free tier blocks PublishModal DNS verify, Pro upgrade unlocks it
+  assert.equal(verifyVendorStoreDnsInStore(store, ownerSeller.id, 'shop.edgeforge.io').status, 403);
+  const ownerProInv = createProPlanInvoiceInStore(store, ownerSeller.id, 'monthly');
+  assert.equal(
+    confirmBillingInvoiceInStore(store, String((ownerProInv.body.invoice as { id: string }).id), ownerSeller.id).status,
+    200
+  );
+
   // PublishModal DNS verify accepts domain override and returns verified + domain
   const dnsCheck = verifyVendorStoreDnsInStore(store, ownerSeller.id, 'shop.edgeforge.io');
   assert.equal(dnsCheck.status, 200);
@@ -792,6 +830,334 @@ test('Store Engine 2.0 integration: bootstrap auth, template switching, blank mo
   assert.equal(getPublishedStorefrontHtmlInStore(store, 'shop.edgeforge.io').found, true);
 });
 
+test('Milestone 1: Standalone linkEmailInStore without password & conflict handling', async () => {
+  const store = createMarketplaceStore();
+  const privKey = '0x' + '22'.repeat(32);
+  const walletAddr = privateKeyToAddress(privKey);
+  const nonceRes = createWalletNonceInStore(store, walletAddr);
+  const sig = await signPersonalMessageWithPrivateKey(privKey, String(nonceRes.body.message));
+  const verified = verifyWalletSignatureInStore(
+    store,
+    { walletAddress: walletAddr, nonce: String(nonceRes.body.nonce), signature: sig },
+    TEST_SECRET
+  );
+  const userId = (verified.body.user as { id: string }).id;
 
+  // Wallet user has no email initially
+  assert.equal((verified.body.user as { email: string | null }).email, null);
 
+  // Create a paid order with buyer@wallet-linked.dev before linking
+  const payRes = createPaymentInStore(store, { product_id: 'prod-1', buyer_email: 'linked@zenxusbay.dev' });
+  settleTransaction(store, String(payRes.body.order_id), 'finished');
 
+  // Link email without setting password
+  const linkRes = linkEmailInStore(store, userId, 'linked@zenxusbay.dev');
+  assert.equal(linkRes.status, 200);
+  assert.equal((linkRes.body.user as { email: string }).email, 'linked@zenxusbay.dev');
+  assert.equal((linkRes.body.user as { hasPassword: boolean }).hasPassword, false);
+
+  // Duplicate email owned by another user returns 409
+  const other = setupVendor(store, 'taken@zenxusbay.dev', 'Taken');
+  const dupRes = linkEmailInStore(store, userId, 'taken@zenxusbay.dev');
+  assert.equal(dupRes.status, 409);
+  assert.ok(other.id);
+});
+
+test('Milestone 2: Pro grace period & automatic reversion to free feed visibility after grace expires', () => {
+  const store = createMarketplaceStore();
+  const seller = setupVendor(store, 'grace-test@zenxus.dev', 'GraceStudio', true);
+  createStoreInStore(store, seller.id, {
+    name: 'GraceStore',
+    slug: 'gracestore',
+    walletAddress: '0x1111111111111111111111111111111111111111',
+  });
+  const activeSeller = store.sellers.get(seller.id)!;
+
+  // Upgrade to Pro yearly
+  const inv = createProPlanInvoiceInStore(store, activeSeller.id, 'yearly');
+  confirmBillingInvoiceInStore(store, String((inv.body.invoice as { id: string }).id), activeSeller.id);
+  updateVendorStoreInStore(store, activeSeller.id, {
+    isPublicInFeed: false,
+    customDomain: 'grace.dev',
+  });
+  verifyVendorStoreDnsInStore(store, activeSeller.id);
+
+  // Simulate plan expired 1 hour ago, still inside 48h graceUntil
+  const now = Date.now();
+  activeSeller.planExpiresAt = new Date(now - 60 * 60 * 1000).toISOString();
+  activeSeller.graceUntil = new Date(now + 47 * 60 * 60 * 1000).toISOString();
+  enforceSellerPlanLifecycle(store, activeSeller.id, now);
+  assert.equal(updateVendorStoreInStore(store, activeSeller.id, { customDomain: 'grace2.dev' }).status, 200);
+
+  // Simulate grace expired 1 second ago: plan reverts to free, feed becomes public, domain disabled, store intact
+  const afterGrace = now + 48 * 60 * 60 * 1000;
+  enforceSellerPlanLifecycle(store, activeSeller.id, afterGrace);
+  assert.equal(activeSeller.plan, 'free');
+  const sRec = findStoreByOwner(store, activeSeller.id)!;
+  assert.equal(sRec.isPublicInFeed, true);
+  assert.equal(sRec.dnsVerified, false);
+  assert.equal(sRec.sslStatus, 'none');
+  assert.equal(getStoreBySlugOrHostInStore(store, 'gracestore').status, 200);
+  assert.equal(getStoreBySlugOrHostInStore(store, 'grace2.dev').status, 404);
+});
+
+test('Milestone 3: Prepaid credits wallet, idempotent confirm, earnings transfer, and 12-month FIFO expiry', () => {
+  const store = createMarketplaceStore();
+  const seller = setupVendor(store, 'credits@zenxus.dev', 'CreditVendor', true);
+  seller.balanceCents = 2500; // $25.00 withdrawable earnings
+
+  // Fixed package validation ($5 / $10 / $25 only)
+  assert.equal(createCreditsTopupInvoiceInStore(store, seller.id, 7, false).status, 400);
+  const topupInv = createCreditsTopupInvoiceInStore(store, seller.id, 10, false);
+  assert.equal(topupInv.status, 200);
+  const invId = String((topupInv.body.invoice as { id: string }).id);
+
+  const confirm1 = confirmBillingInvoiceInStore(store, invId, seller.id);
+  assert.equal(confirm1.status, 200);
+  assert.equal(seller.creditsCents, 1000);
+
+  // Idempotent confirmation does not double credit
+  const confirm2 = confirmBillingInvoiceInStore(store, invId, seller.id);
+  assert.equal(confirm2.status, 200);
+  assert.equal(confirm2.body.alreadyPaid, true);
+  assert.equal(seller.creditsCents, 1000);
+
+  // Transfer from earnings -> credits
+  assert.equal(transferEarningsToCreditsInStore(store, seller.id, 999, false).status, 400);
+  const transferOk = transferEarningsToCreditsInStore(store, seller.id, 5, false);
+  assert.equal(transferOk.status, 200);
+  assert.equal(seller.balanceCents, 2000);
+  assert.equal(seller.creditsCents, 1500);
+
+  // Expire first $10 batch after 12 months while leaving newer $5 batch valid
+  const sellerBatches = store.creditBatches.filter((b) => b.sellerId === seller.id);
+  sellerBatches[0].expiresAt = new Date(Date.now() - 1000).toISOString();
+  syncSellerCreditBatches(store, seller.id);
+  assert.equal(seller.creditsCents, 500);
+  assert.equal(
+    store.creditLedger.some((e) => e.sellerId === seller.id && e.type === 'expiry' && e.amountCents === -1000),
+    true
+  );
+});
+
+test('Milestone 4: AI credits authorization (402 at 0 credits), cost markup calculation & FIFO debit', () => {
+  const store = createMarketplaceStore();
+  const seller = setupVendor(store, 'ai-billing@zenxus.dev', 'AiSeller', true);
+
+  // 0 credits returns 402 for platform_credits mode
+  const authZero = authorizeBuilderAiCreditsInStore(store, seller.id);
+  assert.equal(authZero.ok, false);
+  if (!authZero.ok) {
+    assert.equal(authZero.status, 402);
+  }
+
+  // Top up $5 credits
+  const inv = createCreditsTopupInvoiceInStore(store, seller.id, 5, false);
+  confirmBillingInvoiceInStore(store, String((inv.body.invoice as { id: string }).id), seller.id);
+  assert.equal(authorizeBuilderAiCreditsInStore(store, seller.id).ok, true);
+
+  // OpenRouter cost 0.02 USD * 2.0 markup = 4 cents
+  const calc = calculateAiCostCents({ costUsd: 0.02, markupMultiplier: 2.0 });
+  assert.equal(calc.costCents, 4);
+  assert.equal(calc.costSource, 'openrouter_usage');
+
+  // Token fallback when provider cost omitted (always >= 1c)
+  const fallbackCalc = calculateAiCostCents({ promptTokens: 1200, completionTokens: 800, markupMultiplier: 2.0 });
+  assert.equal(fallbackCalc.costSource, 'token_estimate_fallback');
+  assert.ok(fallbackCalc.costCents >= 1);
+
+  const billed = billBuilderAiUsageInStore(store, seller.id, calc.costCents, {
+    model: 'anthropic/claude-sonnet-4',
+    costSource: calc.costSource,
+    promptTokens: 500,
+    completionTokens: 300,
+    markupMultiplier: 2.0,
+  });
+  assert.equal(billed.chargedCents, 4);
+  assert.equal(billed.remainingCreditsCents, 496);
+  const summary = getVendorBillingSummaryInStore(store, seller.id);
+  assert.equal(summary.body.creditsCents, 496);
+});
+
+test('Milestone 5: Storage quota enforcement (1 GB free, 30 GB pro, archived counted, replacement cleanup, +1 GB pack)', () => {
+  const store = createMarketplaceStore();
+  const seller = setupVendor(store, 'storage@zenxus.dev', 'StorageVendor', true);
+
+  // Free plan quota = 1 GB; single file upload cap = 500 MB
+  assert.equal(checkSellerStorageQuotaInStore(store, seller, 450 * 1024 * 1024).ok, true);
+  const k1 = uploadFakeFile(store, seller.id, 'asset-large.zip', 1024 * 1024);
+  const p1 = createProductInStore(store, seller, {
+    title: 'Large Kit',
+    priceUSD: 39,
+    b2_file_key: k1,
+    fileName: 'asset-large.zip',
+  });
+  assert.equal(p1.status, 201);
+  const p1Id = String(p1.body.id);
+  const p1Record = store.products.find((p) => p.id === p1Id)!;
+  // Simulate 900 MB stored file footprint on first product
+  p1Record.fileSizeBytes = 900 * 1024 * 1024;
+
+  // Uploading another 200 MB exceeds 1 GB free quota -> 413
+  const overQuota = checkSellerStorageQuotaInStore(store, seller, 200 * 1024 * 1024);
+  assert.equal(overQuota.ok, false);
+  if (!overQuota.ok) {
+    assert.equal(overQuota.status, 413);
+  }
+  const k2 = uploadFakeFile(store, seller.id, 'asset-200mb.zip', 150 * 1024 * 1024);
+  assert.equal(
+    createProductInStore(store, seller, {
+      title: 'Over Quota',
+      priceUSD: 29,
+      b2_file_key: k2,
+      fileName: 'asset-200mb.zip',
+    }).status,
+    413
+  );
+
+  // Archiving a purchased product still counts against storage quota
+  const order = createPaymentInStore(store, { product_id: p1Id, buyer_email: 'buyer@zenxus.dev' });
+  settleTransaction(store, String(order.body.order_id), 'finished');
+  deleteProductInStore(store, p1Id, seller.id); // archives because sales exist
+  assert.equal(p1Record.status, 'archived');
+  assert.equal(getSellerStorageUsageBytes(store, seller.id), 900 * 1024 * 1024);
+
+  // Unarchivable active product replacement recalculates diff and cleans old key
+  const k2Ok = uploadFakeFile(store, seller.id, 'asset-small-base.zip', 4096);
+  const p2 = createProductInStore(store, seller, {
+    title: 'Replaceable Kit',
+    priceUSD: 19,
+    b2_file_key: k2Ok,
+    fileName: 'asset-small-base.zip',
+  });
+  assert.equal(p2.status, 201);
+  const p2Id = String(p2.body.id);
+
+  const kReplace = uploadFakeFile(store, seller.id, 'asset-2048.zip', 2048);
+  const updRes = updateProductInStore(store, p2Id, seller, {
+    b2_file_key: kReplace,
+    fileName: 'asset-2048.zip',
+  });
+  assert.equal(updRes.status, 200);
+  assert.equal(store.uploadedFiles.has(k2Ok), false);
+  assert.equal(getSellerStorageUsageBytes(store, seller.id), 900 * 1024 * 1024 + 2048);
+
+  // +1 GB extra storage pack costs $1.00 from credits
+  const invC = createCreditsTopupInvoiceInStore(store, seller.id, 5, false);
+  confirmBillingInvoiceInStore(store, String((invC.body.invoice as { id: string }).id), seller.id);
+  const packRes = buyExtraStoragePackInStore(store, seller.id, 1);
+  assert.equal(packRes.status, 200);
+  const summaryAfterPack = getVendorBillingSummaryInStore(store, seller.id);
+  assert.equal(summaryAfterPack.body.storageQuotaBytes, FREE_STORAGE_QUOTA_BYTES + 1024 * 1024 * 1024);
+
+  // Pro upgrade raises base quota to 30 GB (+1 GB pack)
+  const invP = createProPlanInvoiceInStore(store, seller.id, 'monthly');
+  confirmBillingInvoiceInStore(store, String((invP.body.invoice as { id: string }).id), seller.id);
+  const billSummary = getVendorBillingSummaryInStore(store, seller.id);
+  assert.equal(billSummary.body.storageQuotaBytes, PRO_STORAGE_QUOTA_BYTES + 1024 * 1024 * 1024);
+});
+
+test('Milestone 6: BYOG merchant_direct 0% fee routing & HMAC webhook verification', async () => {
+  const store = createMarketplaceStore();
+  const seller = setupVendor(store, 'byog@zenxus.dev', 'DirectMerchant', true);
+  const invP = createProPlanInvoiceInStore(store, seller.id, 'monthly');
+  confirmBillingInvoiceInStore(store, String((invP.body.invoice as { id: string }).id), seller.id);
+
+  createStoreInStore(store, seller.id, {
+    name: 'DirectShop',
+    slug: 'directshop',
+    walletAddress: '0x1111111111111111111111111111111111111111',
+    gateway: 'nowpayments',
+    apiKey: 'merchant_live_secret_hmac_key_999',
+  });
+
+  const k = uploadFakeFile(store, seller.id, 'direct-kit.zip');
+  const prod = createProductInStore(store, seller, {
+    title: 'Direct Kit',
+    priceUSD: 100,
+    b2_file_key: k,
+    fileName: 'direct-kit.zip',
+  });
+  const prodId = String(prod.body.id);
+
+  // Create payment routes as merchant_direct with 0% fee
+  const pay = createPaymentInStore(store, { product_id: prodId, buyer_email: 'directbuyer@zenxus.dev' });
+  assert.equal(pay.status, 200);
+  assert.equal(pay.body.payment_mode, 'merchant_direct');
+  assert.equal(pay.body.platform_fee_pct, 0);
+  const orderId = String(pay.body.order_id);
+
+  // Build valid HMAC-SHA512 signature for webhook body
+  const rawPayloadObj = { order_id: orderId, payment_status: 'finished' };
+  const rawBody = JSON.stringify(rawPayloadObj);
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode('merchant_live_secret_hmac_key_999'),
+    { name: 'HMAC', hash: 'SHA-512' },
+    false,
+    ['sign']
+  );
+  const sigHex = bytesToHex(new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(rawBody))));
+
+  // Invalid signature rejected (401)
+  const badSig = handleStoreWebhookInStore(
+    store,
+    'nowpayments',
+    'directshop',
+    rawBody,
+    { 'x-nowpayments-sig': 'deadbeef' },
+    rawPayloadObj
+  );
+  assert.equal(badSig.status, 401);
+
+  // Wrong store slug rejected (403)
+  const seller2 = setupVendor(store, 'other-byog@zenxus.dev', 'OtherMerchant', true);
+  const invP2 = createProPlanInvoiceInStore(store, seller2.id, 'monthly');
+  confirmBillingInvoiceInStore(store, String((invP2.body.invoice as { id: string }).id), seller2.id);
+  createStoreInStore(store, seller2.id, {
+    name: 'OtherShop',
+    slug: 'othershop',
+    walletAddress: '0x2222222222222222222222222222222222222222',
+    gateway: 'nowpayments',
+    apiKey: 'merchant_live_secret_hmac_key_999',
+  });
+  const wrongStore = handleStoreWebhookInStore(
+    store,
+    'nowpayments',
+    'othershop',
+    rawBody,
+    { 'x-nowpayments-sig': sigHex },
+    rawPayloadObj
+  );
+  assert.equal(wrongStore.status, 403);
+
+  // Valid signature settles order WITHOUT adding to platform balanceCents (0% direct payout)
+  const initialBalance = store.sellers.get(seller.id)!.balanceCents;
+  const okHook = handleStoreWebhookInStore(
+    store,
+    'nowpayments',
+    'directshop',
+    rawBody,
+    { 'x-nowpayments-sig': sigHex },
+    rawPayloadObj
+  );
+  assert.equal(okHook.status, 200);
+  assert.equal(okHook.body.payment_mode, 'merchant_direct');
+  assert.equal(store.sellers.get(seller.id)!.balanceCents, initialBalance);
+  const tx = store.transactions.get(orderId)!;
+  assert.equal(tx.status, 'finished');
+  assert.equal(tx.platformShareCents, 0);
+  assert.ok(tx.licenseKey);
+
+  // Repeat webhook is idempotent and preserves license key
+  const repeatHook = handleStoreWebhookInStore(
+    store,
+    'nowpayments',
+    'directshop',
+    rawBody,
+    { 'x-nowpayments-sig': sigHex },
+    rawPayloadObj
+  );
+  assert.equal(repeatHook.status, 200);
+  assert.equal(store.transactions.get(orderId)!.licenseKey, tx.licenseKey);
+});

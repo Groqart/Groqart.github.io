@@ -3,6 +3,9 @@ import { INITIAL_PRODUCTS } from '../data/initialProducts';
 import type {
   AdminOverviewData,
   AuthUser,
+  BillingInvoiceRecord,
+  CreditLedgerEntry,
+  CreditLedgerType,
   DeliveryType,
   DigitalTemplateMode,
   Order,
@@ -13,6 +16,7 @@ import type {
   ProductStatus,
   ReportRecord,
   ReviewRecord,
+  SellerPlan,
   SellerProfile,
   StoreRecord,
   StoreTemplateId,
@@ -86,6 +90,8 @@ export interface TransactionRecord {
   totalCents: number;
   sellerShareCents: number;
   platformShareCents: number;
+  paymentMode?: 'platform_escrow' | 'merchant_direct';
+  platformFeePct?: number;
   payCurrency?: string;
   tierName?: string;
   txHash?: string;
@@ -134,7 +140,33 @@ export interface SellerInternal {
   walletAddress: string;
   balanceCents: number;
   isTrusted: boolean;
+  plan: SellerPlan;
+  planExpiresAt: string | null;
+  graceUntil: string | null;
+  creditsCents: number;
+  extraStorageGb: number;
   createdAt: string;
+}
+
+export interface CreditBatchInternal {
+  id: string;
+  sellerId: string;
+  amountCents: number;
+  remainingCents: number;
+  source: 'topup_invoice' | 'transfer_from_earnings';
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface BillingInvoiceInternal {
+  id: string;
+  sellerId: string;
+  kind: 'pro_monthly' | 'pro_yearly' | 'credits_topup';
+  amountCents: number;
+  status: 'pending' | 'paid';
+  accessToken: string;
+  createdAt: string;
+  paidAt: string | null;
 }
 
 export interface UserInternal {
@@ -206,11 +238,41 @@ export interface StoreState {
   magicTokens: Map<string, MagicTokenRecord>;
   authNonces: Map<string, AuthNonceRecord>;
   uploadedFiles: Map<string, { fileName: string; content: Buffer }>;
+  creditBatches: CreditBatchInternal[];
+  creditLedger: CreditLedgerEntry[];
+  billingInvoices: Map<string, BillingInvoiceInternal>;
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const ALLOWED_PAY_CURRENCIES = new Set(['usdttrc20', 'usdtbsc', 'usdcbase', 'btc', 'eth', 'ltc', 'sol']);
-const MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
+export const MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
+
+export const PRO_MONTHLY_CENTS = 1900;
+export const PRO_YEARLY_CENTS = 18000;
+export const PRO_GRACE_MS = 48 * 3600_000;
+export const CREDIT_EXPIRY_MS = 365 * 24 * 3600_000;
+export const CREDITS_TOPUP_PACKAGES_CENTS = new Set([500, 1000, 2500]);
+
+export const GB_BYTES = 1024 * 1024 * 1024;
+export const FREE_STORAGE_QUOTA_BYTES = 1 * GB_BYTES;
+export const PRO_STORAGE_QUOTA_BYTES = 30 * GB_BYTES;
+export const EXTRA_STORAGE_PACK_BYTES = 1 * GB_BYTES;
+export const EXTRA_STORAGE_PACK_CENTS = 100;
+
+export function parseHumanFileSizeToBytes(sizeStr?: string): number {
+  const m = String(sizeStr || '')
+    .trim()
+    .match(/^([\d.]+)\s*(B|KB|MB|GB)$/i);
+  if (!m) return 0;
+  const num = Number(m[1]);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  const unit = m[2].toUpperCase();
+  if (unit === 'B') return Math.round(num);
+  if (unit === 'KB') return Math.round(num * 1024);
+  if (unit === 'MB') return Math.round(num * 1024 * 1024);
+  if (unit === 'GB') return Math.round(num * GB_BYTES);
+  return 0;
+}
 
 export function centsToUsd(cents: number): number {
   return Number((Number(cents || 0) / 100).toFixed(2));
@@ -324,6 +386,11 @@ export function createMarketplaceStore(): StoreState {
         walletAddress: '0x1111111111111111111111111111111111111111',
         balanceCents: 0,
         isTrusted: true,
+        plan: 'pro',
+        planExpiresAt: null,
+        graceUntil: null,
+        creditsCents: 0,
+        extraStorageGb: 0,
         createdAt: now,
       });
       const slug = p.vendorName
@@ -362,6 +429,7 @@ export function createMarketplaceStore(): StoreState {
       storeSlug: store?.slug,
       virusScanStatus: 'clean',
       b2FileKey: `seed/${p.fileInfo.fileName}`,
+      fileSizeBytes: parseHumanFileSizeToBytes(p.fileInfo.fileSize),
       rating: 0,
       reviewsCount: 0,
       salesCount: 0,
@@ -457,7 +525,202 @@ export function createMarketplaceStore(): StoreState {
     magicTokens: new Map(),
     authNonces: new Map(),
     uploadedFiles: new Map(),
+    creditBatches: [],
+    creditLedger: [],
+    billingInvoices: new Map(),
   };
+}
+
+export function isSellerProActive(seller: SellerInternal | undefined | null, nowMs = Date.now()): boolean {
+  if (!seller || seller.plan !== 'pro') return false;
+  if (!seller.planExpiresAt) return true;
+  const expMs = Date.parse(seller.planExpiresAt);
+  if (!Number.isFinite(expMs) || expMs > nowMs) return true;
+  const graceMs = seller.graceUntil ? Date.parse(seller.graceUntil) : expMs + PRO_GRACE_MS;
+  return Number.isFinite(graceMs) && graceMs > nowMs;
+}
+
+export function isSellerInGracePeriod(seller: SellerInternal | undefined | null, nowMs = Date.now()): boolean {
+  if (!seller || seller.plan !== 'pro' || !seller.planExpiresAt) return false;
+  const expMs = Date.parse(seller.planExpiresAt);
+  if (!Number.isFinite(expMs) || expMs > nowMs) return false;
+  const graceMs = seller.graceUntil ? Date.parse(seller.graceUntil) : expMs + PRO_GRACE_MS;
+  return Number.isFinite(graceMs) && graceMs > nowMs;
+}
+
+export function syncSellerCreditBatches(
+  store: StoreState,
+  sellerId: string,
+  nowMs = Date.now()
+): number {
+  const seller = store.sellers.get(sellerId);
+  if (!seller) return 0;
+
+  let expiredTotal = 0;
+  for (const batch of store.creditBatches) {
+    if (batch.sellerId === sellerId && batch.remainingCents > 0) {
+      const expMs = Date.parse(batch.expiresAt);
+      if (Number.isFinite(expMs) && expMs <= nowMs) {
+        const expiredAmount = batch.remainingCents;
+        batch.remainingCents = 0;
+        expiredTotal += expiredAmount;
+        seller.creditsCents = Math.max(0, seller.creditsCents - expiredAmount);
+        store.creditLedger.unshift({
+          id: `led_${crypto.randomBytes(5).toString('hex')}`,
+          sellerId,
+          type: 'expiry',
+          amountCents: -expiredAmount,
+          meta: { batchId: batch.id, expiredAt: batch.expiresAt },
+          createdAt: new Date(nowMs).toISOString(),
+        });
+      }
+    }
+  }
+  return expiredTotal;
+}
+
+export function grantCreditsBatchInStore(
+  store: StoreState,
+  sellerId: string,
+  amountCents: number,
+  source: 'topup_invoice' | 'transfer_from_earnings',
+  meta: Record<string, unknown> | null = null,
+  nowMs = Date.now()
+): void {
+  const seller = store.sellers.get(sellerId);
+  if (!seller || amountCents <= 0) return;
+  const createdIso = new Date(nowMs).toISOString();
+  const expiresIso = new Date(nowMs + CREDIT_EXPIRY_MS).toISOString();
+  const batchId = `cb_${crypto.randomBytes(5).toString('hex')}`;
+  store.creditBatches.push({
+    id: batchId,
+    sellerId,
+    amountCents,
+    remainingCents: amountCents,
+    source,
+    expiresAt: expiresIso,
+    createdAt: createdIso,
+  });
+  seller.creditsCents += amountCents;
+  store.creditLedger.unshift({
+    id: `led_${crypto.randomBytes(5).toString('hex')}`,
+    sellerId,
+    type: source,
+    amountCents,
+    meta: { ...(meta || {}), batchId, expiresAt: expiresIso },
+    createdAt: createdIso,
+  });
+}
+
+export function consumeCreditsFifoInStore(
+  store: StoreState,
+  sellerId: string,
+  requestedCents: number,
+  type: 'ai_usage' | 'storage_overage',
+  meta: Record<string, unknown> | null = null,
+  nowMs = Date.now()
+): { chargedCents: number; remainingCreditsCents: number } {
+  syncSellerCreditBatches(store, sellerId, nowMs);
+  const seller = store.sellers.get(sellerId);
+  if (!seller || requestedCents <= 0 || seller.creditsCents <= 0) {
+    return { chargedCents: 0, remainingCreditsCents: seller?.creditsCents ?? 0 };
+  }
+
+  const activeBatches = store.creditBatches
+    .filter((b) => b.sellerId === sellerId && b.remainingCents > 0)
+    .sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
+
+  let remainingToCharge = Math.min(requestedCents, seller.creditsCents);
+  let actualCharged = 0;
+
+  for (const batch of activeBatches) {
+    if (remainingToCharge <= 0) break;
+    const take = Math.min(batch.remainingCents, remainingToCharge);
+    batch.remainingCents -= take;
+    remainingToCharge -= take;
+    actualCharged += take;
+  }
+
+  // Fallback if credits were adjusted without batch rows
+  if (remainingToCharge > 0 && seller.creditsCents > actualCharged) {
+    const extra = Math.min(remainingToCharge, seller.creditsCents - actualCharged);
+    actualCharged += extra;
+  }
+
+  seller.creditsCents = Math.max(0, seller.creditsCents - actualCharged);
+  if (actualCharged > 0) {
+    store.creditLedger.unshift({
+      id: `led_${crypto.randomBytes(5).toString('hex')}`,
+      sellerId,
+      type,
+      amountCents: -actualCharged,
+      meta,
+      createdAt: new Date(nowMs).toISOString(),
+    });
+  }
+  return { chargedCents: actualCharged, remainingCreditsCents: seller.creditsCents };
+}
+
+export function enforceSellerPlanLifecycle(
+  store: StoreState,
+  sellerId: string,
+  nowMs = Date.now()
+): void {
+  const seller = store.sellers.get(sellerId);
+  if (!seller) return;
+
+  if (seller.plan === 'pro' && seller.planExpiresAt) {
+    const expMs = Date.parse(seller.planExpiresAt);
+    if (Number.isFinite(expMs) && expMs <= nowMs) {
+      if (!seller.graceUntil) {
+        seller.graceUntil = new Date(expMs + PRO_GRACE_MS).toISOString();
+      }
+      const graceMs = Date.parse(seller.graceUntil);
+      if (Number.isFinite(graceMs) && graceMs <= nowMs) {
+        seller.plan = 'free';
+        seller.graceUntil = null;
+        const ownedStore = findStoreByOwner(store, seller.id);
+        if (ownedStore) {
+          ownedStore.isPublicInFeed = true;
+          ownedStore.customDomain = null;
+          ownedStore.dnsVerified = false;
+          ownedStore.sslStatus = 'none';
+          ownedStore.updatedAt = new Date(nowMs).toISOString();
+        }
+      }
+    }
+  }
+}
+
+export function runPlanLifecycleSweep(store: StoreState, nowMs = Date.now()): void {
+  for (const sellerId of store.sellers.keys()) {
+    enforceSellerPlanLifecycle(store, sellerId, nowMs);
+  }
+}
+
+export function getSellerStorageUsageBytes(store: StoreState, sellerId: string): number {
+  let total = 0;
+  for (const prod of store.products) {
+    if (prod.vendorId !== sellerId) continue;
+    if (!prod.b2FileKey) continue;
+    if (typeof prod.fileSizeBytes === 'number' && Number.isFinite(prod.fileSizeBytes)) {
+      total += prod.fileSizeBytes;
+    } else {
+      const uploaded = store.uploadedFiles.get(prod.b2FileKey);
+      if (uploaded) {
+        total += uploaded.content.byteLength;
+      } else {
+        total += parseHumanFileSizeToBytes(prod.fileInfo?.fileSize);
+      }
+    }
+  }
+  return total;
+}
+
+export function getSellerStorageQuotaBytes(seller: SellerInternal, nowMs = Date.now()): number {
+  const base = isSellerProActive(seller, nowMs) ? PRO_STORAGE_QUOTA_BYTES : FREE_STORAGE_QUOTA_BYTES;
+  const extra = Math.max(0, Number(seller.extraStorageGb || 0)) * EXTRA_STORAGE_PACK_BYTES;
+  return base + extra;
 }
 
 export function findStoreByOwner(store: StoreState, ownerId: string): StoreInternal | undefined {
@@ -531,6 +794,7 @@ export function hydrateProductStats(store: StoreState, product: Product, include
 }
 
 export function getPublishedProductsFromStore(store: StoreState): Product[] {
+  runPlanLifecycleSweep(store);
   return store.products
     .filter((p) => {
       if ((p.status || 'published') !== 'published') return false;
@@ -602,13 +866,40 @@ export function formatAuthUser(u: UserInternal): AuthUser {
   };
 }
 
-export function formatSellerProfile(s: SellerInternal): SellerProfile {
+export function formatSellerProfile(s: SellerInternal, store?: StoreState): SellerProfile {
+  if (store) {
+    enforceSellerPlanLifecycle(store, s.id);
+    syncSellerCreditBatches(store, s.id);
+  }
+  const nowMs = Date.now();
+  const isPro = s.plan === 'pro';
+  const expMs = s.planExpiresAt ? Date.parse(s.planExpiresAt) : NaN;
+  const graceMs = s.graceUntil ? Date.parse(s.graceUntil) : NaN;
+  const planActive = Boolean(isPro && (!Number.isFinite(expMs) || expMs > nowMs));
+  const inGracePeriod = Boolean(
+    isPro &&
+      !planActive &&
+      ((Number.isFinite(graceMs) && graceMs > nowMs) || (Number.isFinite(expMs) && expMs + PRO_GRACE_MS > nowMs))
+  );
+  const storageUsedBytes = store ? getSellerStorageUsageBytes(store, s.id) : undefined;
+  const storageQuotaBytes = getSellerStorageQuotaBytes(s);
+  const creditsCents = s.creditsCents || 0;
   return {
     id: s.id,
     displayName: s.displayName,
     walletAddress: s.walletAddress,
     balanceUSD: centsToUsd(s.balanceCents),
     isTrusted: s.isTrusted,
+    plan: s.plan || 'free',
+    planExpiresAt: s.planExpiresAt || null,
+    graceUntil: s.graceUntil || null,
+    planActive,
+    inGracePeriod,
+    creditsCents,
+    creditsUSD: centsToUsd(creditsCents),
+    extraStorageGb: s.extraStorageGb || 0,
+    storageUsedBytes,
+    storageQuotaBytes,
     createdAt: s.createdAt,
   };
 }
@@ -751,6 +1042,11 @@ export function onboardSellerInStore(
     walletAddress,
     balanceCents: existingSeller?.balanceCents ?? 0,
     isTrusted: existingSeller?.isTrusted ?? user.role === 'admin',
+    plan: existingSeller?.plan ?? 'free',
+    planExpiresAt: existingSeller?.planExpiresAt ?? null,
+    graceUntil: existingSeller?.graceUntil ?? null,
+    creditsCents: existingSeller?.creditsCents ?? 0,
+    extraStorageGb: existingSeller?.extraStorageGb ?? 0,
     createdAt: existingSeller?.createdAt ?? new Date().toISOString(),
   };
   store.sellers.set(userId, seller);
@@ -771,7 +1067,7 @@ export function onboardSellerInStore(
     body: {
       success: true,
       user: formatAuthUser(user),
-      seller: formatSellerProfile(seller),
+      seller: formatSellerProfile(seller, store),
     },
   };
 }
@@ -844,6 +1140,19 @@ export function createStoreInStore(
 
   const resolvedWallet = walletAddress || '0xadmin';
   const existingSeller = store.sellers.get(userId);
+  if (existingSeller) {
+    enforceSellerPlanLifecycle(store, userId);
+  }
+  if (apiKey && !isSellerProActive(existingSeller)) {
+    return {
+      status: 403,
+      body: {
+        error: 'Custom payment gateway API keys require ZenxusBay Pro ($19/mo)',
+        requiresPro: true,
+      },
+    };
+  }
+
   const now = new Date().toISOString();
   const seller: SellerInternal = {
     id: userId,
@@ -851,6 +1160,11 @@ export function createStoreInStore(
     walletAddress: resolvedWallet,
     balanceCents: existingSeller?.balanceCents ?? 0,
     isTrusted: existingSeller?.isTrusted ?? user.role === 'admin',
+    plan: existingSeller?.plan ?? 'free',
+    planExpiresAt: existingSeller?.planExpiresAt ?? null,
+    graceUntil: existingSeller?.graceUntil ?? null,
+    creditsCents: existingSeller?.creditsCents ?? 0,
+    extraStorageGb: existingSeller?.extraStorageGb ?? 0,
     createdAt: existingSeller?.createdAt ?? now,
   };
   store.sellers.set(userId, seller);
@@ -937,7 +1251,7 @@ export function createStoreInStore(
       success: true,
       store: formatStoreRecord(newStore),
       user: formatAuthUser(user),
-      seller: formatSellerProfile(seller),
+      seller: formatSellerProfile(seller, store),
     },
   };
 }
@@ -947,6 +1261,7 @@ export function getStoreBySlugOrHostInStore(
   slugOrHostRaw: string,
   requesterUserId?: string
 ): { status: number; body: Record<string, unknown> } {
+  runPlanLifecycleSweep(store);
   const needle = String(slugOrHostRaw || '')
     .trim()
     .toLowerCase()
@@ -999,9 +1314,33 @@ export function updateVendorStoreInStore(
     preferredCurrency?: 'USDT' | 'BTC' | 'ETH' | 'SOL' | 'TON';
   }
 ): { status: number; body: Record<string, unknown> } {
+  enforceSellerPlanLifecycle(store, userId);
   const existing = findStoreByOwner(store, userId);
   if (!existing) {
     return { status: 404, body: { error: 'Create a store first using + Create Store' } };
+  }
+
+  const seller = store.sellers.get(userId);
+  const proActive = isSellerProActive(seller);
+
+  const wantsCustomDomain =
+    patch.customDomain !== undefined &&
+    patch.customDomain !== null &&
+    String(patch.customDomain).trim() !== '';
+  const wantsPrivateFeed = patch.isPublicInFeed === false;
+  const wantsCustomApiKey =
+    patch.apiKey !== undefined && String(patch.apiKey).trim() !== '';
+
+  if (!proActive && (wantsCustomDomain || wantsPrivateFeed || wantsCustomApiKey)) {
+    return {
+      status: 403,
+      body: {
+        error:
+          'Custom domains, private standalone storefronts, and custom gateway API keys require ZenxusBay Pro ($19/mo or $180/yr).',
+        requiresPro: true,
+        plan: seller?.plan || 'free',
+      },
+    };
   }
 
   if (patch.name !== undefined) {
@@ -1064,7 +1403,6 @@ export function updateVendorStoreInStore(
     }
     if (w) {
       existing.walletAddress = w;
-      const seller = store.sellers.get(userId);
       if (seller) seller.walletAddress = w;
     }
   }
@@ -1092,10 +1430,23 @@ export function verifyVendorStoreDnsInStore(
   userId: string,
   domainOverride?: string
 ): { status: number; body: Record<string, unknown> } {
+  enforceSellerPlanLifecycle(store, userId);
   const existing = findStoreByOwner(store, userId);
   if (!existing) {
     return { status: 404, body: { error: 'Store not found' } };
   }
+  const seller = store.sellers.get(userId);
+  if (!isSellerProActive(seller)) {
+    return {
+      status: 403,
+      body: {
+        error: 'Custom domain verification requires ZenxusBay Pro ($19/mo or $180/yr).',
+        requiresPro: true,
+        plan: seller?.plan || 'free',
+      },
+    };
+  }
+
   const cleanOverride = sanitizeDomainInput(domainOverride || '');
   if (cleanOverride) {
     if (!isValidCustomDomain(cleanOverride)) {
@@ -1172,6 +1523,7 @@ export function createProductInStore(
   }
 
   let realFileSize = 'GitHub Repo';
+  let realFileSizeBytes = 0;
   let resolvedFileName = input.fileName || 'repository-access.txt';
 
   if (b2Key) {
@@ -1186,16 +1538,15 @@ export function createProductInStore(
     if (!uploaded) {
       return {
         status: 400,
-        body: { error: 'Uploaded file not found in Backblaze B2 storage' },
+        body: { error: 'Uploaded file not found in file storage' },
       };
     }
-    if (uploaded.content.byteLength <= 0) {
-      return { status: 400, body: { error: 'Uploaded file cannot be empty' } };
+    const quotaCheck = checkSellerStorageQuotaInStore(store, seller, uploaded.content.byteLength);
+    if (!quotaCheck.ok) {
+      return { status: quotaCheck.status, body: quotaCheck.body };
     }
-    if (uploaded.content.byteLength > MAX_UPLOAD_BYTES) {
-      return { status: 413, body: { error: 'Uploaded file exceeds the 500 MB limit' } };
-    }
-    realFileSize = formatFileSize(uploaded.content.byteLength);
+    realFileSizeBytes = uploaded.content.byteLength;
+    realFileSize = formatFileSize(realFileSizeBytes);
     resolvedFileName = input.fileName || uploaded.fileName || 'package.zip';
   }
 
@@ -1244,6 +1595,7 @@ export function createProductInStore(
     version,
     status: initialStatus,
     b2FileKey: b2Key || undefined,
+    fileSizeBytes: realFileSizeBytes || undefined,
     storeId: vendorStore?.id,
     storeSlug: vendorStore?.slug,
     demoUrl: input.demoUrl?.trim() || undefined,
@@ -1272,7 +1624,7 @@ export function createProductInStore(
     features:
       features.length > 0
         ? features
-        : ['Instant crypto checkout via NOWPayments', 'Protected Backblaze B2 delivery'],
+        : ['Instant crypto checkout via NOWPayments', 'Protected cloud file delivery'],
     changelog: [
       {
         version,
@@ -1300,9 +1652,56 @@ export function createProductInStore(
       id,
       status: initialStatus,
       fileSize: realFileSize,
+      fileSizeBytes: realFileSizeBytes,
       product: hydrateProductStats(store, product, true),
     },
   };
+}
+
+export function checkSellerStorageQuotaInStore(
+  store: StoreState,
+  seller: SellerInternal,
+  incomingBytes: number,
+  replacingProductId?: string
+): { ok: true; usedBytes: number; quotaBytes: number } | { ok: false; status: number; body: Record<string, unknown> } {
+  enforceSellerPlanLifecycle(store, seller.id);
+  if (!Number.isFinite(incomingBytes) || incomingBytes <= 0) {
+    return { ok: false, status: 400, body: { error: 'File cannot be empty' } };
+  }
+  if (incomingBytes > MAX_UPLOAD_BYTES) {
+    return { status: 413, ok: false, body: { error: 'Uploaded file exceeds the 500 MB limit' } };
+  }
+
+  let currentUsed = getSellerStorageUsageBytes(store, seller.id);
+  if (replacingProductId) {
+    const existing = store.products.find(
+      (p) => p.id === replacingProductId && p.vendorId === seller.id
+    );
+    if (existing?.b2FileKey) {
+      const oldBytes =
+        existing.fileSizeBytes ??
+        store.uploadedFiles.get(existing.b2FileKey)?.content.byteLength ??
+        parseHumanFileSizeToBytes(existing.fileInfo?.fileSize);
+      currentUsed = Math.max(0, currentUsed - oldBytes);
+    }
+  }
+
+  const quotaBytes = getSellerStorageQuotaBytes(seller);
+  if (currentUsed + incomingBytes > quotaBytes) {
+    return {
+      ok: false,
+      status: 413,
+      body: {
+        error:
+          'Storage quota exceeded. Upgrade to ZenxusBay Pro (30 GB) or purchase additional 1 GB storage packs from prepaid credits.',
+        code: 'STORAGE_QUOTA_EXCEEDED',
+        usedBytes: currentUsed,
+        incomingBytes,
+        quotaBytes,
+      },
+    };
+  }
+  return { ok: true, usedBytes: currentUsed, quotaBytes };
 }
 
 export function updateProductInStore(
@@ -1357,12 +1756,21 @@ export function updateProductInStore(
     }
     const uploaded = store.uploadedFiles.get(candidateKey);
     if (!uploaded) {
-      return { status: 400, body: { error: 'Uploaded file not found in Backblaze B2 storage' } };
+      return { status: 400, body: { error: 'Uploaded file not found in file storage' } };
     }
-    if (uploaded.content.byteLength > MAX_UPLOAD_BYTES) {
-      return { status: 413, body: { error: 'Uploaded file exceeds the 500 MB limit' } };
+    const quotaCheck = checkSellerStorageQuotaInStore(
+      store,
+      seller,
+      uploaded.content.byteLength,
+      existing.id
+    );
+    if (!quotaCheck.ok) {
+      return { status: quotaCheck.status, body: quotaCheck.body };
     }
+
+    const oldFileKey = existing.b2FileKey;
     existing.b2FileKey = candidateKey;
+    existing.fileSizeBytes = uploaded.content.byteLength;
     existing.fileInfo = {
       ...existing.fileInfo,
       fileName: input.fileName || uploaded.fileName || existing.fileInfo.fileName,
@@ -1370,6 +1778,15 @@ export function updateProductInStore(
     };
     existing.downloadContentSample = `Package: ${nextTitle}\nFile: ${existing.fileInfo.fileName}\nStorage Key: ${candidateKey}`;
     fileUpdated = true;
+
+    if (
+      oldFileKey &&
+      oldFileKey !== candidateKey &&
+      oldFileKey.startsWith(`products/${seller.id}/`) &&
+      !store.products.some((p) => p.id !== existing.id && p.b2FileKey === oldFileKey)
+    ) {
+      store.uploadedFiles.delete(oldFileKey);
+    }
   }
 
   const prevVersion = existing.version;
@@ -1493,6 +1910,7 @@ export function createPaymentInStore(
     tier_id?: string;
   }
 ): { status: number; body: Record<string, unknown> } {
+  runPlanLifecycleSweep(store);
   const product = store.products.find(
     (p) => (p.id === input.product_id || p.slug === input.product_id) && (p.status || 'published') === 'published'
   );
@@ -1518,12 +1936,28 @@ export function createPaymentInStore(
   const invoiceId = `${Math.floor(5000000000 + Math.random() * 900000000)}`;
   const accessToken = crypto.randomUUID();
   const totalCents = usdToCents(unitPriceUsd);
-  const sellerShareCents = Math.round(totalCents * 0.95);
-  const platformShareCents = totalCents - sellerShareCents;
 
   const vendorStore =
     (product.storeId ? store.stores.get(product.storeId) : undefined) ||
     findStoreByOwner(store, product.vendorId);
+  const seller = store.sellers.get(product.vendorId);
+  const isDirectMerchant = Boolean(
+    seller &&
+      isSellerProActive(seller) &&
+      vendorStore &&
+      vendorStore.apiKeyRaw &&
+      vendorStore.apiKeyRaw.trim().length > 0 &&
+      (vendorStore.gateway === 'nowpayments' ||
+        vendorStore.gateway === 'cryptomus' ||
+        vendorStore.gateway === 'walletconnect')
+  );
+
+  const paymentMode: 'platform_escrow' | 'merchant_direct' = isDirectMerchant
+    ? 'merchant_direct'
+    : 'platform_escrow';
+  const platformFeePct = isDirectMerchant ? 0 : 5;
+  const sellerShareCents = isDirectMerchant ? totalCents : Math.round(totalCents * 0.95);
+  const platformShareCents = totalCents - sellerShareCents;
 
   const tx: TransactionRecord = {
     id: invoiceId,
@@ -1536,6 +1970,8 @@ export function createPaymentInStore(
     totalCents,
     sellerShareCents,
     platformShareCents,
+    paymentMode,
+    platformFeePct,
     payCurrency,
     tierName: selectedTier?.name,
     status: 'waiting',
@@ -1554,6 +1990,9 @@ export function createPaymentInStore(
       amount: centsToUsd(totalCents),
       pay_currency: payCurrency || null,
       tier_name: selectedTier?.name || null,
+      payment_mode: paymentMode,
+      platform_fee_pct: platformFeePct,
+      gateway: vendorStore?.gateway || 'nowpayments',
     },
   };
 }
@@ -1634,9 +2073,11 @@ export function settleTransaction(
       });
     }
 
-    const seller = store.sellers.get(tx.sellerId);
-    if (seller) {
-      seller.balanceCents += tx.sellerShareCents;
+    if (tx.paymentMode !== 'merchant_direct') {
+      const seller = store.sellers.get(tx.sellerId);
+      if (seller) {
+        seller.balanceCents += tx.sellerShareCents;
+      }
     }
   }
 
@@ -1646,6 +2087,7 @@ export function settleTransaction(
       success: true,
       order_id: tx.orderId,
       status: 'finished',
+      payment_mode: tx.paymentMode || 'platform_escrow',
       license_key: tx.licenseKey || null,
       download_url: tx.downloadToken ? `/api/downloads/${tx.downloadToken}` : null,
     },
@@ -1993,6 +2435,8 @@ export function toClientOrder(store: StoreState, tx: TransactionRecord, product?
     paymentMeta: {
       trackId: tx.id,
       cryptoCurrency: (tx.payCurrency || 'CRYPTO').toUpperCase(),
+      paymentMode: tx.paymentMode || 'platform_escrow',
+      platformFeePct: tx.platformFeePct ?? 5,
     },
     secureDelivery:
       tx.status === 'finished'
@@ -2021,6 +2465,8 @@ export function getVendorProductsFromStore(store: StoreState, sellerId: string):
 }
 
 export function getVendorStatsFromStore(store: StoreState, seller: SellerInternal) {
+  enforceSellerPlanLifecycle(store, seller.id);
+  syncSellerCreditBatches(store, seller.id);
   const vendorProducts = getVendorProductsFromStore(store, seller.id);
   let totalSalesCount = 0;
   let grossCents = 0;
@@ -2048,6 +2494,8 @@ export function getVendorStatsFromStore(store: StoreState, seller: SellerInterna
       productTitle: prod?.title || 'Digital Asset',
       totalUSD: centsToUsd(tx.totalCents),
       sellerShareUSD: centsToUsd(tx.sellerShareCents),
+      paymentMode: tx.paymentMode || 'platform_escrow',
+      platformFeePct: tx.platformFeePct ?? 5,
       status: tx.status,
       payCurrency: tx.payCurrency ? tx.payCurrency.toUpperCase() : null,
       buyerEmailMasked: maskEmail(tx.buyerEmail),
@@ -2056,11 +2504,32 @@ export function getVendorStatsFromStore(store: StoreState, seller: SellerInterna
     };
   });
 
+  const storageUsedBytes = getSellerStorageUsageBytes(store, seller.id);
+  const storageQuotaBytes = getSellerStorageQuotaBytes(seller);
+  const creditLedger = store.creditLedger.filter((e) => e.sellerId === seller.id).slice(0, 50);
+  const pendingBillingInvoices: BillingInvoiceRecord[] = [...store.billingInvoices.values()]
+    .filter((inv) => inv.sellerId === seller.id && inv.status === 'pending')
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+    .map(({ accessToken: _at, ...rest }) => ({
+      ...rest,
+      invoiceUrl: `/vendor?tab=payouts&billing_invoice=${encodeURIComponent(rest.id)}&sandbox=1`,
+    }));
+
   return {
     sellerId: seller.id,
     displayName: seller.displayName,
     walletAddress: seller.walletAddress,
     isTrusted: seller.isTrusted,
+    plan: seller.plan || 'free',
+    planExpiresAt: seller.planExpiresAt || null,
+    graceUntil: seller.graceUntil || null,
+    creditsCents: seller.creditsCents || 0,
+    creditsUSD: centsToUsd(seller.creditsCents || 0),
+    extraStorageGb: seller.extraStorageGb || 0,
+    storageUsedBytes,
+    storageQuotaBytes,
+    creditLedger,
+    pendingBillingInvoices,
     totalProducts: vendorProducts.length,
     totalSalesCount,
     totalRevenueUSD: centsToUsd(grossCents),
@@ -2169,13 +2638,14 @@ export function retryWithdrawVerifyInStore(
 // OAUTH, TELEGRAM, WEB3 WALLET, PASSWORD & TOTP 2FA
 // ==========================================
 function buildAuthSessionResponse(store: StoreState, user: UserInternal, jwtSecret: string) {
+  enforceSellerPlanLifecycle(store, user.id);
   const seller = store.sellers.get(user.id) || null;
   const ownedStore = findStoreByOwner(store, user.id);
   const jwt = signJwt({ sub: user.id, email: user.email, role: user.role }, jwtSecret);
   return {
     token: jwt,
     user: formatAuthUser(user),
-    seller: seller ? formatSellerProfile(seller) : null,
+    seller: seller ? formatSellerProfile(seller, store) : null,
     store: ownedStore ? formatStoreRecord(ownedStore) : null,
   };
 }
@@ -2435,6 +2905,27 @@ export async function verify2faLoginInStore(
   return { status: 200, body: buildAuthSessionResponse(store, user, jwtSecret) };
 }
 
+export function linkEmailInStore(
+  store: StoreState,
+  userId: string,
+  emailRaw: string
+): { status: number; body: Record<string, unknown> } {
+  const user = store.users.get(userId);
+  if (!user) return { status: 401, body: { error: 'User not found' } };
+
+  const cleanEmail = String(emailRaw || '').trim().toLowerCase();
+  if (!EMAIL_RE.test(cleanEmail)) {
+    return { status: 400, body: { error: 'Enter a valid email address' } };
+  }
+  for (const other of store.users.values()) {
+    if (other.id !== user.id && other.email && other.email.toLowerCase() === cleanEmail) {
+      return { status: 409, body: { error: 'This email address is already linked to another account' } };
+    }
+  }
+  user.email = cleanEmail;
+  return { status: 200, body: { success: true, user: formatAuthUser(user) } };
+}
+
 export async function setPasswordInStore(
   store: StoreState,
   userId: string,
@@ -2456,16 +2947,10 @@ export async function setPasswordInStore(
   }
 
   if (typeof input.email === 'string' && input.email.trim()) {
-    const cleanEmail = input.email.trim().toLowerCase();
-    if (!EMAIL_RE.test(cleanEmail)) {
-      return { status: 400, body: { error: 'Enter a valid email address' } };
+    const linkRes = linkEmailInStore(store, userId, input.email);
+    if (linkRes.status !== 200) {
+      return linkRes;
     }
-    for (const other of store.users.values()) {
-      if (other.id !== user.id && other.email && other.email.toLowerCase() === cleanEmail) {
-        return { status: 409, body: { error: 'This email address is already linked to another account' } };
-      }
-    }
-    user.email = cleanEmail;
   }
 
   user.passwordHash = await hashPassword(newPassword);
@@ -2924,6 +3409,7 @@ export function getPublishedStorefrontHtmlInStore(
   store: StoreState,
   slugOrHostRaw: string
 ): { found: boolean; html?: string; slug?: string } {
+  runPlanLifecycleSweep(store);
   const needle = String(slugOrHostRaw || '')
     .trim()
     .toLowerCase()
@@ -2951,4 +3437,500 @@ export function getPublishedStorefrontHtmlInStore(
     html: sanitizeStorefrontHtml(build.publishedHtml),
   };
 }
+
+// ==========================================
+// BILLING PLANS, CREDITS, AI METERING & BYOG WEBHOOKS
+// ==========================================
+
+export function getVendorBillingSummaryInStore(
+  store: StoreState,
+  userId: string
+): { status: number; body: Record<string, unknown> } {
+  const seller = store.sellers.get(userId);
+  if (!seller) {
+    return { status: 403, body: { error: 'Complete vendor onboarding first' } };
+  }
+  enforceSellerPlanLifecycle(store, seller.id);
+  syncSellerCreditBatches(store, seller.id);
+
+  const storageUsedBytes = getSellerStorageUsageBytes(store, seller.id);
+  const storageQuotaBytes = getSellerStorageQuotaBytes(seller);
+  const ledger = store.creditLedger.filter((e) => e.sellerId === seller.id).slice(0, 50);
+  const invoices: BillingInvoiceRecord[] = [...store.billingInvoices.values()]
+    .filter((inv) => inv.sellerId === seller.id)
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+    .slice(0, 20)
+    .map(({ accessToken: _at, ...rest }) => ({
+      ...rest,
+      invoiceUrl: `/vendor?tab=payouts&billing_invoice=${encodeURIComponent(rest.id)}${rest.status === 'pending' ? '&sandbox=1' : ''}`,
+    }));
+
+  return {
+    status: 200,
+    body: {
+      seller: formatSellerProfile(seller, store),
+      plan: seller.plan,
+      planExpiresAt: seller.planExpiresAt,
+      graceUntil: seller.graceUntil,
+      creditsCents: seller.creditsCents,
+      creditsUSD: centsToUsd(seller.creditsCents),
+      extraStorageGb: seller.extraStorageGb,
+      storageUsedBytes,
+      storageQuotaBytes,
+      proMonthlyCents: PRO_MONTHLY_CENTS,
+      proYearlyCents: PRO_YEARLY_CENTS,
+      extraStoragePackCents: EXTRA_STORAGE_PACK_CENTS,
+      ledger,
+      invoices,
+    },
+  };
+}
+
+export function createProPlanInvoiceInStore(
+  store: StoreState,
+  userId: string,
+  intervalRaw: 'monthly' | 'yearly'
+): { status: number; body: Record<string, unknown> } {
+  const seller = store.sellers.get(userId);
+  if (!seller) {
+    return { status: 403, body: { error: 'Complete vendor onboarding first' } };
+  }
+  if (intervalRaw !== 'monthly' && intervalRaw !== 'yearly') {
+    return { status: 400, body: { error: 'interval must be "monthly" or "yearly"' } };
+  }
+
+  const kind = intervalRaw === 'yearly' ? 'pro_yearly' : 'pro_monthly';
+  const amountCents = intervalRaw === 'yearly' ? PRO_YEARLY_CENTS : PRO_MONTHLY_CENTS;
+  const id = `INV-PRO-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+  const accessToken = crypto.randomUUID();
+  const invoice: BillingInvoiceInternal = {
+    id,
+    sellerId: seller.id,
+    kind,
+    amountCents,
+    status: 'pending',
+    accessToken,
+    createdAt: new Date().toISOString(),
+    paidAt: null,
+  };
+  store.billingInvoices.set(id, invoice);
+  return {
+    status: 200,
+    body: {
+      success: true,
+      invoice: {
+        id: invoice.id,
+        sellerId: invoice.sellerId,
+        kind: invoice.kind,
+        amountCents: invoice.amountCents,
+        status: invoice.status,
+        invoiceUrl: `/vendor?tab=payouts&billing_invoice=${encodeURIComponent(id)}&sandbox=1`,
+        createdAt: invoice.createdAt,
+        paidAt: null,
+      },
+      accessToken,
+    },
+  };
+}
+
+export function createCreditsTopupInvoiceInStore(
+  store: StoreState,
+  userId: string,
+  amountUsdOrCents: number,
+  isCents = false
+): { status: number; body: Record<string, unknown> } {
+  const seller = store.sellers.get(userId);
+  if (!seller) {
+    return { status: 403, body: { error: 'Complete vendor onboarding first' } };
+  }
+  const amountCents = isCents ? Math.round(amountUsdOrCents) : usdToCents(amountUsdOrCents);
+  if (!CREDITS_TOPUP_PACKAGES_CENTS.has(amountCents)) {
+    return { status: 400, body: { error: 'Top-up package must be $5, $10, or $25 USD' } };
+  }
+
+  const id = `INV-CRED-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+  const accessToken = crypto.randomUUID();
+  const invoice: BillingInvoiceInternal = {
+    id,
+    sellerId: seller.id,
+    kind: 'credits_topup',
+    amountCents,
+    status: 'pending',
+    accessToken,
+    createdAt: new Date().toISOString(),
+    paidAt: null,
+  };
+  store.billingInvoices.set(id, invoice);
+  return {
+    status: 200,
+    body: {
+      success: true,
+      invoice: {
+        id: invoice.id,
+        sellerId: invoice.sellerId,
+        kind: invoice.kind,
+        amountCents: invoice.amountCents,
+        status: invoice.status,
+        invoiceUrl: `/vendor?tab=payouts&billing_invoice=${encodeURIComponent(id)}&sandbox=1`,
+        createdAt: invoice.createdAt,
+        paidAt: null,
+      },
+      accessToken,
+    },
+  };
+}
+
+export function confirmBillingInvoiceInStore(
+  store: StoreState,
+  invoiceId: string,
+  requesterUserId: string,
+  nowMs = Date.now()
+): { status: number; body: Record<string, unknown> } {
+  const invoice = store.billingInvoices.get(invoiceId);
+  if (!invoice) {
+    return { status: 404, body: { error: 'Billing invoice not found' } };
+  }
+  if (invoice.sellerId !== requesterUserId) {
+    return { status: 403, body: { error: 'Forbidden' } };
+  }
+
+  const seller = store.sellers.get(invoice.sellerId);
+  if (!seller) {
+    return { status: 404, body: { error: 'Seller not found' } };
+  }
+
+  if (invoice.status === 'paid') {
+    const owned = findStoreByOwner(store, seller.id);
+    return {
+      status: 200,
+      body: {
+        success: true,
+        alreadyPaid: true,
+        invoice: { ...invoice, accessToken: undefined },
+        seller: formatSellerProfile(seller, store),
+        store: owned ? formatStoreRecord(owned) : null,
+      },
+    };
+  }
+
+  invoice.status = 'paid';
+  invoice.paidAt = new Date(nowMs).toISOString();
+
+  if (invoice.kind === 'pro_monthly' || invoice.kind === 'pro_yearly') {
+    const durationMs = invoice.kind === 'pro_yearly' ? 365 * 24 * 3600_000 : 30 * 24 * 3600_000;
+    const currentExpMs = seller.planExpiresAt ? Date.parse(seller.planExpiresAt) : 0;
+    const baseMs = Number.isFinite(currentExpMs) && currentExpMs > nowMs ? currentExpMs : nowMs;
+    const nextExpMs = baseMs + durationMs;
+    seller.plan = 'pro';
+    seller.planExpiresAt = new Date(nextExpMs).toISOString();
+    seller.graceUntil = new Date(nextExpMs + PRO_GRACE_MS).toISOString();
+  } else if (invoice.kind === 'credits_topup') {
+    grantCreditsBatchInStore(
+      store,
+      seller.id,
+      invoice.amountCents,
+      'topup_invoice',
+      { invoiceId: invoice.id },
+      nowMs
+    );
+  }
+
+  const owned = findStoreByOwner(store, seller.id);
+  return {
+    status: 200,
+    body: {
+      success: true,
+      alreadyPaid: false,
+      invoice: {
+        id: invoice.id,
+        sellerId: invoice.sellerId,
+        kind: invoice.kind,
+        amountCents: invoice.amountCents,
+        status: invoice.status,
+        invoiceUrl: `/vendor?tab=payouts&billing_invoice=${encodeURIComponent(invoice.id)}`,
+        createdAt: invoice.createdAt,
+        paidAt: invoice.paidAt,
+      },
+      seller: formatSellerProfile(seller, store),
+      store: owned ? formatStoreRecord(owned) : null,
+    },
+  };
+}
+
+export function transferEarningsToCreditsInStore(
+  store: StoreState,
+  userId: string,
+  amountUsdOrCents: number,
+  isCents = false,
+  nowMs = Date.now()
+): { status: number; body: Record<string, unknown> } {
+  const seller = store.sellers.get(userId);
+  if (!seller) {
+    return { status: 403, body: { error: 'Complete vendor onboarding first' } };
+  }
+  const amountCents = isCents ? Math.round(amountUsdOrCents) : usdToCents(amountUsdOrCents);
+  if (!Number.isFinite(amountCents) || amountCents < 100) {
+    return { status: 400, body: { error: 'Minimum transfer from earnings to credits is $1.00 USD' } };
+  }
+  if (seller.balanceCents < amountCents) {
+    return { status: 400, body: { error: 'Insufficient withdrawable earnings balance' } };
+  }
+
+  seller.balanceCents -= amountCents;
+  grantCreditsBatchInStore(
+    store,
+    seller.id,
+    amountCents,
+    'transfer_from_earnings',
+    { transferredFromBalanceCents: amountCents },
+    nowMs
+  );
+
+  return {
+    status: 200,
+    body: {
+      success: true,
+      seller: formatSellerProfile(seller, store),
+      transferredCents: amountCents,
+    },
+  };
+}
+
+export function buyExtraStoragePackInStore(
+  store: StoreState,
+  userId: string,
+  packsRaw = 1,
+  nowMs = Date.now()
+): { status: number; body: Record<string, unknown> } {
+  const seller = store.sellers.get(userId);
+  if (!seller) {
+    return { status: 403, body: { error: 'Complete vendor onboarding first' } };
+  }
+  syncSellerCreditBatches(store, seller.id, nowMs);
+  const packs = Math.floor(Number(packsRaw));
+  if (!Number.isFinite(packs) || packs < 1 || packs > 100) {
+    return { status: 400, body: { error: 'Specify between 1 and 100 storage packs (1 GB each)' } };
+  }
+  const costCents = packs * EXTRA_STORAGE_PACK_CENTS;
+  if (seller.creditsCents < costCents) {
+    return {
+      status: 402,
+      body: {
+        error: `Insufficient credits ($${centsToUsd(costCents).toFixed(2)} required for +${packs} GB). Top up credits first.`,
+        requiredCents: costCents,
+        creditsCents: seller.creditsCents,
+      },
+    };
+  }
+  consumeCreditsFifoInStore(
+    store,
+    seller.id,
+    costCents,
+    'storage_overage',
+    { packs, addedGb: packs },
+    nowMs
+  );
+  seller.extraStorageGb = (seller.extraStorageGb || 0) + packs;
+  return {
+    status: 200,
+    body: {
+      success: true,
+      addedGb: packs,
+      costCents,
+      seller: formatSellerProfile(seller, store),
+    },
+  };
+}
+
+export function parseAiMarkupMultiplier(raw = process.env.AI_MARKUP_MULTIPLIER): number {
+  const parsed = Number(raw);
+  if (Number.isFinite(parsed) && parsed >= 1) return parsed;
+  return 2.0;
+}
+
+export function calculateAiCostCents(params: {
+  costUsd?: unknown;
+  promptTokens?: number;
+  completionTokens?: number;
+  markupMultiplier?: number;
+}): { costCents: number; costSource: 'openrouter_usage' | 'token_estimate_fallback' } {
+  const markup = params.markupMultiplier ?? parseAiMarkupMultiplier();
+  if (typeof params.costUsd === 'number' && Number.isFinite(params.costUsd) && params.costUsd > 0) {
+    return {
+      costCents: Math.max(1, Math.round(params.costUsd * 100 * markup)),
+      costSource: 'openrouter_usage',
+    };
+  }
+  const promptTokens = Math.max(0, Number(params.promptTokens || 0));
+  const completionTokens = Math.max(0, Number(params.completionTokens || 0));
+  const estUsd = promptTokens * 0.00000015 + completionTokens * 0.0000006;
+  return {
+    costCents: Math.max(1, Math.round(estUsd * 100 * markup)),
+    costSource: 'token_estimate_fallback',
+  };
+}
+
+export function authorizeBuilderAiCreditsInStore(
+  store: StoreState,
+  userId: string
+): { ok: true; seller: SellerInternal } | { ok: false; status: number; body: Record<string, unknown> } {
+  const seller = store.sellers.get(userId);
+  if (!seller) {
+    return {
+      ok: false,
+      status: 402,
+      body: {
+        error: 'No prepaid credits available. Complete onboarding & top up credits, or provide your own BYOK API key.',
+        code: 'INSUFFICIENT_CREDITS',
+      },
+    };
+  }
+  syncSellerCreditBatches(store, seller.id);
+  if (seller.creditsCents <= 0) {
+    return {
+      ok: false,
+      status: 402,
+      body: {
+        error: 'Insufficient prepaid credits. Top up credits in Vendor Studio or switch to your own BYOK key.',
+        code: 'INSUFFICIENT_CREDITS',
+        creditsCents: seller.creditsCents,
+      },
+    };
+  }
+  return { ok: true, seller };
+}
+
+export function billBuilderAiUsageInStore(
+  store: StoreState,
+  sellerId: string,
+  costCents: number,
+  meta: Record<string, unknown>
+): { chargedCents: number; remainingCreditsCents: number } {
+  return consumeCreditsFifoInStore(store, sellerId, Math.max(1, costCents), 'ai_usage', meta);
+}
+
+function stableStringify(val: unknown): string {
+  if (val === null || typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) return `[${val.map((v) => stableStringify(v)).join(',')}]`;
+  const obj = val as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(',')}}`;
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  const cleanA = String(a || '').trim().toLowerCase();
+  const cleanB = String(b || '').trim().toLowerCase();
+  if (!cleanA || cleanA.length !== cleanB.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(cleanA, 'utf8'), Buffer.from(cleanB, 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
+export function verifyStoreWebhookSignature(
+  gateway: PaymentGatewayId,
+  apiKeyRaw: string,
+  rawBody: string,
+  headers: Record<string, string | string[] | undefined>,
+  parsedBody?: Record<string, unknown>
+): boolean {
+  if (!apiKeyRaw) return false;
+  const getHeader = (name: string): string => {
+    const val = headers[name.toLowerCase()] ?? headers[name];
+    return Array.isArray(val) ? String(val[0] || '') : String(val || '');
+  };
+
+  if (gateway === 'nowpayments') {
+    const sig = getHeader('x-nowpayments-sig') || getHeader('x-webhook-signature');
+    if (!sig) return false;
+    const expectedRaw = crypto.createHmac('sha512', apiKeyRaw).update(rawBody).digest('hex');
+    if (timingSafeHexEqual(sig, expectedRaw)) return true;
+    if (parsedBody && Object.keys(parsedBody).length > 0) {
+      const sortedJson = stableStringify(parsedBody);
+      const expectedSorted = crypto.createHmac('sha512', apiKeyRaw).update(sortedJson).digest('hex');
+      if (timingSafeHexEqual(sig, expectedSorted)) return true;
+    }
+    const expectedSha256 = crypto.createHmac('sha256', apiKeyRaw).update(rawBody).digest('hex');
+    return timingSafeHexEqual(sig, expectedSha256);
+  }
+
+  const sig =
+    getHeader('x-webhook-signature') ||
+    getHeader('x-cryptomus-sign') ||
+    getHeader('sign') ||
+    getHeader('x-nowpayments-sig');
+  if (!sig) return false;
+  const expectedSha256 = crypto.createHmac('sha256', apiKeyRaw).update(rawBody).digest('hex');
+  if (timingSafeHexEqual(sig, expectedSha256)) return true;
+  const expectedSha512 = crypto.createHmac('sha512', apiKeyRaw).update(rawBody).digest('hex');
+  return timingSafeHexEqual(sig, expectedSha512);
+}
+
+export function handleStoreWebhookInStore(
+  store: StoreState,
+  gatewayRaw: string,
+  storeSlugRaw: string,
+  rawBody: string,
+  headers: Record<string, string | string[] | undefined>,
+  parsedBody: Record<string, unknown>
+): { status: number; body: Record<string, unknown> } {
+  const gateway = String(gatewayRaw || '').trim().toLowerCase() as PaymentGatewayId;
+  const slug = String(storeSlugRaw || '').trim().toLowerCase();
+  if (gateway !== 'nowpayments' && gateway !== 'cryptomus' && gateway !== 'walletconnect') {
+    return { status: 400, body: { error: 'Unsupported payment gateway' } };
+  }
+
+  const targetStore = findStoreBySlugInStore(store, slug);
+  if (!targetStore) {
+    return { status: 404, body: { error: 'Storefront not found' } };
+  }
+  if (targetStore.gateway !== gateway) {
+    return { status: 400, body: { error: `Store is configured for ${targetStore.gateway}, not ${gateway}` } };
+  }
+  if (!targetStore.apiKeyRaw) {
+    return { status: 403, body: { error: 'Custom gateway API key is not configured for this store' } };
+  }
+
+  if (!verifyStoreWebhookSignature(gateway, targetStore.apiKeyRaw, rawBody, headers, parsedBody)) {
+    return { status: 401, body: { error: 'Invalid webhook signature' } };
+  }
+
+  const orderId = String(parsedBody.order_id || parsedBody.orderId || '').trim();
+  if (!orderId) {
+    return { status: 400, body: { error: 'order_id is required in webhook payload' } };
+  }
+
+  const tx = findTransaction(store, orderId);
+  if (!tx) {
+    return { status: 404, body: { error: 'Order not found' } };
+  }
+
+  const belongsToStore =
+    (tx.storeId && tx.storeId === targetStore.id) || tx.sellerId === targetStore.ownerId;
+  if (!belongsToStore) {
+    return { status: 403, body: { error: 'Forbidden: order does not belong to this store' } };
+  }
+
+  const rawStatus = String(parsedBody.payment_status || parsedBody.status || 'finished')
+    .trim()
+    .toLowerCase();
+  const mappedStatus =
+    rawStatus === 'paid' || rawStatus === 'paid_over' || rawStatus === 'finished' || rawStatus === 'confirmed'
+      ? 'finished'
+      : rawStatus === 'confirming'
+      ? 'confirming'
+      : rawStatus === 'sending'
+      ? 'sending'
+      : rawStatus === 'partially_paid'
+      ? 'partially_paid'
+      : rawStatus === 'expired'
+      ? 'expired'
+      : rawStatus === 'failed' || rawStatus === 'cancel'
+      ? 'failed'
+      : 'confirming';
+
+  return settleTransaction(store, tx.orderId, mappedStatus);
+}
+
 

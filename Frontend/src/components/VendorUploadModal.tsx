@@ -96,31 +96,35 @@ export const VendorUploadModal: React.FC<VendorUploadModalProps> = ({
       let fileSizeStr = 'GitHub Repo';
 
       if (selectedFile) {
-        // 1. Request presigned Backblaze B2 PUT upload URL
-        setUploadProgress('1/3 Requesting Backblaze B2 upload link...');
+        // 1. Request presigned PUT upload URL with byte size check
+        setUploadProgress('1/3 Requesting encrypted storage upload link...');
         const urlRes = await fetch(`${API_BASE}/api/upload-url`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${authToken}`,
           },
-          body: JSON.stringify({ fileName: selectedFile.name }),
+          body: JSON.stringify({
+            fileName: selectedFile.name,
+            fileSizeBytes: selectedFile.size,
+          }),
         });
 
         const urlData = await urlRes.json();
         if (!urlRes.ok || !urlData.uploadUrl || !urlData.fileKey) {
-          throw new Error(urlData.error || 'Failed to get Backblaze B2 upload URL');
+          throw new Error(urlData.error || 'Failed to get cloud storage upload URL');
         }
 
-        // 2. Upload file directly to Backblaze B2
-        setUploadProgress(`2/3 Scanning & uploading ${selectedFile.name} to Backblaze B2...`);
+        // 2. Upload file directly to cloud storage
+        setUploadProgress(`2/3 Scanning & uploading ${selectedFile.name} to cloud storage...`);
         const putRes = await fetch(urlData.uploadUrl, {
           method: 'PUT',
           body: selectedFile,
         });
 
         if (!putRes.ok) {
-          throw new Error(`Backblaze B2 rejected upload (HTTP ${putRes.status}). Check B2 CORS settings.`);
+          const putErr = await putRes.json().catch(() => ({}));
+          throw new Error(putErr.error || `Cloud storage rejected upload (HTTP ${putRes.status}).`);
         }
         uploadedFileKey = urlData.fileKey;
         fileSizeStr = formatBytes(selectedFile.size);
@@ -145,6 +149,7 @@ export const VendorUploadModal: React.FC<VendorUploadModalProps> = ({
           b2_file_key: uploadedFileKey || undefined,
           fileName: selectedFile?.name || 'github-repo-access.txt',
           fileSize: fileSizeStr,
+          fileSizeBytes: selectedFile?.size || 0,
           bannerGradient,
           demoUrl: demoUrl.trim() || undefined,
           repoUrl: repoUrl.trim() || undefined,
@@ -197,7 +202,7 @@ export const VendorUploadModal: React.FC<VendorUploadModalProps> = ({
         features:
           parsedFeatures.length > 0
             ? parsedFeatures
-            : ['Instant crypto checkout via NOWPayments', 'Protected Backblaze B2 delivery'],
+            : ['Instant crypto checkout via NOWPayments', 'Protected cloud asset delivery'],
         changelog: [
           {
             version: version.trim() || 'v1.0.0',
@@ -236,7 +241,7 @@ export const VendorUploadModal: React.FC<VendorUploadModalProps> = ({
             </div>
             <div>
               <h3 id="vendor-upload-title" className="text-base font-bold text-white">
-                Upload to Backblaze B2 &amp; Publish
+                Upload Asset &amp; Publish
               </h3>
               <p className="text-xs text-slate-400">
                 Publishing as <span className="text-cyan-300 font-semibold">{seller?.displayName}</span>

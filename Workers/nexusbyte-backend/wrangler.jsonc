@@ -47,4 +47,7 @@
   // - TELEGRAM_BOT_TOKEN
   // Optional secrets:
   // - CF_TURNSTILE_SECRET (enables Cloudflare Turnstile verification on auth & checkout)
+  // - GATEWAY_ENCRYPTION_KEY (AES-256-GCM key used to encrypt/decrypt merchant gateway API keys)
+  // - OPENROUTER_API_KEY (used exclusively when builder AI runs in platform_credits mode)
+  // - AI_MARKUP_MULTIPLIER (optional decimal multiplier >= 1.0, defaults to 2.0)
 }

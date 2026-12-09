@@ -236,6 +236,15 @@ export const AiProviderSettingsModal: React.FC<AiProviderSettingsModalProps> = (
               <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
               <span>{tr(locale, 'byokLocalNotice')}</span>
             </div>
+            <div className="text-[11px] text-zinc-300 bg-[#0D0F13] border border-white/[0.08] rounded-md px-2.5 py-2 leading-relaxed">
+              {draft.apiKey.trim()
+                ? locale === 'ru'
+                  ? 'Активен режим BYOK: запросы идут через ваш личный ключ, кредиты платформы не списываются.'
+                  : 'BYOK Mode active: requests use your own key directly and never deduct Platform AI Credits.'
+                : locale === 'ru'
+                  ? 'Ключ пуст → режим Platform Credits (OpenRouter): стоимость списывается с предоплаченных кредитов продавца (/vendor?tab=payouts).'
+                  : 'No BYOK key → Platform Credits mode (OpenRouter): usage is deducted from your prepaid Seller Credits (/vendor?tab=payouts).'}
+            </div>
           </div>
 
           {(draft.provider === 'openai' || draft.provider === 'openrouter') && (
@@ -286,7 +295,7 @@ export const AiProviderSettingsModal: React.FC<AiProviderSettingsModalProps> = (
                 {testResult.latencyMs !== undefined && (
                   <span className="font-mono text-[10px] text-emerald-300">
                     {testResult.latencyMs} ms
-                    {testResult.usedServerFallback ? ' · fallback' : ' · BYOK'}
+                    {testResult.usedServerFallback ? ' · Platform Credits' : ' · BYOK'}
                   </span>
                 )}
               </div>

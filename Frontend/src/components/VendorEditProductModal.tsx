@@ -78,20 +78,25 @@ export const VendorEditProductModal: React.FC<VendorEditProductModalProps> = ({
     try {
       let nextB2Key: string | undefined;
       let nextFileName: string | undefined;
+      let nextFileSizeBytes: number | undefined;
 
       if (newFile) {
-        setProgressMsg('1/2 Uploading new release archive to Backblaze B2...');
+        setProgressMsg('1/2 Uploading new release archive to cloud storage...');
         const urlRes = await fetch(`${API_BASE}/api/upload-url`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${authToken}`,
           },
-          body: JSON.stringify({ fileName: newFile.name }),
+          body: JSON.stringify({
+            fileName: newFile.name,
+            fileSizeBytes: newFile.size,
+            replacingProductId: product.id,
+          }),
         });
         const urlData = await urlRes.json();
         if (!urlRes.ok || !urlData.uploadUrl || !urlData.fileKey) {
-          throw new Error(urlData.error || 'Failed to get Backblaze B2 upload link');
+          throw new Error(urlData.error || 'Failed to get cloud storage upload link');
         }
 
         const putRes = await fetch(urlData.uploadUrl, {
@@ -99,10 +104,12 @@ export const VendorEditProductModal: React.FC<VendorEditProductModalProps> = ({
           body: newFile,
         });
         if (!putRes.ok) {
-          throw new Error(`Backblaze B2 rejected upload (HTTP ${putRes.status})`);
+          const putErr = await putRes.json().catch(() => ({}));
+          throw new Error(putErr.error || `Cloud storage rejected upload (HTTP ${putRes.status})`);
         }
         nextB2Key = urlData.fileKey;
         nextFileName = newFile.name;
+        nextFileSizeBytes = newFile.size;
       }
 
       setProgressMsg(newFile ? '2/2 Updating listing & changelog...' : 'Saving changes...');
@@ -142,6 +149,7 @@ export const VendorEditProductModal: React.FC<VendorEditProductModalProps> = ({
       if (nextB2Key) {
         patchBody.b2_file_key = nextB2Key;
         patchBody.fileName = nextFileName;
+        patchBody.fileSizeBytes = nextFileSizeBytes;
       }
 
       const res = await fetch(`${API_BASE}/api/products/${encodeURIComponent(product.id)}`, {

@@ -12,6 +12,7 @@ import {
   ShoppingBag,
   Star,
   ExternalLink,
+  Mail,
 } from 'lucide-react';
 import type { Order } from '../types/marketplace';
 import { ReviewModal } from './ReviewModal';
@@ -19,6 +20,9 @@ import { ReviewModal } from './ReviewModal';
 interface PurchasesVaultProps {
   orders: Order[];
   userEmail: string;
+  emailLinked?: boolean;
+  ordersHint?: string | null;
+  onGoToSecurity?: () => void;
   onBrowseMarketplace: () => void;
   onRefreshOrders: () => void;
 }
@@ -26,6 +30,9 @@ interface PurchasesVaultProps {
 export const PurchasesVault: React.FC<PurchasesVaultProps> = ({
   orders,
   userEmail,
+  emailLinked = true,
+  ordersHint = null,
+  onGoToSecurity,
   onBrowseMarketplace,
   onRefreshOrders,
 }) => {
@@ -77,6 +84,30 @@ export const PurchasesVault: React.FC<PurchasesVaultProps> = ({
         </div>
       )}
 
+      {emailLinked === false && (
+        <div className="mb-6 rounded-2xl border border-amber-300 bg-amber-50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs dark:border-amber-500/40 dark:bg-amber-950/30">
+          <div className="flex items-start gap-2.5 text-amber-900 dark:text-amber-200">
+            <Mail className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+            <div>
+              <p className="font-bold">Email address not linked to this account</p>
+              <p className="text-[11px] opacity-90 mt-0.5">
+                {ordersHint ||
+                  'Link your email address in Account & Security to unlock purchases made with your email at checkout.'}
+              </p>
+            </div>
+          </div>
+          {onGoToSecurity && (
+            <button
+              type="button"
+              onClick={onGoToSecurity}
+              className="shrink-0 rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-amber-500 transition cursor-pointer"
+            >
+              Link Email Now
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Title & Stats */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-6 mb-8">
         <div>
@@ -123,18 +154,32 @@ export const PurchasesVault: React.FC<PurchasesVaultProps> = ({
             <Archive className="h-7 w-7" />
           </div>
           <h2 className="text-base font-bold text-slate-900 dark:text-white">
-            No paid digital purchases yet for {userEmail}
+            {emailLinked === false
+              ? 'Link your email to view purchases'
+              : `No paid digital purchases yet for ${userEmail}`}
           </h2>
           <p className="text-xs text-slate-600 dark:text-slate-400 max-w-sm mt-1 mb-6">
-            Browse scripts, SaaS starters, automation bots, and 3D assets in the marketplace and settle instantly with NOWPayments crypto.
+            {emailLinked === false
+              ? ordersHint || 'Purchases delivered to your checkout email appear here once you link that email in Account & Security.'
+              : 'Browse scripts, SaaS starters, automation bots, and 3D assets in the marketplace and settle instantly with NOWPayments crypto.'}
           </p>
-          <button
-            type="button"
-            onClick={onBrowseMarketplace}
-            className="rounded-xl bg-[#0EA5E9] px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-[#0284C7] transition cursor-pointer"
-          >
-            Explore Developer Products
-          </button>
+          {emailLinked === false && onGoToSecurity ? (
+            <button
+              type="button"
+              onClick={onGoToSecurity}
+              className="rounded-xl bg-amber-600 px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-amber-500 transition cursor-pointer"
+            >
+              Go to Account &amp; Security
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onBrowseMarketplace}
+              className="rounded-xl bg-[#0EA5E9] px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-[#0284C7] transition cursor-pointer"
+            >
+              Explore Developer Products
+            </button>
+          )}
         </div>
       ) : (
         <div className="space-y-6">

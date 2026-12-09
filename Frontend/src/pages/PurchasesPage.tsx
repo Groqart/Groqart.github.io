@@ -32,7 +32,16 @@ interface OrderStatusPayload {
 export const PurchasesPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const { orders, fetchOrders, user, authToken, isAuthLoading, showToast } = useMarketplace();
+  const {
+    orders,
+    ordersEmailLinked,
+    ordersHint,
+    fetchOrders,
+    user,
+    authToken,
+    isAuthLoading,
+    showToast,
+  } = useMarketplace();
 
   const orderId = searchParams.get('order_id');
   const accessToken = searchParams.get('token');
@@ -315,6 +324,9 @@ export const PurchasesPage: React.FC = () => {
             <PurchasesVault
               orders={orders}
               userEmail={user.email || user.walletAddress || user.displayName || 'Account'}
+              emailLinked={ordersEmailLinked}
+              ordersHint={ordersHint}
+              onGoToSecurity={() => setActiveSection('security')}
               onBrowseMarketplace={() => navigate('/')}
               onRefreshOrders={fetchOrders}
             />

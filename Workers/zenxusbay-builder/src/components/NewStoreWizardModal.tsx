@@ -31,6 +31,12 @@ const TEMPLATE_ICON_MAP: Record<DigitalTemplateId, React.ReactNode> = {
   'creator-flagship': <Sparkles className="w-4 h-4 text-amber-300" />,
 };
 
+const WIZARD_TEMPLATE_IDS = new Set<DigitalTemplateId>([
+  'dev-saas',
+  'ui-assets',
+  'creator-flagship',
+]);
+
 export const NewStoreWizardModal: React.FC<NewStoreWizardModalProps> = ({
   open,
   locale,
@@ -41,6 +47,8 @@ export const NewStoreWizardModal: React.FC<NewStoreWizardModalProps> = ({
   onClose,
 }) => {
   if (!open) return null;
+
+  const visibleTemplates = DIGITAL_TEMPLATES.filter((tpl) => WIZARD_TEMPLATE_IDS.has(tpl.id));
 
   return (
     <div
@@ -85,7 +93,7 @@ export const NewStoreWizardModal: React.FC<NewStoreWizardModalProps> = ({
         </div>
 
         <div className="p-5 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-          {DIGITAL_TEMPLATES.map((tpl) => {
+          {visibleTemplates.map((tpl) => {
             const isActive = currentTemplateId === tpl.id;
             return (
               <button

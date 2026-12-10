@@ -761,7 +761,13 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
   }
 
   try {
-    // 0. Dynamic Sitemap
+    // 0. Health Check
+    if (pathname === '/api/health' && method === 'GET') {
+      sendJson(res, 200, { ok: true, service: 'nexusbyte-dev', timestamp: new Date().toISOString() });
+      return true;
+    }
+
+    // 0a. Dynamic Sitemap
     if ((pathname === '/api/sitemap.xml' || pathname === '/sitemap.xml') && method === 'GET') {
       const proto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim() || 'http';
       const host =

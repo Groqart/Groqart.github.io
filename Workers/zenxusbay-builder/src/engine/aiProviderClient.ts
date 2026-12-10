@@ -200,10 +200,32 @@ export function extractJsonFromText(raw: string): unknown | undefined {
   return undefined;
 }
 
+export class AiInsufficientCreditsError extends Error {
+  status = 402;
+  code = 'INSUFFICIENT_CREDITS';
+  constructor(message?: string) {
+    super(
+      message ||
+        'Недостаточно предоплаченных AI-кредитов. Пополните баланс в кабинете продавца (/vendor?tab=payouts) или укажите свой ключ BYOK.',
+    );
+    this.name = 'AiInsufficientCreditsError';
+  }
+}
+
+export function isInsufficientCreditsError(err: unknown): boolean {
+  if (err instanceof AiInsufficientCreditsError) return true;
+  if (err && typeof err === 'object') {
+    const rec = err as { status?: unknown; code?: unknown };
+    if (rec.status === 402 || rec.code === 'INSUFFICIENT_CREDITS') return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /402|insufficient[_\s]+(prepaid\s+)?(ai\s+)?credits|кредит/i.test(msg);
+}
+
 export async function callUnifiedAi(
   request: UnifiedAiRequest,
   config?: AiProviderConfig,
-  options?: { allowServerFallback?: boolean; storeSlug?: string; mode?: 'byok' | 'platform_credits' },
+  options?: { storeSlug?: string; mode?: 'byok' | 'platform_credits' },
 ): Promise<UnifiedAiResponse> {
   const active = config ?? loadByokConfig();
   const hasUserKey = Boolean(active.apiKey.trim());
@@ -213,12 +235,6 @@ export async function callUnifiedAi(
   if (resolvedMode === 'byok' && !hasUserKey) {
     throw new Error(
       `API key is required for ${AI_PROVIDER_CATALOG[active.provider].label} in BYOK mode. Enter your key or switch to Platform AI Credits.`,
-    );
-  }
-
-  if (!hasUserKey && options?.allowServerFallback === false) {
-    throw new Error(
-      `API key is required for ${AI_PROVIDER_CATALOG[active.provider].label}. Enter your BYOK key first.`,
     );
   }
 
@@ -240,18 +256,14 @@ export async function callUnifiedAi(
       model: active.model,
       apiKey: resolvedMode === 'byok' ? active.apiKey.trim() : '',
       baseUrl: active.baseUrl?.trim() || undefined,
-      allowServerFallback: resolvedMode === 'platform_credits',
       request,
     }),
   });
 
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     if (res.status === 402) {
-      throw new Error(
-        data?.error ||
-          'Insufficient prepaid AI credits. Top up your credits in Vendor Dashboard (/vendor?tab=payouts) or enter your own BYOK key in AI Settings.',
-      );
+      throw new AiInsufficientCreditsError(data?.error);
     }
     throw new Error(data?.error || `AI request failed with status ${res.status}`);
   }
@@ -285,7 +297,7 @@ export async function testAiConnection(
       maxTokens: 120,
     },
     config,
-    { mode, allowServerFallback: !hasUserKey },
+    { mode },
   );
 
   return {
@@ -425,7 +437,6 @@ export async function runMerchandisingAuditWithAi(
       },
     },
     active,
-    { allowServerFallback: true },
   );
 
   const parsed = (res.json ?? extractJsonFromText(res.text)) as AiMerchandisingAuditResult | undefined;

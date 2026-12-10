@@ -1,5 +1,5 @@
 import React, { useMemo, useState, useRef, useEffect } from 'react';
-import { useSearchParams, useNavigate, Link } from 'react-router';
+import { useSearchParams, useNavigate } from 'react-router';
 import {
   SlidersHorizontal,
   RotateCcw,
@@ -7,12 +7,9 @@ import {
   ArrowDown,
   ArrowUpDown,
   X,
-  Store,
-  BadgeCheck,
-  ArrowUpRight,
 } from 'lucide-react';
 import { ProductCard } from '../components/ProductCard';
-import type { Product, ProductCategory, PublicStoreSummary } from '../types/marketplace';
+import type { Product, ProductCategory } from '../types/marketplace';
 import { useMarketplace } from '../context/MarketplaceContext';
 import {
   filterAndSortProducts,
@@ -21,7 +18,6 @@ import {
   type CatalogSortOption,
 } from '../utils/catalogLogic';
 import { getHardenedPriceHandlers } from '../utils/priceInput';
-import { API_BASE } from '../utils/apiBase';
 
 export const MarketplacePage: React.FC = () => {
   const navigate = useNavigate();
@@ -38,24 +34,8 @@ export const MarketplacePage: React.FC = () => {
   } = useMarketplace();
 
   const [isFilterOpen, setIsFilterOpen] = useState(false);
-  const [featuredStores, setFeaturedStores] = useState<PublicStoreSummary[]>([]);
   const filterPopoverRef = useRef<HTMLDivElement>(null);
   const autoBuyProductRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    fetch(`${API_BASE}/api/stores`)
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!cancelled && data && Array.isArray(data.stores)) {
-          setFeaturedStores(data.stores.slice(0, 6));
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   const buyProductId = searchParams.get('buy');
   useEffect(() => {
@@ -184,30 +164,6 @@ export const MarketplacePage: React.FC = () => {
 
   const sliderMinValue = activeMinPrice ?? priceBounds.min;
   const sliderMaxValue = activeMaxPrice ?? priceBounds.max;
-
-  const derivedStores = useMemo<PublicStoreSummary[]>(() => {
-    if (featuredStores.length > 0) return featuredStores;
-    const bySlug = new Map<string, PublicStoreSummary>();
-    for (const p of products) {
-      if (!p.storeSlug) continue;
-      const existing = bySlug.get(p.storeSlug);
-      if (existing) {
-        existing.productCount += 1;
-      } else {
-        bySlug.set(p.storeSlug, {
-          id: p.storeId || `store_${p.storeSlug}`,
-          name: p.vendorName,
-          slug: p.storeSlug,
-          accentColor: '#0EA5E9',
-          heroTitle: p.vendorName,
-          heroSubtitle: p.category,
-          productCount: 1,
-          isTrustedVendor: Boolean(p.isTrustedVendor),
-        });
-      }
-    }
-    return Array.from(bySlug.values()).slice(0, 4);
-  }, [featuredStores, products]);
 
   const handleShareProduct = async (product: Product) => {
     const url = `${window.location.origin}/product/${product.id}`;
@@ -488,59 +444,6 @@ export const MarketplacePage: React.FC = () => {
           )}
         </div>
       </div>
-
-      {/* Featured Creator Stores Strip */}
-      {!hasActiveFilters && derivedStores.length > 0 && (
-        <section aria-label="Featured creator storefronts" className="mb-6">
-          <div className="flex items-center justify-between mb-3">
-            <div className="flex items-center gap-2">
-              <Store className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />
-              <h2 className="font-display text-sm font-bold tracking-tight text-slate-900 dark:text-white">
-                Featured Creator Storefronts
-              </h2>
-            </div>
-            <Link
-              to="/vendor?tab=builder"
-              className="text-xs font-semibold text-cyan-700 hover:underline dark:text-cyan-300"
-            >
-              Launch yours &rarr;
-            </Link>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            {derivedStores.slice(0, 3).map((st) => (
-              <Link
-                key={st.id}
-                to={`/@${st.slug}`}
-                className="group flex items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3 transition hover:border-cyan-500/50 hover:shadow-md dark:border-slate-800/90 dark:bg-[#111827]"
-              >
-                <div className="flex items-center gap-3 min-w-0">
-                  <div
-                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-xs font-extrabold text-white"
-                    style={{ backgroundColor: st.accentColor || '#0EA5E9' }}
-                  >
-                    {st.name.slice(0, 2).toUpperCase()}
-                  </div>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="font-display text-sm font-bold text-slate-900 group-hover:text-cyan-700 dark:text-white dark:group-hover:text-cyan-300 truncate">
-                        {st.name}
-                      </span>
-                      {st.isTrustedVendor && (
-                        <BadgeCheck className="h-3.5 w-3.5 shrink-0 text-cyan-500" />
-                      )}
-                    </div>
-                    <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
-                      /@{st.slug} · {st.productCount}{' '}
-                      {st.productCount === 1 ? 'listing' : 'listings'}
-                    </div>
-                  </div>
-                </div>
-                <ArrowUpRight className="h-4 w-4 shrink-0 text-slate-400 group-hover:text-cyan-500 transition" />
-              </Link>
-            ))}
-          </div>
-        </section>
-      )}
 
       {/* Product Grid */}
       {isProductsLoading ? (

@@ -275,27 +275,27 @@ export const TopBar: React.FC<TopBarProps> = ({
   return (
     <header
       ref={menuRef}
-      className="h-12 bg-[#14171D] border-b border-white/[0.08] px-2 flex items-center justify-between gap-1.5 select-none shrink-0 z-30"
+      className="h-12 w-full max-w-full bg-[#14171D] border-b border-white/[0.08] px-2 flex items-center justify-between gap-1 select-none shrink-0 z-30"
     >
-      <div className="flex items-center gap-1.5 shrink-0">
+      <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
         <a
           href="/vendor?tab=builder"
           data-testid="back-to-vendor-link"
           title={tr(locale, 'backToVendor')}
-          className="px-2 py-1 rounded-md bg-[#0D0F13] border border-white/[0.08] hover:border-white/25 text-zinc-300 hover:text-white text-[11px] font-medium flex items-center gap-1 transition-colors"
+          className="p-1.5 sm:px-2 sm:py-1 rounded-md bg-[#0D0F13] border border-white/[0.08] hover:border-white/25 text-zinc-300 hover:text-white text-[11px] font-medium flex items-center gap-1 transition-colors"
         >
           <ArrowLeft className="w-3.5 h-3.5" />
           <span className="hidden xl:inline">{tr(locale, 'backToVendor')}</span>
         </a>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
           <div className="w-6 h-6 rounded-md bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center shadow-inner border border-white/15">
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <path d="M2.5 5.5L8 2.5L13.5 5.5V10.5L8 13.5L2.5 10.5V5.5Z" stroke="white" strokeWidth="1.5" />
               <path d="M8 2.5V8M8 8L13.5 5.5M8 8L2.5 5.5" stroke="white" strokeWidth="1.3" />
             </svg>
           </div>
-          <span className="font-display font-bold tracking-tight text-[12px] 2xl:text-[13px] text-white whitespace-nowrap">
+          <span className="font-display font-bold tracking-tight text-[11px] sm:text-[12px] 2xl:text-[13px] text-white whitespace-nowrap">
             ZENXUS <span className="hidden sm:inline text-blue-400">ENGINE</span>
           </span>
           {storeSlug && (
@@ -331,7 +331,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             <Menu className="w-4 h-4" />
           </button>
           {openMenu === 'compact-menu' && (
-            <div className="absolute left-0 top-full mt-1 w-80 bg-[#1A1E26] border border-white/12 rounded-lg shadow-xl p-1.5 z-50">
+            <div className="fixed left-2 right-2 top-12 sm:absolute sm:left-0 sm:right-auto sm:top-full sm:mt-1 sm:w-80 bg-[#1A1E26] border border-white/12 rounded-lg shadow-xl p-1.5 z-50">
               <div className="flex items-center gap-0.5 pb-1.5 mb-1 border-b border-white/[0.08] overflow-x-auto">
                 {menuItems.map((m) => (
                   <button
@@ -505,7 +505,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         )}
       </div>
 
-      <div className="flex items-center gap-1 shrink-0">
+      <div className="flex items-center gap-1 shrink-0 min-w-0">
         {/* Mobile Undo/Redo quick buttons */}
         <div className="flex lg:hidden items-center gap-0.5">
           <button
@@ -886,7 +886,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           type="button"
           aria-label="Switch interface language"
           onClick={() => onLocaleChange(locale === 'en' ? 'ru' : 'en')}
-          className="px-2 py-1 rounded bg-[#0D0F13] border border-white/[0.08] hover:border-white/20 text-[11px] font-mono font-semibold text-zinc-200 whitespace-nowrap"
+          className="px-1.5 sm:px-2 py-1 rounded bg-[#0D0F13] border border-white/[0.08] hover:border-white/20 text-[10px] sm:text-[11px] font-mono font-semibold text-zinc-200 whitespace-nowrap"
         >
           {locale.toUpperCase()}
         </button>
@@ -896,7 +896,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           onClick={() => onCanvasModeChange(canvasMode === 'preview' ? 'design' : 'preview')}
           aria-pressed={canvasMode === 'preview'}
           title={canvasMode === 'preview' ? tr(locale, 'exitPreviewBtn') : tr(locale, 'preview')}
-          className={`px-2 sm:px-2.5 py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 border ${
+          className={`p-1.5 sm:px-2.5 sm:py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 border ${
             canvasMode === 'preview'
               ? 'bg-blue-600 border-blue-500 text-white'
               : 'bg-[#1B1F27] border-white/10 text-zinc-200 hover:bg-zinc-800'
@@ -949,7 +949,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           type="button"
           data-testid="topbar-publish-btn"
           onClick={onOpenPublish}
-          className="px-2.5 sm:px-3 py-1.5 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs transition-colors whitespace-nowrap shrink-0"
+          className="px-2 sm:px-3 py-1.5 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-[11px] sm:text-xs transition-colors whitespace-nowrap shrink-0"
         >
           {tr(locale, 'publish')}
         </button>

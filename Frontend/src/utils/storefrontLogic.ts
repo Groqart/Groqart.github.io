@@ -300,25 +300,42 @@ export type StorefrontViewContext =
   | { mode: 'embedded'; slug: string }
   | { mode: 'standalone'; slugOrHost: string; isHostBased: boolean };
 
-const EXTRA_PLATFORM_HOSTS = (
-  readRuntimeEnv('VITE_PLATFORM_HOSTS') || 'zenxusbay.com,www.zenxusbay.com'
-)
-  .split(',')
-  .map((h) => h.trim().toLowerCase())
-  .filter(Boolean);
+function parsePlatformHosts(rawHosts: string, marketplaceDomain: string): Set<string> {
+  const cleanDomain = String(marketplaceDomain || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/\/.*$/, '');
+  const extraHosts = String(rawHosts || '')
+    .split(',')
+    .map((h) => h.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, ''))
+    .filter(Boolean);
 
-const PLATFORM_HOSTS = new Set([
-  'localhost',
-  '127.0.0.1',
-  MARKETPLACE_DOMAIN,
-  `www.${MARKETPLACE_DOMAIN}`,
-  ...EXTRA_PLATFORM_HOSTS,
-]);
+  return new Set([
+    'localhost',
+    '127.0.0.1',
+    ...(cleanDomain ? [cleanDomain, `www.${cleanDomain}`] : []),
+    ...extraHosts,
+  ]);
+}
 
-export function detectStorefrontContext(
+const EXTRA_PLATFORM_HOSTS_RAW = readRuntimeEnv('VITE_PLATFORM_HOSTS');
+
+export function resolveStorefrontContext(
   hostnameRaw: string,
-  pathnameRaw: string
+  pathnameRaw: string,
+  config: { marketplaceDomain?: string; platformHostsRaw?: string } = {}
 ): StorefrontViewContext {
+  const marketplaceDomain = (config.marketplaceDomain ?? MARKETPLACE_DOMAIN)
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/\/.*$/, '');
+  const platformHosts = parsePlatformHosts(
+    config.platformHostsRaw ?? EXTRA_PLATFORM_HOSTS_RAW,
+    marketplaceDomain
+  );
+
   const hostname = String(hostnameRaw || '')
     .trim()
     .toLowerCase()
@@ -335,17 +352,17 @@ export function detectStorefrontContext(
     };
   }
 
-  // Host-based detection for subdomains (*.nexusbyte.de5.net) or custom domains
+  // Host-based detection for subdomains (*.<marketplaceDomain>) or custom domains
   if (
     hostname &&
-    !PLATFORM_HOSTS.has(hostname) &&
+    !platformHosts.has(hostname) &&
     !hostname.endsWith('.run.app') &&
     !hostname.endsWith('.googleusercontent.com') &&
     !hostname.endsWith('.pages.dev') &&
     !hostname.endsWith('.web.app')
   ) {
-    if (hostname.endsWith(`.${MARKETPLACE_DOMAIN}`)) {
-      const sub = hostname.slice(0, -`.${MARKETPLACE_DOMAIN}`.length);
+    if (marketplaceDomain && hostname.endsWith(`.${marketplaceDomain}`)) {
+      const sub = hostname.slice(0, -`.${marketplaceDomain}`.length);
       if (sub && sub !== 'www' && isValidStoreSlug(sub)) {
         return { mode: 'standalone', slugOrHost: sub, isHostBased: true };
       }
@@ -361,6 +378,13 @@ export function detectStorefrontContext(
   }
 
   return { mode: 'marketplace' };
+}
+
+export function detectStorefrontContext(
+  hostnameRaw: string,
+  pathnameRaw: string
+): StorefrontViewContext {
+  return resolveStorefrontContext(hostnameRaw, pathnameRaw);
 }
 
 export function sanitizePastedPriceText(text: string): string {

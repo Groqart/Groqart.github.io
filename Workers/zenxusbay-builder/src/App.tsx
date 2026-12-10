@@ -108,7 +108,13 @@ import {
   insertCustomPluginSection,
 } from './engine/pluginEngine';
 import { createDefaultFreeformSection, createFreeformElement } from './engine/freeformEngine';
-import { callUnifiedAi, extractJsonFromText, getAuthHeaders, loadByokConfig } from './engine/aiProviderClient';
+import {
+  callUnifiedAi,
+  extractJsonFromText,
+  getAuthHeaders,
+  isInsufficientCreditsError,
+  loadByokConfig,
+} from './engine/aiProviderClient';
 import { shouldUseLocalDraftOverServer } from './engine/workerSecurity';
 import { tr } from './i18n/translations';
 import { TopBar } from './components/TopBar';
@@ -166,7 +172,9 @@ export default function App() {
   const [activePage, setActivePage] = useState<PageTemplateId>('home');
   const [pdpSkuId, setPdpSkuId] = useState<string>(DIGITAL_PLACEHOLDER_CATALOG[0]?.id ?? 'demo-sku-01');
 
-  const [breakpoint, setBreakpoint] = useState<Breakpoint>('desktop');
+  const [breakpoint, setBreakpoint] = useState<Breakpoint>(() =>
+    typeof window !== 'undefined' && window.innerWidth < 1024 ? 'mobile' : 'desktop',
+  );
   const [splitView, setSplitView] = useState(false);
   const [splitMode, setSplitMode] = useState<SplitViewMode>('responsive');
   const [canvasMode, setCanvasMode] = useState<CanvasMode>('design');
@@ -225,10 +233,17 @@ export default function App() {
   const circuitBreakerRef = useRef<RsiAutoHealCircuitBreaker>(new RsiAutoHealCircuitBreaker());
   const hydratedSlugRef = useRef<string | null>(null);
 
+  const [aiCreditsNotice, setAiCreditsNotice] = useState<string | null>(null);
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const mq = window.matchMedia('(max-width: 1023px)');
-    const syncViewport = () => setIsMobileViewport(mq.matches);
+    const syncViewport = () => {
+      setIsMobileViewport(mq.matches);
+      if (mq.matches) {
+        setBreakpoint('mobile');
+      }
+    };
     syncViewport();
     mq.addEventListener('change', syncViewport);
     return () => mq.removeEventListener('change', syncViewport);
@@ -1281,7 +1296,7 @@ export default function App() {
           ],
         },
         byokConfig,
-        { allowServerFallback: true, storeSlug: storeInfo?.slug },
+        { storeSlug: storeInfo?.slug },
       );
       const parsed = (response.json ?? extractJsonFromText(response.text)) as
         | { headline?: string; subtitle?: string; ctaLabel?: string; buttonLabel?: string }
@@ -1303,7 +1318,11 @@ export default function App() {
         return;
       }
       throw new Error('Invalid response');
-    } catch {
+    } catch (err) {
+      if (isInsufficientCreditsError(err)) {
+        setAiCreditsNotice(err.message);
+        return;
+      }
       commitDoc((prev) => applyAiCopyUpgradeFallback(prev, locale));
       showToast(locale === 'ru' ? 'Тексты и офферы улучшены' : 'Upgraded copy & offers');
     }
@@ -1325,7 +1344,7 @@ export default function App() {
           ],
         },
         byokConfig,
-        { allowServerFallback: true, storeSlug: storeInfo?.slug },
+        { storeSlug: storeInfo?.slug },
       );
       const parsed = (response.json ?? extractJsonFromText(response.text)) as
         | { themePresetId?: ThemePresetId }
@@ -1335,7 +1354,11 @@ export default function App() {
         return;
       }
       throw new Error('Invalid palette');
-    } catch {
+    } catch (err) {
+      if (isInsufficientCreditsError(err)) {
+        setAiCreditsNotice(err.message);
+        return;
+      }
       commitDoc((prev) => applyAiPaletteHarmonizeFallback(prev));
       showToast(locale === 'ru' ? 'Палитра обновлена' : 'Applied harmonized palette');
     }
@@ -1357,7 +1380,7 @@ export default function App() {
           ],
         },
         byokConfig,
-        { allowServerFallback: true, storeSlug: storeInfo?.slug },
+        { storeSlug: storeInfo?.slug },
       );
       const parsed = (response.json ?? extractJsonFromText(response.text)) as
         | { name?: string; description?: string; sourceCode?: string }
@@ -1383,7 +1406,11 @@ export default function App() {
         return;
       }
       throw new Error('Invalid plugin');
-    } catch {
+    } catch (err) {
+      if (isInsufficientCreditsError(err)) {
+        setAiCreditsNotice(err.message);
+        return;
+      }
       handleInstallGeneratedPlugin(generateStyleMatchedFallbackPlugin(doc, locale), false);
     }
   };
@@ -2083,14 +2110,14 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleApplyBlockTemplate('faq-accordion')}
+                    onClick={() => handleApplyBlockTemplate('blk-faq')}
                     className="px-2.5 py-1 rounded bg-white/5 border border-white/10 text-zinc-200 text-[11px] font-medium"
                   >
                     + FAQ
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleApplyBlockTemplate('testimonials')}
+                    onClick={() => handleApplyBlockTemplate('blk-testimonials')}
                     className="px-2.5 py-1 rounded bg-white/5 border border-white/10 text-zinc-200 text-[11px] font-medium"
                   >
                     + {locale === 'ru' ? 'Отзывы' : 'Reviews'}
@@ -2405,6 +2432,48 @@ export default function App() {
           className="fixed top-14 right-4 bg-[#1B2029] border border-white/15 text-zinc-100 px-3 py-1.5 rounded-md shadow-xl text-xs font-medium z-40"
         >
           {toast}
+        </div>
+      )}
+
+      {aiCreditsNotice && (
+        <div
+          role="alertdialog"
+          aria-label={locale === 'ru' ? 'Требуются AI-кредиты' : 'AI Credits Required'}
+          data-testid="ai-credits-402-banner"
+          className="fixed top-14 right-4 left-4 sm:left-auto sm:w-96 bg-[#1B2029] border border-amber-500/40 text-zinc-100 p-3.5 rounded-xl shadow-2xl z-50 space-y-2.5"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="text-xs font-semibold text-amber-200">
+              {locale === 'ru' ? 'Недостаточно AI-кредитов' : 'Insufficient AI Credits'}
+            </div>
+            <button
+              type="button"
+              aria-label="Dismiss AI credit prompt"
+              onClick={() => setAiCreditsNotice(null)}
+              className="text-zinc-400 hover:text-white"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <p className="text-[11px] text-zinc-300 leading-relaxed">{aiCreditsNotice}</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <a
+              href="/vendor?tab=payouts"
+              className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 text-[11px] font-semibold"
+            >
+              {locale === 'ru' ? 'Пополнить кредиты' : 'Top Up Credits'}
+            </a>
+            <button
+              type="button"
+              onClick={() => {
+                setAiCreditsNotice(null);
+                setAiSettingsOpen(true);
+              }}
+              className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-zinc-100 text-[11px] font-medium"
+            >
+              {locale === 'ru' ? 'Настроить BYOK' : 'Configure BYOK'}
+            </button>
+          </div>
         </div>
       )}
 

@@ -631,6 +631,12 @@ export const AiArchitectPanel: React.FC<AiArchitectPanelProps> = ({
                 <div className="text-rose-300">{genError}</div>
                 <div className="text-amber-200/90">{tr(locale, 'noKeyFallbackHint')}</div>
                 <div className="flex items-center flex-wrap gap-1.5">
+                  <a
+                    href="/vendor?tab=payouts"
+                    className="px-2 py-1 rounded bg-blue-600/25 hover:bg-blue-600/40 border border-blue-500/35 text-blue-100 font-medium"
+                  >
+                    {locale === 'ru' ? 'Пополнить кредиты' : 'Top Up Credits'}
+                  </a>
                   <button
                     type="button"
                     data-testid="ai-fallback-byok-btn"
@@ -688,6 +694,12 @@ export const AiArchitectPanel: React.FC<AiArchitectPanelProps> = ({
           <div className="p-2 rounded bg-amber-500/10 border border-amber-500/30 space-y-1.5 text-[11px] text-amber-100">
             <div className="text-rose-300">{croError}</div>
             <div className="flex items-center flex-wrap gap-1.5">
+              <a
+                href="/vendor?tab=payouts"
+                className="px-2 py-0.5 rounded bg-blue-600/25 hover:bg-blue-600/40 border border-blue-500/35 text-blue-100 font-medium"
+              >
+                {locale === 'ru' ? 'Пополнить кредиты' : 'Top Up Credits'}
+              </a>
               <button
                 type="button"
                 onClick={onOpenByokSettings}

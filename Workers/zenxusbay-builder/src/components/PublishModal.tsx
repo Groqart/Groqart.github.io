@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import {
   Check,
   Code2,
@@ -115,10 +115,6 @@ export const PublishModal: React.FC<PublishModalProps> = ({
     }
   }, [doc, htmlCode, onPublished, storeSlug, templateId]);
 
-  useEffect(() => {
-    void runServerPublish();
-  }, [runServerPublish]);
-
   const fallbackPath = `/s/${storeSlug || 'preview'}`;
   const resolvedLiveUrl = publishResult
     ? `${window.location.origin}${publishResult.liveUrl}`
@@ -210,13 +206,23 @@ export const PublishModal: React.FC<PublishModalProps> = ({
           {activeTab === 'summary' && (
             <div className="space-y-4">
               <p className="text-zinc-300 leading-relaxed">
-                {locale === 'ru' ? (
+                {publishResult ? (
+                  locale === 'ru' ? (
+                    <>
+                      Витрина <strong className="text-white">{doc.header.brandName}</strong> опубликована в D1 с {visibleCards} активными карточками товаров и токенами (<span className="font-mono text-zinc-200">{doc.themeTokens.primaryAction}</span>).
+                    </>
+                  ) : (
+                    <>
+                      Your storefront for <strong className="text-white">{doc.header.brandName}</strong> is published to D1 with {visibleCards} active digital product cards and design tokens (<span className="font-mono text-zinc-200">{doc.themeTokens.primaryAction}</span>).
+                    </>
+                  )
+                ) : locale === 'ru' ? (
                   <>
-                    Витрина <strong className="text-white">{doc.header.brandName}</strong> опубликована в D1 с {visibleCards} активными карточками товаров и токенами (<span className="font-mono text-zinc-200">{doc.themeTokens.primaryAction}</span>).
+                    Готово к публикации: <strong className="text-white">{doc.header.brandName}</strong> ({visibleCards} карточек, акцент <span className="font-mono text-zinc-200">{doc.themeTokens.primaryAction}</span>). Нажмите кнопку ниже, чтобы сохранить сборку в D1.
                   </>
                 ) : (
                   <>
-                    Your storefront for <strong className="text-white">{doc.header.brandName}</strong> is published to D1 with {visibleCards} active digital product cards and design tokens (<span className="font-mono text-zinc-200">{doc.themeTokens.primaryAction}</span>).
+                    Ready to publish <strong className="text-white">{doc.header.brandName}</strong> ({visibleCards} cards, accent <span className="font-mono text-zinc-200">{doc.themeTokens.primaryAction}</span>). Click the button below to deploy to D1.
                   </>
                 )}
               </p>
@@ -269,7 +275,7 @@ export const PublishModal: React.FC<PublishModalProps> = ({
                 </div>
               )}
 
-              {publishResult && (
+              {publishResult ? (
                 <div className="p-3 rounded-lg bg-emerald-950/25 border border-emerald-500/25 flex flex-wrap items-center justify-between gap-2 text-[11px]">
                   <span className="flex items-center gap-1.5 text-emerald-200">
                     <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
@@ -281,12 +287,39 @@ export const PublishModal: React.FC<PublishModalProps> = ({
                   </span>
                   <button
                     type="button"
+                    data-testid="confirm-publish-btn"
                     onClick={() => void runServerPublish()}
                     disabled={publishing}
                     className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/15 text-zinc-200 flex items-center gap-1"
                   >
                     <RefreshCw className={`w-3 h-3 ${publishing ? 'animate-spin' : ''}`} />
                     <span>{locale === 'ru' ? 'Перепубликовать' : 'Republish'}</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="p-3 rounded-lg bg-[#0D0F13] border border-emerald-500/35 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-zinc-300">
+                    {locale === 'ru'
+                      ? 'Сборка будет записана в storefront_builds только после подтверждения.'
+                      : 'Storefront build will be written to D1 only when you confirm.'}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="confirm-publish-btn"
+                    disabled={publishing}
+                    onClick={() => void runServerPublish()}
+                    className="px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-zinc-950 font-semibold text-xs flex items-center gap-1.5"
+                  >
+                    <Rocket className="w-3.5 h-3.5" />
+                    <span>
+                      {publishing
+                        ? locale === 'ru'
+                          ? 'Публикация...'
+                          : 'Publishing...'
+                        : locale === 'ru'
+                          ? 'Опубликовать витрину'
+                          : 'Publish Storefront'}
+                    </span>
                   </button>
                 </div>
               )}

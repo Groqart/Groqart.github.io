@@ -21,25 +21,25 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({ open, locale, on
             title: '1. Редактируйте текст прямо на холсте',
             body: 'Сделайте двойной клик по любому заголовку Hero или тексту в Zero Block, чтобы изменить его на месте — и примените кнопку «Типограф (¶)» для аккуратных неразрывных пробелов.',
             icon: Type,
-            position: 'top-28 left-1/2 -translate-x-1/2',
+            position: 'bottom-16 inset-x-3 mx-auto lg:bottom-auto lg:inset-x-auto lg:mx-0 lg:top-28 lg:left-1/2 lg:-translate-x-1/2',
           },
           {
             title: '2. Переключайте дизайн карточки в 1 клик',
             body: 'Выделите любую карточку товара, чтобы в правой панели выбрать один из 4 готовых пресетов (Minimal, Market, Quick Buy, Editorial) или привязать другой цифровой товар.',
             icon: Sparkles,
-            position: 'top-36 right-[310px]',
+            position: 'bottom-16 inset-x-3 mx-auto lg:bottom-auto lg:inset-x-auto lg:mx-0 lg:top-36 lg:right-[310px]',
           },
           {
             title: '3. Глобальные цвета и дизайн-системы',
             body: 'Во вкладке «Стили» слева можно мгновенно сменить палитру, скругление углов и анимацию для всех секций, кнопок и карточек сразу.',
             icon: Palette,
-            position: 'top-44 left-[272px]',
+            position: 'bottom-16 inset-x-3 mx-auto lg:bottom-auto lg:inset-x-auto lg:mx-0 lg:top-44 lg:left-[272px]',
           },
           {
             title: '4. Опубликуйте витрину на ZenxusBay',
             body: 'Нажмите «Опубликовать» в верхнем правом углу, чтобы обновить живую витрину (/s/ваш-slug), подключить домен и принимать криптоплатежи NOWPayments.',
             icon: Rocket,
-            position: 'top-16 right-4',
+            position: 'bottom-16 inset-x-3 mx-auto lg:bottom-auto lg:inset-x-auto lg:mx-0 lg:top-16 lg:right-4',
           },
         ]
       : [
@@ -47,25 +47,25 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({ open, locale, on
             title: '1. Edit Any Headline Inline on Canvas',
             body: 'Double-click any Hero headline, announcement strip, or Zero Block text directly on the canvas to rewrite it—and click Typograf (¶) for instant non-breaking spacing.',
             icon: Type,
-            position: 'top-28 left-1/2 -translate-x-1/2',
+            position: 'bottom-16 inset-x-3 mx-auto lg:bottom-auto lg:inset-x-auto lg:mx-0 lg:top-28 lg:left-1/2 lg:-translate-x-1/2',
           },
           {
             title: '2. Switch Card Design in One Click',
             body: 'Select any product card to switch between 4 ready-made Card Designs (Minimal, Market, Quick Buy, Editorial) or rebind a live digital SKU.',
             icon: Sparkles,
-            position: 'top-36 right-[310px]',
+            position: 'bottom-16 inset-x-3 mx-auto lg:bottom-auto lg:inset-x-auto lg:mx-0 lg:top-36 lg:right-[310px]',
           },
           {
             title: '3. Global Design Tokens & Presets',
             body: 'Open the Styles tab on the left to swap the entire color system, corner radius, and motion preset across every section at once.',
             icon: Palette,
-            position: 'top-44 left-[272px]',
+            position: 'bottom-16 inset-x-3 mx-auto lg:bottom-auto lg:inset-x-auto lg:mx-0 lg:top-44 lg:left-[272px]',
           },
           {
             title: '4. Publish to Live Storefront',
             body: 'Click Publish in the top-right to deploy your storefront HTML (/s/your-slug), connect a custom domain, and accept NOWPayments crypto checkouts.',
             icon: Rocket,
-            position: 'top-16 right-4',
+            position: 'bottom-16 inset-x-3 mx-auto lg:bottom-auto lg:inset-x-auto lg:mx-0 lg:top-16 lg:right-4',
           },
         ];
 
@@ -77,7 +77,7 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({ open, locale, on
       data-testid="onboarding-tour-coachmark"
       role="dialog"
       aria-label="Quick Start Tour"
-      className={`fixed z-50 w-80 bg-[#161920]/95 backdrop-blur-md border border-blue-500/40 rounded-xl shadow-[0_20px_60px_rgba(0,0,0,0.6)] p-4 text-zinc-100 ${current.position}`}
+      className={`fixed z-50 w-auto max-w-sm lg:w-80 bg-[#161920]/95 backdrop-blur-md border border-blue-500/40 rounded-xl shadow-[0_20px_60px_rgba(0,0,0,0.6)] p-4 text-zinc-100 ${current.position}`}
     >
       <div className="flex items-start justify-between gap-2 mb-2">
         <div className="flex items-center gap-2">

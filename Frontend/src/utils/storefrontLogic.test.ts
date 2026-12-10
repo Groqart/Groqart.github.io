@@ -7,6 +7,7 @@ import {
   isValidCustomDomain,
   isValidStoreSlug,
   normalizeLoginIdentifier,
+  resolveStorefrontContext,
   sanitizePastedPriceText,
   slugifyStoreName,
 } from './storefrontLogic';
@@ -85,5 +86,30 @@ test('price paste sanitization & domain validation harden numeric and host input
   });
   assert.deepEqual(detectStorefrontContext('nexusbyte.de5.net', '/terms-of-service'), {
     mode: 'marketplace',
+  });
+});
+
+test('explicit marketplace domain + platform hosts distinguishes marketplace from standalone without zenxusbay.com fallback', () => {
+  const config = {
+    marketplaceDomain: 'digitalforge.io',
+    platformHostsRaw: 'digitalforge.io,https://edge.digitalforge.io',
+  };
+
+  assert.deepEqual(resolveStorefrontContext('digitalforge.io', '/', config), {
+    mode: 'marketplace',
+  });
+  assert.deepEqual(resolveStorefrontContext('edge.digitalforge.io', '/', config), {
+    mode: 'marketplace',
+  });
+  assert.deepEqual(resolveStorefrontContext('cybercode.digitalforge.io', '/', config), {
+    mode: 'standalone',
+    slugOrHost: 'cybercode',
+    isHostBased: true,
+  });
+  // Without explicit inclusion in VITE_PLATFORM_HOSTS, zenxusbay.com is treated as a standalone host rather than marketplace
+  assert.deepEqual(resolveStorefrontContext('zenxusbay.com', '/', config), {
+    mode: 'standalone',
+    slugOrHost: 'zenxusbay.com',
+    isHostBased: true,
   });
 });

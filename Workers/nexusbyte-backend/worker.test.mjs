@@ -26,6 +26,8 @@ import {
   resolvePaymentRouting,
   resolveSitemapOrigin,
   utf8ToBase64,
+  validateGatewayWebhookAmount,
+  validateSafeAiBaseUrl,
   verifyDomainDnsRecords,
   verifyStoreGatewayWebhookSignature,
 } from './lib/productionGuards.mjs';
@@ -340,4 +342,70 @@ test('parseCryptomusCredentials and Cryptomus MD5 webhook sign verification work
   );
 });
 
+test('resolvePaymentRouting keeps walletconnect in 5% platform_escrow even for Pro sellers', () => {
+  const now = 1_750_000_000_000;
+  const activePro = { plan: 'pro', plan_expires_at: new Date(now + 60_000).toISOString() };
+  assert.deepEqual(resolvePaymentRouting(activePro, { gateway: 'walletconnect' }, 'wc_project_id', now), {
+    paymentMode: 'platform_escrow',
+    platformFeePct: 5,
+    gateway: 'walletconnect',
+  });
+  assert.deepEqual(resolvePaymentRouting(activePro, { gateway: 'nowpayments' }, 'np_key', now), {
+    paymentMode: 'merchant_direct',
+    platformFeePct: 0,
+    gateway: 'nowpayments',
+  });
+});
+
+test('validateSafeAiBaseUrl blocks SSRF metadata, loopback, private IPs, and credentials', () => {
+  assert.deepEqual(validateSafeAiBaseUrl(''), { ok: true, url: 'https://api.openai.com/v1' });
+  assert.deepEqual(validateSafeAiBaseUrl('https://openrouter.ai/api/v1/'), {
+    ok: true,
+    url: 'https://openrouter.ai/api/v1',
+  });
+  assert.equal(validateSafeAiBaseUrl('http://169.254.169.254/latest/meta-data').ok, false);
+  assert.equal(validateSafeAiBaseUrl('https://127.0.0.1:8080/v1').ok, false);
+  assert.equal(validateSafeAiBaseUrl('https://user:pass@api.openai.com/v1').ok, false);
+  assert.equal(validateSafeAiBaseUrl('https://10.0.0.1/v1').ok, false);
+});
+
+test('validateGatewayWebhookAmount enforces NOWPayments and Cryptomus totals within tolerance', () => {
+  assert.equal(
+    validateGatewayWebhookAmount(
+      'nowpayments',
+      { price_amount: 25.0, pay_amount: 25.0, actually_paid: 24.7 },
+      2500,
+    ).ok,
+    true,
+  );
+  assert.equal(
+    validateGatewayWebhookAmount(
+      'nowpayments',
+      { price_amount: 5.0, pay_amount: 25.0, actually_paid: 25.0 },
+      2500,
+    ).ok,
+    false,
+  );
+  assert.equal(
+    validateGatewayWebhookAmount(
+      'nowpayments',
+      { price_amount: 25.0, pay_amount: 1.0, actually_paid: 0.5 },
+      2500,
+    ).ok,
+    false,
+  );
+  assert.equal(
+    validateGatewayWebhookAmount('cryptomus', { amount: '25.00', currency: 'USD' }, 2500).ok,
+    true,
+  );
+  assert.equal(
+    validateGatewayWebhookAmount('cryptomus', { amount: '12.00', currency: 'USD' }, 2500).ok,
+    false,
+  );
+  assert.equal(
+    validateGatewayWebhookAmount('cryptomus', { amount: '25.00', currency: 'USD', payment_amount_usd: '10.00' }, 2500).ok,
+    false,
+  );
+  assert.equal(validateGatewayWebhookAmount('cryptomus', { status: 'paid' }, 2500).ok, false);
+});
 

@@ -25,6 +25,7 @@ import {
   getSkuById,
 } from '../engine/storeEngine';
 import {
+  isInsufficientCreditsError,
   loadByokConfig,
   runMerchandisingAuditWithAi,
 } from '../engine/aiProviderClient';
@@ -57,6 +58,7 @@ export const AiAuditModal: React.FC<AiAuditModalProps> = ({
 }) => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [isCreditError, setIsCreditError] = useState(false);
   const [result, setResult] = useState<AiMerchandisingAuditResult | null>(null);
   const [appliedIds, setAppliedIds] = useState<Record<string, boolean>>({});
   const activeConfig = byokConfig ?? loadByokConfig();
@@ -64,6 +66,7 @@ export const AiAuditModal: React.FC<AiAuditModalProps> = ({
   const runAudit = async () => {
     setLoading(true);
     setError(null);
+    setIsCreditError(false);
     try {
       const cardIds = doc.nodes['page-grid']?.childrenIds ?? [];
       const cardsPayload = cardIds.map((cid) => {
@@ -117,6 +120,7 @@ export const AiAuditModal: React.FC<AiAuditModalProps> = ({
       setResult(audit.result);
       setAppliedIds({});
     } catch (err: unknown) {
+      setIsCreditError(isInsufficientCreditsError(err));
       setError(err instanceof Error ? err.message : 'Unable to complete AI audit.');
     } finally {
       setLoading(false);
@@ -214,13 +218,32 @@ export const AiAuditModal: React.FC<AiAuditModalProps> = ({
                 </span>
               </div>
               <p className="text-[11px] text-rose-200/80 leading-relaxed">{error}</p>
-              <button
-                type="button"
-                onClick={runAudit}
-                className="px-3 py-1 rounded bg-rose-600/30 hover:bg-rose-600/40 text-white text-[11px] font-medium"
-              >
-                {locale === 'ru' ? 'Повторить' : 'Retry Audit'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {isCreditError && (
+                  <a
+                    href="/vendor?tab=payouts"
+                    className="px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold"
+                  >
+                    {locale === 'ru' ? 'Пополнить кредиты' : 'Top Up Credits'}
+                  </a>
+                )}
+                {isCreditError && onOpenAiSettings && (
+                  <button
+                    type="button"
+                    onClick={onOpenAiSettings}
+                    className="px-3 py-1 rounded bg-white/10 hover:bg-white/20 text-white text-[11px] font-medium"
+                  >
+                    {locale === 'ru' ? 'Указать BYOK-ключ' : 'Set BYOK Key'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={runAudit}
+                  className="px-3 py-1 rounded bg-rose-600/30 hover:bg-rose-600/40 text-white text-[11px] font-medium"
+                >
+                  {locale === 'ru' ? 'Повторить' : 'Retry Audit'}
+                </button>
+              </div>
             </div>
           )}
 

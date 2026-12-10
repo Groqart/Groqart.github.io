@@ -185,15 +185,17 @@ export const StorefrontRenderer: React.FC<StorefrontRendererProps> = ({
             </div>
           )}
 
-          <div className="mt-auto pt-3 mt-3 border-t border-slate-200/60 dark:border-slate-800/80 flex items-center justify-between gap-2">
-            <div className="text-lg font-extrabold tabular-nums">${displayPrice}</div>
+          <div className="mt-auto pt-3 border-t border-slate-200/60 dark:border-slate-800/80 flex items-center justify-between gap-2 min-w-0">
+            <div className="shrink-0 text-base sm:text-lg font-extrabold tabular-nums leading-none">
+              ${displayPrice}
+            </div>
 
-            <div className="flex items-center gap-1 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-1 shrink-0">
               <button
                 type="button"
                 onClick={() => onQuickBuy(prod, activeTier)}
                 style={{ backgroundColor: accent }}
-                className="flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-bold text-white hover:opacity-90 transition cursor-pointer whitespace-nowrap"
+                className="flex h-9 items-center gap-1.5 rounded-xl px-2.5 sm:px-3 text-xs font-bold text-white hover:opacity-90 transition cursor-pointer whitespace-nowrap"
               >
                 <ShoppingBag className="h-3.5 w-3.5" />
                 <span>Buy</span>
@@ -202,7 +204,7 @@ export const StorefrontRenderer: React.FC<StorefrontRendererProps> = ({
                 type="button"
                 onClick={() => onViewProduct(prod)}
                 aria-label={`Details for ${prod.title}`}
-                className="flex h-9 items-center gap-1 rounded-xl border border-slate-300/70 dark:border-slate-700 px-2.5 text-xs font-medium hover:opacity-80 transition cursor-pointer"
+                className="flex h-9 items-center gap-1 rounded-xl border border-slate-300/70 dark:border-slate-700 px-2 sm:px-2.5 text-xs font-medium hover:opacity-80 transition cursor-pointer whitespace-nowrap"
               >
                 <Eye className="h-3.5 w-3.5" />
                 <span>Details</span>
@@ -212,7 +214,7 @@ export const StorefrontRenderer: React.FC<StorefrontRendererProps> = ({
                   type="button"
                   onClick={() => handleCopy(prod)}
                   aria-label={`Share link to ${prod.title}`}
-                  className="flex h-9 w-8 items-center justify-center rounded-xl border border-slate-300/70 dark:border-slate-700 hover:opacity-80 cursor-pointer"
+                  className="hidden sm:flex h-9 w-8 items-center justify-center rounded-xl border border-slate-300/70 dark:border-slate-700 hover:opacity-80 cursor-pointer"
                 >
                   {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Forward className="h-3.5 w-3.5" />}
                 </button>
@@ -222,7 +224,7 @@ export const StorefrontRenderer: React.FC<StorefrontRendererProps> = ({
                   type="button"
                   onClick={() => onToggleSave(prod)}
                   aria-label={isSaved ? `Unsave ${prod.title}` : `Save ${prod.title}`}
-                  className="flex h-9 w-8 items-center justify-center rounded-xl border border-slate-300/70 dark:border-slate-700 hover:opacity-80 cursor-pointer"
+                  className="hidden sm:flex h-9 w-8 items-center justify-center rounded-xl border border-slate-300/70 dark:border-slate-700 hover:opacity-80 cursor-pointer"
                 >
                   <Bookmark className={`h-3.5 w-3.5 ${isSaved ? 'fill-current' : ''}`} />
                 </button>

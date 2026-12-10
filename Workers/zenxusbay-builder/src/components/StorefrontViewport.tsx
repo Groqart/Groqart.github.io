@@ -152,6 +152,7 @@ export const StorefrontViewport: React.FC<StorefrontViewportProps> = ({
   abSnapshotBId,
   activePage,
   pdpSkuId,
+  complexity,
   locale,
   hoveredTokenType,
   canvasMode,
@@ -1529,8 +1530,8 @@ export const StorefrontViewport: React.FC<StorefrontViewportProps> = ({
                         section={ffConfig}
                         catalog={catalog}
                         locale={locale}
-                        isSelected={!isPreview && selectedId === sectionId}
-                        isPreview={isPreview}
+                        isSelected={!isPreview && complexity !== 'lite' && selectedId === sectionId}
+                        isPreview={isPreview || complexity === 'lite'}
                         showGuides={showGuides}
                         selectedElementId={selectedId === sectionId ? selectedFreeformElementId : null}
                         onSelectSection={() => {

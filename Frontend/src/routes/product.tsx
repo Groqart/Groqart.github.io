@@ -20,6 +20,7 @@ import {
   Zap,
   Loader2,
   ExternalLink,
+  Forward,
   GitBranch,
 } from 'lucide-react';
 import { useMarketplace } from '../context/MarketplaceContext';
@@ -72,6 +73,7 @@ export default function ProductRoute() {
   const [selectedCrypto, setSelectedCrypto] = useState<CryptoCurrency>('USDT');
   const [selectedTierId, setSelectedTierId] = useState<string>('');
   const [copiedSnippet, setCopiedSnippet] = useState(false);
+  const [shareCopied, setShareCopied] = useState(false);
   const [showReportModal, setShowReportModal] = useState(false);
   const [storeGatewayInfo, setStoreGatewayInfo] = useState<{
     storeName: string;
@@ -572,14 +574,40 @@ export default function ProductRoute() {
                 <span>Buy Instantly with {selectedCrypto}</span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => addToCart(product)}
-                className="w-full flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-slate-50 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 hover:text-slate-950 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:border-slate-600 dark:hover:text-white transition cursor-pointer"
-              >
-                <Bookmark className="h-3.5 w-3.5" />
-                <span>Save for Later</span>
-              </button>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => addToCart(product)}
+                  className="flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-slate-50 py-2.5 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-100 hover:text-slate-950 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:border-slate-600 dark:hover:text-white transition cursor-pointer"
+                >
+                  <Bookmark className="h-3.5 w-3.5" />
+                  <span>Save for Later</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const url = typeof window !== 'undefined' ? window.location.href : '';
+                    try {
+                      if (url && navigator.clipboard?.writeText) {
+                        await navigator.clipboard.writeText(url);
+                      }
+                    } catch {
+                      // ignore clipboard permission fallback
+                    }
+                    setShareCopied(true);
+                    setTimeout(() => setShareCopied(false), 1800);
+                  }}
+                  aria-label={`Share link to ${product.title}`}
+                  className={`flex items-center justify-center gap-2 rounded-xl border py-2.5 px-3 text-xs font-semibold transition cursor-pointer ${
+                    shareCopied
+                      ? 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                      : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 hover:text-slate-950 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:border-slate-600 dark:hover:text-white'
+                  }`}
+                >
+                  {shareCopied ? <Check className="h-3.5 w-3.5" /> : <Forward className="h-3.5 w-3.5" />}
+                  <span>{shareCopied ? 'Link Copied' : 'Share Link'}</span>
+                </button>
+              </div>
             </div>
 
             {/* Trust & Delivery Specs */}

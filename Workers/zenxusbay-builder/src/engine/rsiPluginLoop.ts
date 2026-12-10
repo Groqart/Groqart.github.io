@@ -948,7 +948,7 @@ export async function runRsiPluginGeneration(params: {
     maxHealingIterations = 3,
     mode = 'fast',
     referenceImage,
-    aiCaller = (req, cfg) => callUnifiedAi(req, cfg, { allowServerFallback: true }),
+    aiCaller = (req, cfg) => callUnifiedAi(req, cfg),
     onStep,
   } = params;
 
@@ -1521,7 +1521,7 @@ export async function runRsiAutoOptimizeLoop(params: {
     catalog,
     rsiMemory,
     byokConfig,
-    aiCaller = (req, cfg) => callUnifiedAi(req, cfg, { allowServerFallback: true }),
+    aiCaller = (req, cfg) => callUnifiedAi(req, cfg),
   } = params;
 
   const baselineAtc = computeEstimatedStorefrontAtc(doc, catalog);

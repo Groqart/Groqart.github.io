@@ -28,6 +28,8 @@ import {
   resolvePaymentRouting,
   resolveSitemapOrigin,
   utf8ToBase64,
+  validateGatewayWebhookAmount,
+  validateSafeAiBaseUrl,
   verifyDomainDnsRecords,
   verifyStoreGatewayWebhookSignature,
 } from './lib/productionGuards.mjs';
@@ -1524,6 +1526,7 @@ function mapProductRow(p, changelogEntries = [], includePrivate = false) {
     previewMediaUrl: p.preview_media_url || previewImages[0] || undefined,
     previewImages,
     storeId: p.store_id || undefined,
+    storeSlug: p.store_slug || undefined,
     tags,
     features,
     changelog: changelogEntries,
@@ -1566,6 +1569,7 @@ async function handleGetProducts(env, cors) {
             p.tags_json, p.features_json, p.banner_gradient, p.preview_images_json,
             p.code_snippet_json, p.status, p.created_at,
             s.display_name AS seller_display_name, s.is_trusted AS seller_is_trusted,
+            st.slug AS store_slug,
             (SELECT COUNT(*) FROM transactions t WHERE t.product_id = p.id AND t.status = 'finished') AS sales_count,
             (SELECT COUNT(*) FROM reviews r WHERE r.product_id = p.id) AS reviews_count,
             (SELECT COALESCE(AVG(r.rating), 0) FROM reviews r WHERE r.product_id = p.id) AS avg_rating
@@ -1586,11 +1590,13 @@ async function handleGetProducts(env, cors) {
 async function handleGetProductById(idOrSlug, request, env, cors) {
   const p = await env.DB.prepare(
     `SELECT p.*, s.display_name AS seller_display_name, s.is_trusted AS seller_is_trusted,
+            st.slug AS store_slug,
             (SELECT COUNT(*) FROM transactions t WHERE t.product_id = p.id AND t.status = 'finished') AS sales_count,
             (SELECT COUNT(*) FROM reviews r WHERE r.product_id = p.id) AS reviews_count,
             (SELECT COALESCE(AVG(r.rating), 0) FROM reviews r WHERE r.product_id = p.id) AS avg_rating
      FROM products p
      LEFT JOIN sellers s ON p.seller_id = s.id
+     LEFT JOIN stores st ON (st.id = p.store_id OR (p.store_id IS NULL AND st.owner_id = p.seller_id))
      WHERE p.id = ? OR p.slug = ?`
   )
     .bind(idOrSlug, idOrSlug)
@@ -2053,10 +2059,17 @@ async function handleDeleteProduct(id, request, env, cors) {
     .run();
 
   if (existing.b2_file_key && String(existing.b2_file_key).startsWith(`products/${auth.seller.id}/`)) {
-    try {
-      await deleteB2Object(existing.b2_file_key, env);
-    } catch (b2Err) {
-      console.error('B2 delete cleanup error (non-fatal):', b2Err);
+    const refRow = await env.DB.prepare(
+      'SELECT COUNT(*) AS cnt FROM products WHERE b2_file_key = ? AND id != ?'
+    )
+      .bind(existing.b2_file_key, existing.id)
+      .first();
+    if (Number(refRow?.cnt || 0) === 0) {
+      try {
+        await deleteB2Object(existing.b2_file_key, env);
+      } catch (b2Err) {
+        console.error('B2 delete cleanup error (non-fatal):', b2Err);
+      }
     }
   }
 
@@ -3026,11 +3039,13 @@ async function handleVendorProducts(request, env, cors) {
 
   const { results } = await env.DB.prepare(
     `SELECT p.*, s.display_name AS seller_display_name, s.is_trusted AS seller_is_trusted,
+            st.slug AS store_slug,
             (SELECT COUNT(*) FROM transactions t WHERE t.product_id = p.id AND t.status = 'finished') AS sales_count,
             (SELECT COUNT(*) FROM reviews r WHERE r.product_id = p.id) AS reviews_count,
             (SELECT COALESCE(AVG(r.rating), 0) FROM reviews r WHERE r.product_id = p.id) AS avg_rating
      FROM products p
      LEFT JOIN sellers s ON p.seller_id = s.id
+     LEFT JOIN stores st ON (st.id = p.store_id OR (p.store_id IS NULL AND st.owner_id = p.seller_id))
      WHERE p.seller_id = ? AND p.status != 'archived'
      ORDER BY p.created_at DESC`
   )
@@ -5364,25 +5379,57 @@ async function consumeCreditsFifoD1(
     return { chargedCents: 0, remainingCreditsCents: Number(sellerRow?.credits_cents || 0) };
   }
 
-  const { results: batches } = await env.DB.prepare(
-    'SELECT id, remaining_cents FROM credit_batches WHERE seller_id = ? AND remaining_cents > 0 AND expires_at > ? ORDER BY expires_at ASC, created_at ASC'
-  )
-    .bind(sellerId, nowIso)
-    .all();
-
   let remainingToDeduct = target;
   let chargedCents = 0;
 
-  for (const batch of batches || []) {
-    if (remainingToDeduct <= 0) break;
-    const avail = Number(batch.remaining_cents || 0);
-    if (avail <= 0) continue;
-    const take = Math.min(avail, remainingToDeduct);
-    await env.DB.prepare('UPDATE credit_batches SET remaining_cents = remaining_cents - ? WHERE id = ?')
-      .bind(take, batch.id)
-      .run();
-    remainingToDeduct -= take;
-    chargedCents += take;
+  for (let pass = 0; pass < 5 && remainingToDeduct > 0; pass++) {
+    const { results: batches } = await env.DB.prepare(
+      'SELECT id, remaining_cents FROM credit_batches WHERE seller_id = ? AND remaining_cents > 0 AND expires_at > ? ORDER BY expires_at ASC, created_at ASC'
+    )
+      .bind(sellerId, nowIso)
+      .all();
+
+    if (!batches || batches.length === 0) break;
+
+    let madeProgress = false;
+    for (const batch of batches) {
+      if (remainingToDeduct <= 0) break;
+      let avail = Number(batch.remaining_cents || 0);
+      if (avail <= 0) continue;
+
+      let take = Math.min(avail, remainingToDeduct);
+      let upd = await env.DB.prepare(
+        'UPDATE credit_batches SET remaining_cents = remaining_cents - ? WHERE id = ? AND remaining_cents >= ? AND expires_at > ?'
+      )
+        .bind(take, batch.id, take, nowIso)
+        .run();
+
+      if (Number(upd?.meta?.changes || 0) === 0) {
+        // Re-read current batch balance if a concurrent deduction reduced it
+        const refreshed = await env.DB.prepare(
+          'SELECT remaining_cents FROM credit_batches WHERE id = ? AND remaining_cents > 0 AND expires_at > ?'
+        )
+          .bind(batch.id, nowIso)
+          .first();
+        avail = Number(refreshed?.remaining_cents || 0);
+        if (avail > 0) {
+          take = Math.min(avail, remainingToDeduct);
+          upd = await env.DB.prepare(
+            'UPDATE credit_batches SET remaining_cents = remaining_cents - ? WHERE id = ? AND remaining_cents >= ? AND expires_at > ?'
+          )
+            .bind(take, batch.id, take, nowIso)
+            .run();
+        }
+      }
+
+      if (Number(upd?.meta?.changes || 0) === 1) {
+        remainingToDeduct -= take;
+        chargedCents += take;
+        madeProgress = true;
+      }
+    }
+
+    if (!madeProgress) break;
   }
 
   if (chargedCents > 0) {
@@ -5883,7 +5930,17 @@ async function handleStoreGatewayWebhook(gatewayRaw, storeSlugRaw, request, env,
   const gateway = String(gatewayRaw || '').trim().toLowerCase();
   const slug = String(storeSlugRaw || '').trim().toLowerCase();
 
-  if (gateway !== 'nowpayments' && gateway !== 'cryptomus' && gateway !== 'walletconnect') {
+  if (gateway === 'walletconnect') {
+    return jsonResponse(
+      {
+        error:
+          'WalletConnect direct webhooks are disabled until on-chain tx_hash verification is implemented.',
+      },
+      400,
+      cors
+    );
+  }
+  if (gateway !== 'nowpayments' && gateway !== 'cryptomus') {
     return jsonResponse({ error: 'Unsupported payment gateway' }, 400, cors);
   }
 
@@ -5979,6 +6036,13 @@ async function handleStoreGatewayWebhook(gatewayRaw, storeSlugRaw, request, env,
       ? 'failed'
       : 'confirming';
 
+  if (mappedStatus === 'finished' && tx.status !== 'finished') {
+    const amountCheck = validateGatewayWebhookAmount(gateway, parsedBody, tx.total_cents);
+    if (!amountCheck.ok) {
+      return jsonResponse({ error: amountCheck.error }, 400, cors);
+    }
+  }
+
   const result = await settleOrderTransactionD1(
     env,
     tx,
@@ -6050,10 +6114,14 @@ async function handleBuilderAiComplete(request, env, cors) {
     const requestedModel = String(body?.model || 'gemini-2.5-flash').trim();
 
     if (provider === 'openai' || provider === 'openrouter') {
-      const endpoint =
-        provider === 'openrouter'
-          ? 'https://openrouter.ai/api/v1/chat/completions'
-          : `${String(body?.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '')}/chat/completions`;
+      let endpoint = 'https://openrouter.ai/api/v1/chat/completions';
+      if (provider === 'openai') {
+        const safeBase = validateSafeAiBaseUrl(body?.baseUrl, 'https://api.openai.com/v1');
+        if (!safeBase.ok) {
+          return jsonResponse({ error: safeBase.error }, 400, cors);
+        }
+        endpoint = `${safeBase.url}/chat/completions`;
+      }
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: {

@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { Link } from 'react-router';
 import {
   Star,
   Download,
@@ -118,23 +119,49 @@ export const ProductCard: React.FC<ProductCardProps> = ({
 
         {/* Creator + Rating row */}
         <div className="mt-auto pt-4 flex items-center justify-between gap-2 text-xs">
-          <div className="flex items-center gap-2 min-w-0">
-            <div
-              aria-hidden="true"
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-slate-100 border border-slate-200 text-[10px] font-bold text-slate-700 dark:bg-slate-800 dark:border-slate-700 dark:text-cyan-300"
+          {product.storeSlug ? (
+            <Link
+              to={`/@${product.storeSlug}`}
+              onClick={(e) => e.stopPropagation()}
+              aria-label={`Open ${product.vendorName} storefront`}
+              title={`Open @${product.storeSlug} storefront`}
+              className="group/creator flex items-center gap-2 min-w-0 rounded-lg py-0.5 pr-1 hover:text-cyan-700 dark:hover:text-cyan-300 transition-colors focus-visible:outline-2 focus-visible:outline-cyan-500"
             >
-              {getCreatorInitials(product.vendorName)}
+              <span
+                aria-hidden="true"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-slate-100 border border-slate-200 text-[10px] font-bold text-slate-700 group-hover/creator:border-cyan-500 group-hover/creator:text-cyan-700 dark:bg-slate-800 dark:border-slate-700 dark:text-cyan-300 dark:group-hover/creator:border-cyan-400 transition-colors"
+              >
+                {getCreatorInitials(product.vendorName)}
+              </span>
+              <span className="truncate font-medium text-slate-700 group-hover/creator:text-cyan-700 dark:text-slate-300 dark:group-hover/creator:text-cyan-300 transition-colors">
+                {product.vendorName}
+              </span>
+              {product.isTrustedVendor && (
+                <BadgeCheck
+                  className="h-3.5 w-3.5 shrink-0 text-cyan-600 dark:text-cyan-400"
+                  aria-label="Verified creator"
+                />
+              )}
+            </Link>
+          ) : (
+            <div className="flex items-center gap-2 min-w-0">
+              <div
+                aria-hidden="true"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-slate-100 border border-slate-200 text-[10px] font-bold text-slate-700 dark:bg-slate-800 dark:border-slate-700 dark:text-cyan-300"
+              >
+                {getCreatorInitials(product.vendorName)}
+              </div>
+              <span className="truncate font-medium text-slate-700 dark:text-slate-300">
+                {product.vendorName}
+              </span>
+              {product.isTrustedVendor && (
+                <BadgeCheck
+                  className="h-3.5 w-3.5 shrink-0 text-cyan-600 dark:text-cyan-400"
+                  aria-label="Verified creator"
+                />
+              )}
             </div>
-            <span className="truncate font-medium text-slate-700 dark:text-slate-300">
-              {product.vendorName}
-            </span>
-            {product.isTrustedVendor && (
-              <BadgeCheck
-                className="h-3.5 w-3.5 shrink-0 text-cyan-600 dark:text-cyan-400"
-                aria-label="Verified creator"
-              />
-            )}
-          </div>
+          )}
 
           <div className="flex items-center gap-1.5 shrink-0 tabular-nums text-slate-600 dark:text-slate-400">
             {product.reviewsCount > 0 ? (
@@ -158,12 +185,12 @@ export const ProductCard: React.FC<ProductCardProps> = ({
         </div>
 
         {/* Price & Action Row */}
-        <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
-          <div className="shrink-0 text-lg font-bold text-slate-950 dark:text-white tabular-nums leading-none">
+        <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 min-w-0">
+          <div className="shrink-0 text-base sm:text-lg font-bold text-slate-950 dark:text-white tabular-nums leading-none">
             ${product.priceUSD}
           </div>
 
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-1 shrink-0">
             <button
               type="button"
               onClick={() => onQuickBuy(product)}
@@ -171,7 +198,8 @@ export const ProductCard: React.FC<ProductCardProps> = ({
               className="flex h-9 items-center justify-center gap-1.5 rounded-xl bg-[#0EA5E9] px-2.5 text-xs font-semibold text-white hover:bg-[#0284C7] transition cursor-pointer whitespace-nowrap"
             >
               <ShoppingBag className="h-3.5 w-3.5" />
-              <span>Buy Now</span>
+              <span className="sm:hidden">Buy</span>
+              <span className="hidden sm:inline">Buy Now</span>
             </button>
             <button
               type="button"
@@ -188,7 +216,7 @@ export const ProductCard: React.FC<ProductCardProps> = ({
                 onClick={handleShare}
                 aria-label={`Share link to ${product.title}`}
                 title="Share product link"
-                className={`flex h-9 w-8 items-center justify-center rounded-xl border transition cursor-pointer ${
+                className={`hidden sm:flex h-9 w-8 items-center justify-center rounded-xl border transition cursor-pointer ${
                   linkCopied
                     ? 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
                     : 'border-slate-200 bg-white text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-400 dark:hover:text-white'
@@ -204,7 +232,7 @@ export const ProductCard: React.FC<ProductCardProps> = ({
                 aria-label={isSaved ? `Remove ${product.title} from saved` : `Save ${product.title}`}
                 aria-pressed={isSaved}
                 title={isSaved ? 'Saved' : 'Save item'}
-                className={`flex h-9 w-8 items-center justify-center rounded-xl border transition cursor-pointer ${
+                className={`hidden sm:flex h-9 w-8 items-center justify-center rounded-xl border transition cursor-pointer ${
                   isSaved
                     ? 'border-cyan-500 bg-cyan-50 text-cyan-700 dark:bg-cyan-950/60 dark:text-cyan-300'
                     : 'border-slate-200 bg-white text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-400 dark:hover:text-white'

@@ -669,17 +669,157 @@ export async function verifyStoreGatewayWebhookSignature(
   return timingSafeHexEqual(sig, sha512);
 }
 
+const PRIVATE_OR_LOCAL_AI_IPV4_RE =
+  /^(127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/;
+
+function isPrivateOrLocalAiHostname(hostnameRaw) {
+  const host = String(hostnameRaw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === 'metadata.google.internal' ||
+    host === '0.0.0.0' ||
+    host === '::' ||
+    host === '::1' ||
+    host.startsWith('fe80:') ||
+    host.startsWith('fc') ||
+    host.startsWith('fd') ||
+    host.startsWith('::ffff:')
+  ) {
+    return true;
+  }
+  return PRIVATE_OR_LOCAL_AI_IPV4_RE.test(host);
+}
+
+export function validateSafeAiBaseUrl(rawUrl, fallback = 'https://api.openai.com/v1') {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) {
+    return { ok: true, url: fallback };
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'Invalid AI baseUrl format.' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, error: 'AI baseUrl must use HTTPS.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'Credentials are not permitted in AI baseUrl.' };
+  }
+  if (isPrivateOrLocalAiHostname(parsed.hostname)) {
+    return {
+      ok: false,
+      error: 'Private, loopback, or metadata hosts are blocked for AI baseUrl.',
+    };
+  }
+  const normalizedPath = parsed.pathname.replace(/\/+$/, '');
+  return {
+    ok: true,
+    url: `${parsed.origin}${normalizedPath}`,
+  };
+}
+
+export function validateGatewayWebhookAmount(gatewayRaw, parsedBody, expectedTotalCents) {
+  const gateway = String(gatewayRaw || '').trim().toLowerCase();
+  const expectedUsd = Number((Math.max(0, Number(expectedTotalCents || 0)) / 100).toFixed(2));
+  if (!Number.isFinite(expectedUsd) || expectedUsd <= 0) {
+    return { ok: false, error: 'Invalid order total amount' };
+  }
+  const body = parsedBody && typeof parsedBody === 'object' ? parsedBody : {};
+
+  if (gateway === 'nowpayments') {
+    const paidPriceAmount = Number(body.price_amount);
+    if (!Number.isFinite(paidPriceAmount) || paidPriceAmount <= 0) {
+      return { ok: false, error: 'Missing price_amount in NOWPayments webhook' };
+    }
+    if (Math.abs(paidPriceAmount - expectedUsd) > 0.05) {
+      return { ok: false, error: 'Price amount mismatch' };
+    }
+    const payAmount = Number(body.pay_amount || 0);
+    const actuallyPaid = Number(body.actually_paid || 0);
+    if (Number.isFinite(payAmount) && payAmount > 0 && (!Number.isFinite(actuallyPaid) || actuallyPaid < payAmount * 0.98)) {
+      return { ok: false, error: 'Underpaid transaction' };
+    }
+    return { ok: true };
+  }
+
+  if (gateway === 'cryptomus') {
+    const currency = String(body.currency || '').trim().toUpperCase();
+    const hasAmount = body.amount !== undefined && body.amount !== null && String(body.amount).trim() !== '';
+    const amountVal = hasAmount ? Number(body.amount) : NaN;
+    const hasUsdPaid =
+      body.payment_amount_usd !== undefined &&
+      body.payment_amount_usd !== null &&
+      String(body.payment_amount_usd).trim() !== '';
+    const usdPaidVal = hasUsdPaid ? Number(body.payment_amount_usd) : NaN;
+
+    let verifiedUsd = false;
+    if (currency === 'USD') {
+      if (!Number.isFinite(amountVal) || amountVal <= 0) {
+        return { ok: false, error: 'Missing USD amount in Cryptomus webhook' };
+      }
+      if (Math.abs(amountVal - expectedUsd) > 0.05) {
+        return { ok: false, error: 'Price amount mismatch' };
+      }
+      verifiedUsd = true;
+    }
+
+    if (hasUsdPaid) {
+      if (!Number.isFinite(usdPaidVal) || usdPaidVal <= 0) {
+        return { ok: false, error: 'Invalid payment_amount_usd in Cryptomus webhook' };
+      }
+      if (usdPaidVal < expectedUsd - 0.05 && usdPaidVal < expectedUsd * 0.98) {
+        return { ok: false, error: 'Underpaid transaction' };
+      }
+      if (!verifiedUsd && Math.abs(usdPaidVal - expectedUsd) > 0.05) {
+        return { ok: false, error: 'Price amount mismatch' };
+      }
+      verifiedUsd = true;
+    }
+
+    if (!verifiedUsd) {
+      return { ok: false, error: 'Missing verifiable USD amount in Cryptomus webhook' };
+    }
+
+    const payerAmount = Number(body.payer_amount || 0);
+    const paymentAmount = Number(body.payment_amount || 0);
+    if (
+      Number.isFinite(payerAmount) &&
+      payerAmount > 0 &&
+      Number.isFinite(paymentAmount) &&
+      paymentAmount > 0 &&
+      paymentAmount < payerAmount * 0.98
+    ) {
+      return { ok: false, error: 'Underpaid transaction' };
+    }
+
+    return { ok: true };
+  }
+
+  return { ok: false, error: 'Unsupported gateway for webhook amount validation' };
+}
+
 export function resolvePaymentRouting(seller, storeRow, decryptedApiKey, nowMs = Date.now()) {
   const gateway =
     storeRow?.gateway === 'cryptomus' || storeRow?.gateway === 'walletconnect'
       ? storeRow.gateway
       : 'nowpayments';
   const hasKey = Boolean(decryptedApiKey && String(decryptedApiKey).trim().length > 0);
-  const direct = Boolean(seller && isSellerProActive(seller, nowMs) && storeRow && hasKey);
+  const supportsMerchantDirect = gateway === 'nowpayments' || gateway === 'cryptomus';
+  const direct = Boolean(
+    seller && isSellerProActive(seller, nowMs) && storeRow && hasKey && supportsMerchantDirect,
+  );
   return {
     paymentMode: direct ? 'merchant_direct' : 'platform_escrow',
     platformFeePct: direct ? 0 : 5,
     gateway,
   };
 }
-

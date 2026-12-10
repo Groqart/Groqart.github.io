@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   ChevronDown,
   ChevronRight,
   CreditCard,
@@ -51,6 +53,7 @@ interface HierarchyPanelProps {
   onToggleLock: (nodeId: string) => void;
   onAddQuickCard: () => void;
   onReorderSection: (sourceSectionId: string, targetSectionId: string) => void;
+  onMoveSection?: (sectionId: string, direction: 'up' | 'down') => void;
 }
 
 export const HierarchyPanel: React.FC<HierarchyPanelProps> = ({
@@ -67,6 +70,7 @@ export const HierarchyPanel: React.FC<HierarchyPanelProps> = ({
   onToggleLock,
   onAddQuickCard,
   onReorderSection,
+  onMoveSection,
 }) => {
   const [query, setQuery] = useState('');
   const [creatingPage, setCreatingPage] = useState(false);
@@ -141,7 +145,13 @@ export const HierarchyPanel: React.FC<HierarchyPanelProps> = ({
     });
   };
 
-  const renderNodeRow = (node: StoreNode, depth: number, isPageSection = false) => {
+  const renderNodeRow = (
+    node: StoreNode,
+    depth: number,
+    isPageSection = false,
+    sectionIndex = -1,
+    totalSections = 0,
+  ) => {
     if (!matchesQuery(node)) return null;
     const hasChildren = node.childrenIds.length > 0;
     const isExpanded = query.trim().length > 0 || !!expanded[node.id];
@@ -234,13 +244,35 @@ export const HierarchyPanel: React.FC<HierarchyPanelProps> = ({
             </span>
           </button>
 
-          <div
-            className={`flex items-center gap-0.5 shrink-0 transition-opacity ${
-              !node.visible || node.locked
-                ? 'opacity-100'
-                : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
-            }`}
-          >
+          <div className="flex items-center gap-0.5 shrink-0">
+            {isPageSection && onMoveSection && (
+              <>
+                <button
+                  type="button"
+                  disabled={sectionIndex <= 0}
+                  aria-label={locale === 'ru' ? `Выше ${node.name}` : `Move ${node.name} up`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onMoveSection(node.id, 'up');
+                  }}
+                  className="p-1 rounded hover:bg-white/10 text-zinc-400 hover:text-zinc-100 disabled:opacity-25"
+                >
+                  <ArrowUp className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  disabled={sectionIndex < 0 || sectionIndex >= totalSections - 1}
+                  aria-label={locale === 'ru' ? `Ниже ${node.name}` : `Move ${node.name} down`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onMoveSection(node.id, 'down');
+                  }}
+                  className="p-1 rounded hover:bg-white/10 text-zinc-400 hover:text-zinc-100 disabled:opacity-25"
+                >
+                  <ArrowDown className="w-3 h-3" />
+                </button>
+              </>
+            )}
             <button
               type="button"
               aria-label={node.visible ? `Hide ${node.name}` : `Show ${node.name}`}
@@ -356,9 +388,9 @@ export const HierarchyPanel: React.FC<HierarchyPanelProps> = ({
             )}
           </div>
           <div className="space-y-0.5">
-            {activeSectionOrder.map((pid) => {
+            {activeSectionOrder.map((pid, idx) => {
               const node = doc.nodes[pid];
-              return node ? renderNodeRow(node, 0, true) : null;
+              return node ? renderNodeRow(node, 0, true, idx, activeSectionOrder.length) : null;
             })}
           </div>
         </div>
@@ -448,7 +480,7 @@ export const HierarchyPanel: React.FC<HierarchyPanelProps> = ({
                     type="button"
                     aria-label={tr(locale, 'deletePageBtn')}
                     onClick={() => onDeletePage(pg.id)}
-                    className="p-0.5 rounded text-zinc-500 hover:text-rose-400 opacity-0 group-hover:opacity-100"
+                    className="p-1 rounded text-zinc-400 hover:text-rose-400"
                   >
                     <Trash2 className="w-3 h-3" />
                   </button>

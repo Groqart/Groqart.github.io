@@ -11,5 +11,5 @@ Allow: /
 User-agent: Google-Extended
 Allow: /
 
-# Укажите адрес вашей карты сайта (замените домен на ваш реальный)
-Sitemap: https://nexusbyte.de5.net/sitemap.xml
+# Dynamic domain-aware sitemap served by backend/Vite plugin
+Sitemap: /api/sitemap.xml

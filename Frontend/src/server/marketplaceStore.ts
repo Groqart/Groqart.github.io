@@ -14,6 +14,7 @@ import type {
   ProductCategory,
   ProductLicenseTier,
   ProductStatus,
+  PublicStoreSummary,
   ReportRecord,
   ReviewRecord,
   SellerPlan,
@@ -579,6 +580,21 @@ export function syncSellerCreditBatches(
   return expiredTotal;
 }
 
+export function getNextCreditExpiryAtInStore(
+  store: StoreState,
+  sellerId: string,
+  nowMs = Date.now()
+): string | null {
+  const active = store.creditBatches
+    .filter((b) => {
+      if (b.sellerId !== sellerId || b.remainingCents <= 0) return false;
+      const expMs = Date.parse(b.expiresAt);
+      return Number.isFinite(expMs) && expMs > nowMs;
+    })
+    .sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
+  return active[0]?.expiresAt || null;
+}
+
 export function grantCreditsBatchInStore(
   store: StoreState,
   sellerId: string,
@@ -884,6 +900,7 @@ export function formatSellerProfile(s: SellerInternal, store?: StoreState): Sell
   const storageUsedBytes = store ? getSellerStorageUsageBytes(store, s.id) : undefined;
   const storageQuotaBytes = getSellerStorageQuotaBytes(s);
   const creditsCents = s.creditsCents || 0;
+  const nextCreditExpiryAt = store ? getNextCreditExpiryAtInStore(store, s.id) : null;
   return {
     id: s.id,
     displayName: s.displayName,
@@ -897,6 +914,7 @@ export function formatSellerProfile(s: SellerInternal, store?: StoreState): Sell
     inGracePeriod,
     creditsCents,
     creditsUSD: centsToUsd(creditsCents),
+    nextCreditExpiryAt,
     extraStorageGb: s.extraStorageGb || 0,
     storageUsedBytes,
     storageQuotaBytes,
@@ -1298,6 +1316,32 @@ export function getStoreBySlugOrHostInStore(
       products,
     },
   };
+}
+
+export function listPublicStoresInStore(store: StoreState): PublicStoreSummary[] {
+  runPlanLifecycleSweep(store);
+  const list: PublicStoreSummary[] = [];
+  for (const s of store.stores.values()) {
+    if (!s.isPublicInFeed) continue;
+    const seller = store.sellers.get(s.ownerId);
+    const productCount = store.products.filter(
+      (p) =>
+        (p.storeId === s.id || p.vendorId === s.ownerId) &&
+        (p.status || 'published') === 'published'
+    ).length;
+    if (productCount === 0 && s.slug === 'admin') continue;
+    list.push({
+      id: s.id,
+      name: s.name,
+      slug: s.slug,
+      accentColor: s.themeConfig?.accentColor || '#0EA5E9',
+      heroTitle: s.themeConfig?.heroTitle || s.name,
+      heroSubtitle: s.themeConfig?.heroSubtitle || '',
+      productCount,
+      isTrustedVendor: Boolean(seller?.isTrusted),
+    });
+  }
+  return list.sort((a, b) => b.productCount - a.productCount);
 }
 
 export function updateVendorStoreInStore(
@@ -3455,6 +3499,7 @@ export function getVendorBillingSummaryInStore(
 
   const storageUsedBytes = getSellerStorageUsageBytes(store, seller.id);
   const storageQuotaBytes = getSellerStorageQuotaBytes(seller);
+  const nextCreditExpiryAt = getNextCreditExpiryAtInStore(store, seller.id);
   const ledger = store.creditLedger.filter((e) => e.sellerId === seller.id).slice(0, 50);
   const invoices: BillingInvoiceRecord[] = [...store.billingInvoices.values()]
     .filter((inv) => inv.sellerId === seller.id)
@@ -3474,6 +3519,7 @@ export function getVendorBillingSummaryInStore(
       graceUntil: seller.graceUntil,
       creditsCents: seller.creditsCents,
       creditsUSD: centsToUsd(seller.creditsCents),
+      nextCreditExpiryAt,
       extraStorageGb: seller.extraStorageGb,
       storageUsedBytes,
       storageQuotaBytes,

@@ -475,6 +475,121 @@ function timingSafeHexEqual(a, b) {
   return diff === 0;
 }
 
+export function utf8ToBase64(str) {
+  const bytes = new TextEncoder().encode(String(str || ''));
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+
+const MD5_K = [
+  0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+  0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+  0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+  0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+  0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+  0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+  0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+  0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+];
+
+const MD5_S = [
+  7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+  5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+  4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+  6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+
+export function md5Hex(input) {
+  const utf8 = new TextEncoder().encode(String(input || ''));
+  const origLen = utf8.length;
+  const padLen = ((origLen + 8) >> 6 << 4) + 16;
+  const words = new Uint32Array(padLen);
+  for (let i = 0; i < origLen; i++) {
+    words[i >> 2] |= utf8[i] << ((i % 4) * 8);
+  }
+  words[origLen >> 2] |= 0x80 << ((origLen % 4) * 8);
+  const bitLen = origLen * 8;
+  words[padLen - 2] = bitLen >>> 0;
+  words[padLen - 1] = Math.floor(bitLen / 0x100000000) >>> 0;
+
+  let a0 = 0x67452301;
+  let b0 = 0xefcdab89;
+  let c0 = 0x98badcfe;
+  let d0 = 0x10325476;
+
+  for (let i = 0; i < padLen; i += 16) {
+    let A = a0;
+    let B = b0;
+    let C = c0;
+    let D = d0;
+
+    for (let j = 0; j < 64; j++) {
+      let F;
+      let g;
+      if (j < 16) {
+        F = (B & C) | (~B & D);
+        g = j;
+      } else if (j < 32) {
+        F = (D & B) | (~D & C);
+        g = (5 * j + 1) % 16;
+      } else if (j < 48) {
+        F = B ^ C ^ D;
+        g = (3 * j + 5) % 16;
+      } else {
+        F = C ^ (B | ~D);
+        g = (7 * j) % 16;
+      }
+      const dTemp = D;
+      D = C;
+      C = B;
+      const sum = (A + F + MD5_K[j] + words[i + g]) >>> 0;
+      const s = MD5_S[j];
+      B = (B + ((sum << s) | (sum >>> (32 - s)))) >>> 0;
+      A = dTemp;
+    }
+
+    a0 = (a0 + A) >>> 0;
+    b0 = (b0 + B) >>> 0;
+    c0 = (c0 + C) >>> 0;
+    d0 = (d0 + D) >>> 0;
+  }
+
+  return [a0, b0, c0, d0]
+    .map((w) =>
+      [w & 0xff, (w >>> 8) & 0xff, (w >>> 16) & 0xff, (w >>> 24) & 0xff]
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('')
+    )
+    .join('');
+}
+
+export function parseCryptomusCredentials(rawKey, fallbackMerchantId = '') {
+  const clean = String(rawKey || '').trim();
+  const fallbackId = String(fallbackMerchantId || '').trim();
+  if (!clean) {
+    return { merchantId: fallbackId, apiKey: '' };
+  }
+  if (clean.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(clean);
+      const merchantId = String(parsed.merchantId || parsed.merchant || parsed.shopId || fallbackId).trim();
+      const apiKey = String(parsed.apiKey || parsed.paymentKey || parsed.key || '').trim();
+      return { merchantId, apiKey };
+    } catch {
+      // fall through
+    }
+  }
+  const colonIdx = clean.indexOf(':');
+  if (colonIdx > 0 && colonIdx < clean.length - 1) {
+    return {
+      merchantId: clean.slice(0, colonIdx).trim(),
+      apiKey: clean.slice(colonIdx + 1).trim(),
+    };
+  }
+  return { merchantId: fallbackId, apiKey: clean };
+}
+
 export async function verifyStoreGatewayWebhookSignature(
   gatewayRaw,
   apiKeyRaw,
@@ -502,6 +617,44 @@ export async function verifyStoreGatewayWebhookSignature(
     }
     const rawSha256 = await hmacHexWithAlgo('SHA-256', apiKeyRaw, rawBody);
     return timingSafeHexEqual(sig, rawSha256);
+  }
+
+  if (gateway === 'cryptomus') {
+    const { apiKey } = parseCryptomusCredentials(apiKeyRaw);
+    const effectiveKey = apiKey || String(apiKeyRaw).trim();
+    const headerSig =
+      getH('x-cryptomus-sign') ||
+      getH('x-webhook-signature') ||
+      getH('sign');
+    const bodySign =
+      parsedBody && typeof parsedBody === 'object' && typeof parsedBody.sign === 'string'
+        ? parsedBody.sign
+        : '';
+    const sig = bodySign || headerSig;
+    if (!sig) return false;
+
+    if (parsedBody && typeof parsedBody === 'object') {
+      const rest = { ...parsedBody };
+      delete rest.sign;
+      const bodyStr = JSON.stringify(rest);
+      const md5Direct = md5Hex(utf8ToBase64(bodyStr) + effectiveKey);
+      if (timingSafeHexEqual(sig, md5Direct)) return true;
+      const phpEscaped = bodyStr.replace(/\//g, '\\/');
+      if (phpEscaped !== bodyStr) {
+        const md5Php = md5Hex(utf8ToBase64(phpEscaped) + effectiveKey);
+        if (timingSafeHexEqual(sig, md5Php)) return true;
+      }
+    }
+
+    if (rawBody) {
+      const md5Raw = md5Hex(utf8ToBase64(rawBody) + effectiveKey);
+      if (timingSafeHexEqual(sig, md5Raw)) return true;
+    }
+
+    const sha256 = await hmacHexWithAlgo('SHA-256', effectiveKey, rawBody);
+    if (timingSafeHexEqual(sig, sha256)) return true;
+    const sha512 = await hmacHexWithAlgo('SHA-512', effectiveKey, rawBody);
+    return timingSafeHexEqual(sig, sha512);
   }
 
   const sig =

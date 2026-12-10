@@ -56,8 +56,18 @@ export const ProductCard: React.FC<ProductCardProps> = ({
         aria-label={`Inspect ${product.title}`}
         className={`relative aspect-[16/9] w-full overflow-hidden bg-gradient-to-br ${product.bannerGradient} p-4 text-left flex flex-col justify-between cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-500`}
       >
-        <div className="absolute inset-0 bg-[radial-gradient(#fff_1px,transparent_1px)] [background-size:16px_16px] opacity-15" />
-        <div className="absolute inset-0 bg-gradient-to-t from-slate-950/65 via-slate-950/15 to-transparent" />
+        {product.previewMediaUrl ? (
+          <img
+            src={product.previewMediaUrl}
+            alt={product.title}
+            loading="lazy"
+            className="absolute inset-0 h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+            referrerPolicy="no-referrer"
+          />
+        ) : (
+          <div className="absolute inset-0 bg-[radial-gradient(#fff_1px,transparent_1px)] [background-size:16px_16px] opacity-15" />
+        )}
+        <div className="absolute inset-0 bg-gradient-to-t from-slate-950/80 via-slate-950/20 to-slate-950/35" />
 
         <div className="relative z-10 flex items-center justify-between text-xs text-white/95">
           <span className="inline-flex items-center gap-1.5 rounded-md bg-slate-950/70 px-2.5 py-1 text-[11px] font-medium backdrop-blur-sm">

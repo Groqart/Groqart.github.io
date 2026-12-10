@@ -1,5 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, ArrowLeft, Loader2, Lock, X } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowLeft,
+  Eye,
+  Layers,
+  Loader2,
+  Lock,
+  Rocket,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react';
 import type {
   AiAuditRecommendation,
   AiMerchandisingAuditResult,
@@ -201,6 +211,12 @@ export default function App() {
   const [csvImportOpen, setCsvImportOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [contentDrawerOpen, setContentDrawerOpen] = useState(false);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 1024 : false,
+  );
+  const [mobilePane, setMobilePane] = useState<'canvas' | 'sections' | 'properties' | 'publish'>(
+    'canvas',
+  );
 
   const syncTimerRef = useRef<number | null>(null);
   const remoteSaveTimerRef = useRef<number | null>(null);
@@ -208,6 +224,15 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
   const circuitBreakerRef = useRef<RsiAutoHealCircuitBreaker>(new RsiAutoHealCircuitBreaker());
   const hydratedSlugRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia('(max-width: 1023px)');
+    const syncViewport = () => setIsMobileViewport(mq.matches);
+    syncViewport();
+    mq.addEventListener('change', syncViewport);
+    return () => mq.removeEventListener('change', syncViewport);
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -1881,7 +1906,12 @@ export default function App() {
   }
 
   const selectedCard = doc.cards[selectedId];
-  const effectiveViewportDoc = canvasMode === 'preview' ? previewEvalResult.effectiveDoc : doc;
+  const effectiveComplexity: EditorComplexity = isMobileViewport ? 'lite' : complexity;
+  const effectiveSplitView = !isMobileViewport && effectiveComplexity === 'pro' && splitView;
+  const effectiveBreakpoint: Breakpoint = isMobileViewport ? 'mobile' : breakpoint;
+  const effectiveCanvasMode: CanvasMode =
+    effectiveComplexity === 'pro' ? canvasMode : canvasMode === 'heatmap' ? 'design' : canvasMode;
+  const effectiveViewportDoc = effectiveCanvasMode === 'preview' ? previewEvalResult.effectiveDoc : doc;
   const activeIdePlugin = ideState ? pluginRegistry[ideState.pluginId] ?? null : null;
   const leftWidthClass = workspaceLayout === 'plugin-dev' ? 'w-[228px]' : 'w-[252px]';
   const rightWidthClass = workspaceLayout === 'plugin-dev' ? 'w-[236px]' : 'w-[288px]';
@@ -1891,21 +1921,23 @@ export default function App() {
     <div className="h-screen w-screen flex flex-col bg-[#0E1014] text-zinc-100 overflow-hidden">
       <TopBar
         storeSlug={storeInfo.slug}
-        breakpoint={breakpoint}
+        isMobileViewport={isMobileViewport}
+        breakpoint={effectiveBreakpoint}
         onBreakpointChange={setBreakpoint}
-        splitView={splitView}
+        splitView={effectiveSplitView}
         splitMode={splitMode}
         onToggleSplitView={() => setSplitView((v) => !v)}
         onSplitModeChange={(mode) => {
           setSplitMode(mode);
           if (!splitView) setSplitView(true);
         }}
-        canvasMode={canvasMode}
+        canvasMode={effectiveCanvasMode}
         onCanvasModeChange={(m) => {
           setCanvasMode(m);
+          if (isMobileViewport && m === 'preview') setMobilePane('canvas');
           if (m !== 'preview') setCartOpen(false);
         }}
-        complexity={complexity}
+        complexity={effectiveComplexity}
         onComplexityChange={handleComplexityChange}
         locale={locale}
         onLocaleChange={setLocale}
@@ -1918,7 +1950,13 @@ export default function App() {
         onRedo={handleRedo}
         onResetWorkspace={handleResetWorkspace}
         onExportJson={handleExportJson}
-        onOpenPublish={() => setPublishOpen(true)}
+        onOpenPublish={() => {
+          if (isMobileViewport) {
+            setMobilePane('publish');
+          } else {
+            setPublishOpen(true);
+          }
+        }}
         onShowShortcuts={() => setShortcutsOpen(true)}
         onOpenAiAudit={() => setAiAuditOpen(true)}
         onOpenCsvImport={() => setCsvImportOpen(true)}
@@ -1946,24 +1984,236 @@ export default function App() {
         onPageChange={handlePageChange}
       />
 
-      <div className="flex-1 flex min-h-0 overflow-hidden">
-        {!leftSidebarCollapsed && (
-          <aside className={`${leftWidthClass} border-r border-white/[0.08] flex flex-col shrink-0 min-h-0 bg-[#161920]`}>
-            <HierarchyPanel
-              doc={doc}
-              selectedId={selectedId}
-              activePage={activePage}
-              complexity={complexity}
-              locale={locale}
-              onSelect={handleSelectNode}
-              onPageChange={handlePageChange}
-              onCreatePage={handleCreatePage}
-              onDeletePage={handleDeletePage}
-              onToggleVisibility={(id) => commitDoc((prev) => toggleNodeVisibility(prev, id))}
-              onToggleLock={(id) => commitDoc((prev) => toggleNodeLock(prev, id))}
-              onAddQuickCard={() => handleInsertSkuCard(catalog[0])}
-              onReorderSection={handleReorderSection}
-            />
+      {isMobileViewport ? (
+        <>
+          <div className="flex-1 flex min-h-0 overflow-hidden" data-testid="mobile-builder-stage">
+            {mobilePane === 'canvas' && (
+              <StorefrontViewport
+                doc={effectiveViewportDoc}
+                catalog={catalog}
+                selectedId={selectedId}
+                selectedFreeformElementId={selectedFreeformElementId}
+                breakpoint="mobile"
+                splitView={false}
+                splitMode={splitMode}
+                snapshots={snapshots}
+                abSnapshotAId={abSnapshotAId}
+                abSnapshotBId={abSnapshotBId}
+                activePage={activePage}
+                pdpSkuId={pdpSkuId}
+                complexity="lite"
+                locale={locale}
+                hoveredTokenType={hoveredTokenType}
+                canvasMode={effectiveCanvasMode}
+                activeInspectorState={activeInspectorState}
+                zoom={1}
+                showGuides={false}
+                canUndo={history.past.length > 0}
+                canRedo={history.future.length > 0}
+                cart={cart}
+                wishlist={wishlist}
+                cartOpen={cartOpen}
+                pluginRegistry={pluginRegistry}
+                highlightedSectionIds={
+                  effectiveCanvasMode === 'preview' ? previewEvalResult.highlightedSectionIds : []
+                }
+                appliedPromo={appliedPromo}
+                copiedCardStyle={copiedCardStyle}
+                onCopyCardStyle={handleCopyCardStyle}
+                onPasteCardStyle={handlePasteCardStyle}
+                onApplyPromo={(code) => setAppliedPromo(code)}
+                onSelect={(id) => {
+                  handleSelectNode(id);
+                  if (id === 'page-hero' || doc.nodes[id]?.kind === 'hero') {
+                    setMobilePane('properties');
+                  }
+                }}
+                onSelectFreeformElement={setSelectedFreeformElementId}
+                onPageChange={handlePageChange}
+                onSelectPdpSku={(skuId) => {
+                  setPdpSkuId(skuId);
+                  setActivePage('pdp');
+                }}
+                onAbSnapshotAChange={setAbSnapshotAId}
+                onAbSnapshotBChange={setAbSnapshotBId}
+                onUpdateDoc={commitDoc}
+                onDuplicateCard={handleDuplicateCard}
+                onHideNode={(id) => {
+                  commitDoc((prev) => toggleNodeVisibility(prev, id));
+                  setSelectedId('page-grid');
+                }}
+                onMoveCard={handleMoveCard}
+                onReorderCards={handleReorderCards}
+                onReorderSection={handleReorderSection}
+                onMoveSection={handleMoveSection}
+                onDropBlockAtSectionIndex={handleDropBlockAtSectionIndex}
+                onDropPluginAtSectionIndex={handleDropPluginAtSectionIndex}
+                onDropPluginAtCard={handleDropPluginAtCard}
+                onOpenPluginIde={handleOpenPluginIde}
+                onForkPlugin={handleForkPlugin}
+                onDropSkuAtCard={handleDropSkuAtCard}
+                onSwapCardSku={handleSwapCardSku}
+                onQuickOptimizeCard={handleQuickOptimizeCard}
+                onDeleteCard={handleDeleteCard}
+                onUndo={handleUndo}
+                onRedo={handleRedo}
+                onZoomChange={setZoom}
+                onToggleGuides={() => setShowGuides((v) => !v)}
+                onAddToCart={handleAddToCart}
+                onToggleWishlist={handleToggleWishlist}
+                onUpdateCartQty={handleUpdateCartQty}
+                onRemoveCartItem={handleRemoveCartItem}
+                onSetCartOpen={setCartOpen}
+                onClearCart={() => setCart([])}
+              />
+            )}
+
+            {mobilePane === 'sections' && (
+              <div className="w-full h-full flex flex-col min-h-0 bg-[#161920]" data-testid="mobile-sections-pane">
+                <div className="px-3 py-2.5 border-b border-white/[0.08] flex flex-wrap items-center gap-1.5 bg-[#12151B]">
+                  <span className="text-[11px] font-semibold text-zinc-400 mr-1">
+                    {locale === 'ru' ? 'Быстро добавить:' : 'Quick Add:'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleInsertSkuCard(catalog[0])}
+                    className="px-2.5 py-1 rounded bg-blue-600/25 border border-blue-500/40 text-blue-200 text-[11px] font-medium"
+                  >
+                    + {locale === 'ru' ? 'Товар' : 'Product'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleApplyBlockTemplate('faq-accordion')}
+                    className="px-2.5 py-1 rounded bg-white/5 border border-white/10 text-zinc-200 text-[11px] font-medium"
+                  >
+                    + FAQ
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleApplyBlockTemplate('testimonials')}
+                    className="px-2.5 py-1 rounded bg-white/5 border border-white/10 text-zinc-200 text-[11px] font-medium"
+                  >
+                    + {locale === 'ru' ? 'Отзывы' : 'Reviews'}
+                  </button>
+                </div>
+                <HierarchyPanel
+                  doc={doc}
+                  selectedId={selectedId}
+                  activePage={activePage}
+                  complexity="lite"
+                  locale={locale}
+                  onSelect={(id) => {
+                    handleSelectNode(id);
+                    setMobilePane('canvas');
+                  }}
+                  onPageChange={handlePageChange}
+                  onToggleVisibility={(id) => commitDoc((prev) => toggleNodeVisibility(prev, id))}
+                  onToggleLock={(id) => commitDoc((prev) => toggleNodeLock(prev, id))}
+                  onAddQuickCard={() => handleInsertSkuCard(catalog[0])}
+                  onReorderSection={handleReorderSection}
+                  onMoveSection={handleMoveSection}
+                />
+              </div>
+            )}
+
+            {mobilePane === 'properties' && (
+              <InspectorPanel
+                doc={doc}
+                catalog={catalog}
+                selectedId={selectedId}
+                selectedFreeformElementId={selectedFreeformElementId}
+                breakpoint="mobile"
+                complexity="lite"
+                locale={locale}
+                activeState={activeInspectorState}
+                pluginRegistry={pluginRegistry}
+                marketplaceMap={marketplaceMap}
+                onActiveStateChange={setActiveInspectorState}
+                onSelect={handleSelectNode}
+                onSelectFreeformElement={setSelectedFreeformElementId}
+                onUpdateDoc={commitDoc}
+                onOpenPluginIde={handleOpenPluginIde}
+                onForkNodePlugin={(pid, nid) => handleForkPlugin(pid, nid)}
+                onUpgradeNodePlugin={handleUpgradeNodePlugin}
+                mobileFocusedMode={true}
+                onMoveSection={handleMoveSection}
+                onToggleSectionVisibility={(id) => commitDoc((prev) => toggleNodeVisibility(prev, id))}
+                onOpenPublish={() => setMobilePane('publish')}
+              />
+            )}
+
+            {mobilePane === 'publish' && (
+              <PublishModal
+                doc={doc}
+                catalog={catalog}
+                locale={locale}
+                pluginRegistry={pluginRegistry}
+                storeSlug={storeInfo.slug}
+                customDomainName={storeInfo.customDomain}
+                templateId={templateId}
+                embedded={true}
+                onPublished={() => {
+                  showToast(locale === 'ru' ? 'Витрина опубликована в D1' : 'Storefront published');
+                }}
+                onUpdateWebhooks={handleUpdateWebhooks}
+                onUpdateOgMeta={(patch) => commitDoc((prev) => ({ ...prev, ...patch }))}
+                onClose={() => setMobilePane('canvas')}
+              />
+            )}
+          </div>
+
+          <nav
+            aria-label="Mobile builder sections"
+            data-testid="mobile-builder-tabs"
+            className="h-14 bg-[#14171D] border-t border-white/[0.1] grid grid-cols-4 shrink-0 z-30"
+          >
+            {(
+              [
+                { id: 'canvas', label: locale === 'ru' ? 'Холст' : 'Canvas', icon: Eye },
+                { id: 'sections', label: locale === 'ru' ? 'Секции' : 'Sections', icon: Layers },
+                { id: 'properties', label: locale === 'ru' ? 'Свойства' : 'Properties', icon: SlidersHorizontal },
+                { id: 'publish', label: locale === 'ru' ? 'Публикация' : 'Publish', icon: Rocket },
+              ] as const
+            ).map(({ id, label, icon: Icon }) => {
+              const active = mobilePane === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  data-testid={`mobile-tab-${id}`}
+                  onClick={() => setMobilePane(id)}
+                  className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+                    active ? 'text-emerald-400 bg-white/[0.04]' : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <Icon className="w-4 h-4" />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
+          </nav>
+        </>
+      ) : (
+        <>
+          <div className="flex-1 flex min-h-0 overflow-hidden">
+            {!leftSidebarCollapsed && (
+              <aside className={`${leftWidthClass} border-r border-white/[0.08] flex flex-col shrink-0 min-h-0 bg-[#161920]`}>
+                <HierarchyPanel
+                  doc={doc}
+                  selectedId={selectedId}
+                  activePage={activePage}
+                  complexity={effectiveComplexity}
+                  locale={locale}
+                  onSelect={handleSelectNode}
+                  onPageChange={handlePageChange}
+                  onCreatePage={handleCreatePage}
+                  onDeletePage={handleDeletePage}
+                  onToggleVisibility={(id) => commitDoc((prev) => toggleNodeVisibility(prev, id))}
+                  onToggleLock={(id) => commitDoc((prev) => toggleNodeLock(prev, id))}
+                  onAddQuickCard={() => handleInsertSkuCard(catalog[0])}
+                  onReorderSection={handleReorderSection}
+                  onMoveSection={handleMoveSection}
+                />
             <AssetsPanel
               catalog={catalog}
               selectedCardSkuId={selectedCard?.skuId}
@@ -2097,52 +2347,56 @@ export default function App() {
         )}
       </div>
 
-      <BottomDockPanel
-        open={bottomDockOpen}
-        activeTab={bottomDockTab}
-        height={bottomDockHeight}
-        locale={locale}
-        complexity={complexity}
-        activePlugin={activeIdePlugin}
-        availablePlugins={Object.values(pluginRegistry)}
-        ideFullscreen={ideFullscreen}
-        onToggleOpen={() => setBottomDockOpen((v) => !v)}
-        onSelectTab={(tab) => setBottomDockTab(tab)}
-        onHeightChange={setBottomDockHeight}
-        onToggleIdeFullscreen={() => setIdeFullscreen((v) => !v)}
-        onOpenPluginIde={(pluginId) => handleOpenPluginIde(pluginId)}
-        onCreateNewPlugin={handleCreateNewPlugin}
-        onCloseIdePlugin={() => {
-          setIdeFullscreen(false);
-          setIdeState(null);
-        }}
-        onSavePlugin={handleSavePlugin}
-        onForkPlugin={(source) => handleForkPlugin(source, ideState?.targetNodeId)}
-        catalog={catalog}
-        isPlaceholderCatalog={isPlaceholderCatalog}
-        onUpdateSku={handleUpdateSku}
-        onAddSku={handleAddSku}
-        onDuplicateSku={handleDuplicateSku}
-        onDeleteSku={handleDeleteSku}
-        onOpenCsvImport={() => setCsvImportOpen(true)}
-        automationRules={doc.automationRules ?? []}
-        triggeredRuleIds={previewEvalResult.triggeredRuleIds}
-        onAddRule={handleAddRule}
-        onUpdateRule={handleUpdateRule}
-        onDeleteRule={handleDeleteRule}
-        doc={doc}
-        byokConfig={byokConfig}
-        rsiMemory={rsiMemory}
-        userPlugins={userPlugins}
-        onUpdateRsiMemory={setRsiMemory}
-        onInstallGeneratedPlugin={handleInstallGeneratedPlugin}
-        onApplyCroOptimization={handleApplyCroOptimization}
-        onSnapshotCroOptimization={handleSnapshotCroOptimization}
-        onOpenByokSettings={() => setAiSettingsOpen(true)}
-        onQuickAiCopy={handleQuickAiCopy}
-        onQuickAiPalette={handleQuickAiPalette}
-        onQuickAiStyleBlock={handleQuickAiStyleBlock}
-      />
+        {effectiveComplexity === 'pro' && (
+          <BottomDockPanel
+            open={bottomDockOpen}
+            activeTab={bottomDockTab}
+            height={bottomDockHeight}
+            locale={locale}
+            complexity={effectiveComplexity}
+            activePlugin={activeIdePlugin}
+            availablePlugins={Object.values(pluginRegistry)}
+            ideFullscreen={ideFullscreen}
+            onToggleOpen={() => setBottomDockOpen((v) => !v)}
+            onSelectTab={(tab) => setBottomDockTab(tab)}
+            onHeightChange={setBottomDockHeight}
+            onToggleIdeFullscreen={() => setIdeFullscreen((v) => !v)}
+            onOpenPluginIde={(pluginId) => handleOpenPluginIde(pluginId)}
+            onCreateNewPlugin={handleCreateNewPlugin}
+            onCloseIdePlugin={() => {
+              setIdeFullscreen(false);
+              setIdeState(null);
+            }}
+            onSavePlugin={handleSavePlugin}
+            onForkPlugin={(source) => handleForkPlugin(source, ideState?.targetNodeId)}
+            catalog={catalog}
+            isPlaceholderCatalog={isPlaceholderCatalog}
+            onUpdateSku={handleUpdateSku}
+            onAddSku={handleAddSku}
+            onDuplicateSku={handleDuplicateSku}
+            onDeleteSku={handleDeleteSku}
+            onOpenCsvImport={() => setCsvImportOpen(true)}
+            automationRules={doc.automationRules ?? []}
+            triggeredRuleIds={previewEvalResult.triggeredRuleIds}
+            onAddRule={handleAddRule}
+            onUpdateRule={handleUpdateRule}
+            onDeleteRule={handleDeleteRule}
+            doc={doc}
+            byokConfig={byokConfig}
+            rsiMemory={rsiMemory}
+            userPlugins={userPlugins}
+            onUpdateRsiMemory={setRsiMemory}
+            onInstallGeneratedPlugin={handleInstallGeneratedPlugin}
+            onApplyCroOptimization={handleApplyCroOptimization}
+            onSnapshotCroOptimization={handleSnapshotCroOptimization}
+            onOpenByokSettings={() => setAiSettingsOpen(true)}
+            onQuickAiCopy={handleQuickAiCopy}
+            onQuickAiPalette={handleQuickAiPalette}
+            onQuickAiStyleBlock={handleQuickAiStyleBlock}
+          />
+        )}
+        </>
+      )}
 
       {toast && (
         <div
@@ -2244,22 +2498,20 @@ export default function App() {
         onFinish={() => setOnboardingTourActive(false)}
       />
 
-      {publishOpen && (
+      {publishOpen && !isMobileViewport && (
         <PublishModal
           doc={doc}
           catalog={catalog}
           locale={locale}
           pluginRegistry={pluginRegistry}
           storeSlug={storeInfo.slug}
+          customDomainName={storeInfo.customDomain}
           templateId={templateId}
           onPublished={() => {
             showToast(locale === 'ru' ? 'Витрина опубликована в D1' : 'Storefront published');
           }}
           onUpdateWebhooks={handleUpdateWebhooks}
           onUpdateOgMeta={(patch) => commitDoc((prev) => ({ ...prev, ...patch }))}
-          onUpdateCustomDomain={(customDomain) =>
-            commitDoc((prev) => ({ ...prev, customDomain }))
-          }
           onClose={() => setPublishOpen(false)}
         />
       )}

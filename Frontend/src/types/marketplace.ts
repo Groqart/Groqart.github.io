@@ -55,6 +55,7 @@ export interface SellerProfile {
   inGracePeriod?: boolean;
   creditsCents: number;
   creditsUSD?: number;
+  nextCreditExpiryAt?: string | null;
   extraStorageGb: number;
   storageUsedBytes?: number;
   storageQuotaBytes?: number;
@@ -102,6 +103,7 @@ export interface VendorStats {
   graceUntil: string | null;
   creditsCents: number;
   creditsUSD: number;
+  nextCreditExpiryAt?: string | null;
   extraStorageGb: number;
   storageUsedBytes: number;
   storageQuotaBytes: number;
@@ -259,6 +261,17 @@ export interface StoreRecord {
   paymentConfig: StorePaymentConfig;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface PublicStoreSummary {
+  id: string;
+  name: string;
+  slug: string;
+  accentColor: string;
+  heroTitle: string;
+  heroSubtitle: string;
+  productCount: number;
+  isTrustedVendor: boolean;
 }
 
 export interface ReviewRecord {

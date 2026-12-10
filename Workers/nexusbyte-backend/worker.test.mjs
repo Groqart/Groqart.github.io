@@ -17,12 +17,15 @@ import {
   isDevSandboxEnabled,
   isSellerProActive,
   maskBackendError,
+  md5Hex,
   parseAiMarkupMultiplier,
+  parseCryptomusCredentials,
   PRO_GRACE_MS,
   PRO_STORAGE_QUOTA_BYTES,
   resolveCorsOrigin,
   resolvePaymentRouting,
   resolveSitemapOrigin,
+  utf8ToBase64,
   verifyDomainDnsRecords,
   verifyStoreGatewayWebhookSignature,
 } from './lib/productionGuards.mjs';
@@ -299,4 +302,42 @@ test('resolveSitemapOrigin respects x-forwarded-proto and x-forwarded-host', () 
   });
   assert.equal(resolveSitemapOrigin(req, {}), 'https://shop.nexusbyte.de5.net');
 });
+
+test('parseCryptomusCredentials and Cryptomus MD5 webhook sign verification work end-to-end', async () => {
+  assert.deepEqual(parseCryptomusCredentials('merch_uuid_123:secret_api_456'), {
+    merchantId: 'merch_uuid_123',
+    apiKey: 'secret_api_456',
+  });
+  assert.deepEqual(parseCryptomusCredentials('{"merchantId":"m1","apiKey":"k1"}'), {
+    merchantId: 'm1',
+    apiKey: 'k1',
+  });
+
+  const apiKey = 'cryptomus-payment-key';
+  const bodyWithoutSign = {
+    order_id: 'ORDER-777',
+    status: 'paid',
+    amount: '25.00',
+    currency: 'USD',
+  };
+  const sign = md5Hex(utf8ToBase64(JSON.stringify(bodyWithoutSign)) + apiKey);
+  const fullPayload = { ...bodyWithoutSign, sign };
+  const rawBody = JSON.stringify(fullPayload);
+
+  assert.equal(
+    await verifyStoreGatewayWebhookSignature('cryptomus', `merch_1:${apiKey}`, rawBody, {}, fullPayload),
+    true,
+  );
+  assert.equal(
+    await verifyStoreGatewayWebhookSignature(
+      'cryptomus',
+      `merch_1:${apiKey}`,
+      rawBody,
+      {},
+      { ...bodyWithoutSign, sign: '00000000000000000000000000000000' },
+    ),
+    false,
+  );
+});
+
 

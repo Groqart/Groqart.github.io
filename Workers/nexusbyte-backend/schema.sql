@@ -193,6 +193,7 @@ CREATE TABLE IF NOT EXISTS billing_invoices (
   kind TEXT NOT NULL CHECK (kind IN ('pro_monthly', 'pro_yearly', 'credits_topup')),
   amount_cents INTEGER NOT NULL,
   status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'paid')),
+  invoice_url TEXT,
   access_token TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   paid_at TEXT

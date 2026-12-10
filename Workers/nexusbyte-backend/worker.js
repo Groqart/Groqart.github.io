@@ -18,13 +18,16 @@ import {
   isDevSandboxEnabled,
   isSellerProActive,
   maskBackendError,
+  md5Hex,
   parseAiMarkupMultiplier,
+  parseCryptomusCredentials,
   PRO_GRACE_MS,
   PRO_MONTHLY_CENTS,
   PRO_YEARLY_CENTS,
   resolveCorsOrigin,
   resolvePaymentRouting,
   resolveSitemapOrigin,
+  utf8ToBase64,
   verifyDomainDnsRecords,
   verifyStoreGatewayWebhookSignature,
 } from './lib/productionGuards.mjs';
@@ -457,6 +460,9 @@ export default {
       if (url.pathname === '/api/stores/check-slug' && request.method === 'GET') {
         return await handleCheckStoreSlug(request, env, cors);
       }
+      if (url.pathname === '/api/stores' && request.method === 'GET') {
+        return await handleListPublicStores(env, cors);
+      }
       if (url.pathname === '/api/stores' && request.method === 'POST') {
         return await handleCreateStore(request, env, cors);
       }
@@ -493,6 +499,11 @@ async function handleSitemap(request, env, cors) {
   const { results } = await env.DB.prepare(
     "SELECT id, slug, created_at FROM products WHERE status = 'published' ORDER BY created_at DESC"
   ).all();
+  const { results: publicStores } = await env.DB.prepare(
+    'SELECT slug, updated_at FROM stores WHERE is_public_in_feed = 1 ORDER BY created_at DESC LIMIT 200'
+  )
+    .all()
+    .catch(() => ({ results: [] }));
 
   const staticUrls = ['/', '/purchases', '/vendor', '/privacy-policy', '/terms-of-service'].map(
     (path) => `  <url><loc>${escapeXml(`${siteBase}${path}`)}</loc><changefreq>daily</changefreq><priority>${path === '/' ? '1.0' : '0.6'}</priority></url>`
@@ -503,7 +514,14 @@ async function handleSitemap(request, env, cors) {
     return `  <url><loc>${escapeXml(`${siteBase}/product/${encodeURIComponent(p.id)}`)}</loc>${lastmod}<changefreq>weekly</changefreq><priority>0.8</priority></url>`;
   });
 
-  const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${[...staticUrls, ...productUrls].join('\n')}\n</urlset>`;
+  const storeUrls = (publicStores || [])
+    .filter((s) => s?.slug && s.slug !== 'admin')
+    .map((s) => {
+      const lastmod = s.updated_at ? `<lastmod>${escapeXml(String(s.updated_at).slice(0, 10))}</lastmod>` : '';
+      return `  <url><loc>${escapeXml(`${siteBase}/@${encodeURIComponent(s.slug)}`)}</loc>${lastmod}<changefreq>weekly</changefreq><priority>0.7</priority></url>`;
+    });
+
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${[...staticUrls, ...productUrls, ...storeUrls].join('\n')}\n</urlset>`;
   return new Response(xml, {
     status: 200,
     headers: { ...cors, 'Content-Type': 'application/xml; charset=utf-8' },
@@ -1503,7 +1521,9 @@ function mapProductRow(p, changelogEntries = [], includePrivate = false) {
     reviewsCount,
     salesCount: Number(p.sales_count || 0),
     bannerGradient: p.banner_gradient || 'from-cyan-600 via-blue-600 to-indigo-700',
+    previewMediaUrl: p.preview_media_url || previewImages[0] || undefined,
     previewImages,
+    storeId: p.store_id || undefined,
     tags,
     features,
     changelog: changelogEntries,
@@ -1542,7 +1562,7 @@ async function handleGetProducts(env, cors) {
   await sweepExpiredProPlansD1(env);
   const { results } = await env.DB.prepare(
     `SELECT p.id, p.seller_id, p.store_id, p.title, p.slug, p.price_cents, p.file_name, p.file_size, p.file_size_bytes,
-            p.category, p.tagline, p.description, p.version, p.delivery_type,
+            p.category, p.tagline, p.description, p.version, p.delivery_type, p.preview_media_url,
             p.tags_json, p.features_json, p.banner_gradient, p.preview_images_json,
             p.code_snippet_json, p.status, p.created_at,
             s.display_name AS seller_display_name, s.is_trusted AS seller_is_trusted,
@@ -2221,13 +2241,14 @@ async function handleCreatePayment(request, env, cors) {
       ? decryptedStoreKey
       : env.NOWPAYMENTS_API_KEY;
 
-  if (!isDirectMerchant && !hasNowPaymentsCheckoutConfig(env)) {
+  if (routing.gateway === 'nowpayments' && !isDirectMerchant && !hasNowPaymentsCheckoutConfig(env)) {
     return jsonResponse({ error: 'Crypto checkout gateway is not configured on this server.' }, 503, cors);
   }
 
   let invoiceId = `${Math.floor(5000000000 + Math.random() * 900000000)}`;
   let invoiceUrl = `${siteBase}/purchases?order_id=${encodeURIComponent(orderId)}&token=${encodeURIComponent(accessToken)}`;
   let estimatedAmount = null;
+  let walletconnectMeta = null;
 
   if (routing.gateway === 'nowpayments' && activeNowPaymentsKey) {
     if (payCurrency) {
@@ -2286,6 +2307,76 @@ async function handleCreatePayment(request, env, cors) {
     const invoiceData = await invoiceRes.json();
     invoiceId = String(invoiceData.id);
     invoiceUrl = invoiceData.invoice_url || invoiceUrl;
+  } else if (routing.gateway === 'cryptomus') {
+    const creds = isDirectMerchant
+      ? parseCryptomusCredentials(decryptedStoreKey)
+      : parseCryptomusCredentials(env.CRYPTOMUS_API_KEY, env.CRYPTOMUS_MERCHANT_ID);
+
+    if (!creds.merchantId || !creds.apiKey) {
+      return jsonResponse(
+        {
+          error: isDirectMerchant
+            ? 'Cryptomus requires "merchantId:apiKey" credentials in Vendor Store settings.'
+            : 'Cryptomus gateway is not configured on this server.',
+        },
+        isDirectMerchant ? 400 : 503,
+        cors
+      );
+    }
+
+    const callbackUrl = storeRow?.slug
+      ? `${new URL(request.url).origin}/api/webhooks/cryptomus/${encodeURIComponent(storeRow.slug)}`
+      : `${new URL(request.url).origin}/api/webhooks/cryptomus/platform`;
+
+    const cryptomusPayload = {
+      amount: totalAmount.toFixed(2),
+      currency: 'USD',
+      order_id: orderId,
+      url_return: `${siteBase}/purchases?order_id=${encodeURIComponent(orderId)}&token=${encodeURIComponent(accessToken)}`,
+      url_success: `${siteBase}/purchases?order_id=${encodeURIComponent(orderId)}&token=${encodeURIComponent(accessToken)}`,
+      url_callback: callbackUrl,
+      is_payment_multiple: false,
+    };
+    const payloadStr = JSON.stringify(cryptomusPayload);
+    const sign = md5Hex(utf8ToBase64(payloadStr) + creds.apiKey);
+
+    const cryptomusRes = await fetch('https://api.cryptomus.com/v1/payment', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        merchant: creds.merchantId,
+        sign,
+      },
+      body: payloadStr,
+      signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
+    });
+    const cryptomusData = await cryptomusRes.json().catch(() => ({}));
+    if (!cryptomusRes.ok || cryptomusData?.state !== 0 || !cryptomusData?.result?.url) {
+      return jsonResponse(
+        { error: cryptomusData?.message || `Cryptomus error (${cryptomusRes.status})` },
+        cryptomusRes.ok ? 502 : cryptomusRes.status,
+        cors
+      );
+    }
+    invoiceId = String(cryptomusData.result.uuid || invoiceId);
+    invoiceUrl = String(cryptomusData.result.url);
+  } else if (routing.gateway === 'walletconnect') {
+    const recipientAddress = String(storeRow?.wallet_address || seller?.wallet_address || '').trim();
+    if (!recipientAddress || recipientAddress.toLowerCase() === '0xadmin') {
+      return jsonResponse(
+        { error: 'Seller EVM payout wallet address is required for WalletConnect checkout.' },
+        400,
+        cors
+      );
+    }
+    const preferredCurrency = String(storeRow?.preferred_currency || 'USDT').trim().toUpperCase();
+    invoiceUrl = `${siteBase}/purchases?order_id=${encodeURIComponent(orderId)}&token=${encodeURIComponent(accessToken)}&gateway=walletconnect&wallet=${encodeURIComponent(recipientAddress)}`;
+    walletconnectMeta = {
+      projectId: isDirectMerchant ? decryptedStoreKey : String(env.WALLETCONNECT_PROJECT_ID || '').trim() || null,
+      recipientAddress,
+      amountUSD: totalAmount,
+      preferredCurrency,
+    };
   }
 
   await env.DB.prepare(
@@ -2324,6 +2415,7 @@ async function handleCreatePayment(request, env, cors) {
       payment_mode: routing.paymentMode,
       platform_fee_pct: routing.platformFeePct,
       gateway: routing.gateway,
+      ...(walletconnectMeta ? { walletconnect: walletconnectMeta } : {}),
     },
     200,
     cors
@@ -2431,6 +2523,26 @@ async function handleIPN(request, env) {
     .first();
 
   if (!tx) {
+    const billingInv = await env.DB.prepare(
+      'SELECT id, seller_id, kind, amount_cents, status, invoice_url, created_at, paid_at FROM billing_invoices WHERE id = ? OR id = ? LIMIT 1'
+    )
+      .bind(orderId, invoiceId)
+      .first();
+
+    if (billingInv && (status === 'finished' || status === 'confirmed' || status === 'paid' || status === 'paid_over')) {
+      const expectedAmount = centsToUsd(billingInv.amount_cents);
+      const paidPriceAmount = parseFloat(event.price_amount || 0);
+      const actuallyPaid = parseFloat(event.actually_paid || 0);
+      const payAmount = parseFloat(event.pay_amount || 0);
+
+      if (Math.abs(paidPriceAmount - expectedAmount) > 0.05) {
+        return new Response('Price amount mismatch', { status: 400 });
+      }
+      if (payAmount > 0 && actuallyPaid < payAmount * 0.98) {
+        return new Response('Underpaid transaction', { status: 400 });
+      }
+      await settleBillingInvoiceD1(env, billingInv);
+    }
     return new Response('OK', { status: 200 });
   }
 
@@ -4679,6 +4791,51 @@ async function handleCreateStore(request, env, cors) {
   );
 }
 
+async function handleListPublicStores(env, cors) {
+  await sweepExpiredProPlansD1(env);
+
+  const { results } = await env.DB.prepare(
+    `SELECT st.id, st.owner_id, st.name, st.slug, st.custom_domain, st.dns_verified, st.ssl_status,
+            st.is_public_in_feed, st.theme_config, st.gateway, st.preferred_currency,
+            st.created_at, st.updated_at,
+            s.is_trusted AS seller_is_trusted,
+            (SELECT COUNT(*) FROM products p WHERE (p.store_id = st.id OR p.seller_id = st.owner_id) AND p.status = 'published' AND p.is_active = 1) AS product_count
+     FROM stores st
+     LEFT JOIN sellers s ON st.owner_id = s.id
+     WHERE st.is_public_in_feed = 1
+     ORDER BY product_count DESC, st.created_at DESC
+     LIMIT 24`
+  ).all();
+
+  const appDomain = getAppDomain(env);
+  const stores = (results || [])
+    .filter((row) => !(Number(row.product_count || 0) === 0 && row.slug === 'admin'))
+    .map((row) => {
+      const parsedTheme = safeParseJsonObject(row.theme_config, {}) || {};
+      const subdomainUrl = `https://${row.slug}.${appDomain}`;
+      const canonicalUrl =
+        row.custom_domain && Boolean(row.dns_verified) ? `https://${row.custom_domain}` : subdomainUrl;
+      return {
+        id: row.id,
+        name: row.name,
+        slug: row.slug,
+        accentColor: typeof parsedTheme.accentColor === 'string' ? parsedTheme.accentColor : '#0EA5E9',
+        heroTitle: typeof parsedTheme.heroTitle === 'string' ? parsedTheme.heroTitle : row.name,
+        heroSubtitle: typeof parsedTheme.heroSubtitle === 'string' ? parsedTheme.heroSubtitle : '',
+        productCount: Number(row.product_count || 0),
+        isTrustedVendor: Boolean(row.seller_is_trusted),
+        customDomain: row.custom_domain || null,
+        dnsVerified: Boolean(row.dns_verified),
+        canonicalUrl,
+        subdomainUrl,
+        gateway: row.gateway || 'nowpayments',
+        preferredCurrency: row.preferred_currency || 'USDT',
+      };
+    });
+
+  return jsonResponse({ stores }, 200, cors);
+}
+
 async function handleGetStoreBySlugOrHost(slugOrHostRaw, env, cors) {
   const needle = String(slugOrHostRaw || '')
     .trim()
@@ -5102,7 +5259,7 @@ async function sweepExpiredProPlansD1(env, nowMs = Date.now()) {
 
 async function getSellerStorageUsageBytesD1(env, sellerId) {
   const row = await env.DB.prepare(
-    "SELECT COALESCE(SUM(file_size_bytes), 0) AS used_bytes FROM products WHERE seller_id = ? AND status != 'archived'"
+    'SELECT COALESCE(SUM(file_size_bytes), 0) AS used_bytes FROM products WHERE seller_id = ?'
   )
     .bind(sellerId)
     .first()
@@ -5255,7 +5412,9 @@ function formatBillingInvoiceRow(row, sandbox = false) {
     kind: row.kind,
     amountCents: Number(row.amount_cents || 0),
     status: row.status,
-    invoiceUrl: `/vendor?tab=payouts&billing_invoice=${encodeURIComponent(row.id)}${sandbox ? '&sandbox=1' : ''}`,
+    invoiceUrl:
+      row.invoice_url ||
+      `/vendor?tab=payouts&billing_invoice=${encodeURIComponent(row.id)}${sandbox ? '&sandbox=1' : ''}`,
     createdAt: row.created_at,
     paidAt: row.paid_at || null,
   };
@@ -5272,6 +5431,14 @@ async function handleVendorBilling(request, env, cors) {
     .first();
   const seller = freshSeller || auth.seller;
   const storageUsedBytes = await getSellerStorageUsageBytesD1(env, sellerId);
+  const nowIso = new Date().toISOString();
+  const nextExpiryRow = await env.DB.prepare(
+    'SELECT MIN(expires_at) AS next_expiry FROM credit_batches WHERE seller_id = ? AND remaining_cents > 0 AND expires_at > ?'
+  )
+    .bind(sellerId, nowIso)
+    .first()
+    .catch(() => null);
+  const nextCreditExpiryAt = nextExpiryRow?.next_expiry || null;
 
   const { results: ledgerRows } = await env.DB.prepare(
     'SELECT id, seller_id, type, amount_cents, meta_json, created_at FROM credit_ledger WHERE seller_id = ? ORDER BY created_at DESC LIMIT 50'
@@ -5280,7 +5447,7 @@ async function handleVendorBilling(request, env, cors) {
     .all();
 
   const { results: invoiceRows } = await env.DB.prepare(
-    'SELECT id, seller_id, kind, amount_cents, status, created_at, paid_at FROM billing_invoices WHERE seller_id = ? ORDER BY created_at DESC LIMIT 20'
+    'SELECT id, seller_id, kind, amount_cents, status, invoice_url, created_at, paid_at FROM billing_invoices WHERE seller_id = ? ORDER BY created_at DESC LIMIT 20'
   )
     .bind(sellerId)
     .all();
@@ -5299,12 +5466,16 @@ async function handleVendorBilling(request, env, cors) {
 
   return jsonResponse(
     {
-      seller: formatSeller(seller, storageUsedBytes),
+      seller: {
+        ...formatSeller(seller, storageUsedBytes),
+        nextCreditExpiryAt,
+      },
       plan: seller.plan === 'pro' ? 'pro' : 'free',
       planExpiresAt: seller.plan_expires_at || null,
       graceUntil: seller.grace_until || null,
       creditsCents: Number(seller.credits_cents || 0),
       creditsUSD: centsToUsd(seller.credits_cents || 0),
+      nextCreditExpiryAt,
       extraStorageGb: Number(seller.extra_storage_gb || 0),
       storageUsedBytes,
       storageQuotaBytes: getSellerStorageQuotaBytes(seller),
@@ -5317,6 +5488,103 @@ async function handleVendorBilling(request, env, cors) {
     200,
     cors
   );
+}
+
+async function createBillingHostedInvoiceUrl(request, env, { id, amountCents, description }) {
+  if (isDevSandboxEnabled(env)) {
+    return {
+      ok: true,
+      invoiceUrl: `/vendor?tab=payouts&billing_invoice=${encodeURIComponent(id)}&sandbox=1`,
+      sandbox: true,
+    };
+  }
+  if (!hasNowPaymentsCheckoutConfig(env)) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'Billing crypto checkout is not configured on this server.',
+    };
+  }
+
+  const siteBase = getSiteBase(request, env);
+  const ipnCallbackUrl = `${new URL(request.url).origin}/api/nowpayments-ipn`;
+  const invoiceRes = await fetch('https://api.nowpayments.io/v1/invoice', {
+    method: 'POST',
+    headers: {
+      'x-api-key': env.NOWPAYMENTS_API_KEY,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      price_amount: centsToUsd(amountCents),
+      price_currency: 'usd',
+      order_id: id,
+      order_description: description,
+      ipn_callback_url: ipnCallbackUrl,
+      success_url: `${siteBase}/vendor?tab=payouts&billing_invoice=${encodeURIComponent(id)}`,
+      cancel_url: `${siteBase}/vendor?tab=payouts&billing_canceled=1`,
+    }),
+    signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
+  });
+
+  if (!invoiceRes.ok) {
+    const errText = await invoiceRes.text().catch(() => '');
+    return {
+      ok: false,
+      status: invoiceRes.status,
+      error: `NOWPayments billing invoice error: ${errText || invoiceRes.statusText}`,
+    };
+  }
+  const data = await invoiceRes.json().catch(() => ({}));
+  return {
+    ok: true,
+    invoiceUrl: data.invoice_url || `${siteBase}/vendor?tab=payouts&billing_invoice=${encodeURIComponent(id)}`,
+    sandbox: false,
+  };
+}
+
+async function settleBillingInvoiceD1(env, invoice, nowMs = Date.now()) {
+  if (!invoice || invoice.status === 'paid') {
+    return { settled: false, alreadyPaid: true };
+  }
+  const sellerId = invoice.seller_id;
+  const paidAtIso = new Date(nowMs).toISOString();
+  const upd = await env.DB.prepare(
+    "UPDATE billing_invoices SET status = 'paid', paid_at = ? WHERE id = ? AND status != 'paid'"
+  )
+    .bind(paidAtIso, invoice.id)
+    .run();
+
+  if (!upd.meta || upd.meta.changes !== 1) {
+    return { settled: false, alreadyPaid: true };
+  }
+
+  if (invoice.kind === 'pro_monthly' || invoice.kind === 'pro_yearly') {
+    const currentSeller = await env.DB.prepare(`SELECT ${SELLER_SELECT_COLS} FROM sellers WHERE id = ?`)
+      .bind(sellerId)
+      .first();
+    const durationMs = invoice.kind === 'pro_yearly' ? 365 * 24 * 3600_000 : 30 * 24 * 3600_000;
+    const currentExpMs = currentSeller?.plan_expires_at ? Date.parse(currentSeller.plan_expires_at) : 0;
+    const baseMs = Number.isFinite(currentExpMs) && currentExpMs > nowMs ? currentExpMs : nowMs;
+    const nextExpMs = baseMs + durationMs;
+    const nextExpIso = new Date(nextExpMs).toISOString();
+    const nextGraceIso = new Date(nextExpMs + PRO_GRACE_MS).toISOString();
+
+    await env.DB.prepare(
+      "UPDATE sellers SET plan = 'pro', plan_expires_at = ?, grace_until = ? WHERE id = ?"
+    )
+      .bind(nextExpIso, nextGraceIso, sellerId)
+      .run();
+  } else if (invoice.kind === 'credits_topup') {
+    await grantCreditsBatchD1(
+      env,
+      sellerId,
+      Number(invoice.amount_cents),
+      'topup_invoice',
+      { invoiceId: invoice.id },
+      nowMs
+    );
+  }
+  return { settled: true, alreadyPaid: false, paidAtIso };
 }
 
 async function handleCreateProInvoice(request, env, cors) {
@@ -5335,11 +5603,20 @@ async function handleCreateProInvoice(request, env, cors) {
   const accessToken = crypto.randomUUID();
   const nowIso = new Date().toISOString();
 
+  const hosted = await createBillingHostedInvoiceUrl(request, env, {
+    id,
+    amountCents,
+    description: intervalRaw === 'yearly' ? 'ZenxusBay Pro Annual Plan ($180/yr)' : 'ZenxusBay Pro Monthly Plan ($19/mo)',
+  });
+  if (!hosted.ok) {
+    return jsonResponse({ error: hosted.error }, hosted.status || 503, cors);
+  }
+
   await env.DB.prepare(
-    `INSERT INTO billing_invoices (id, seller_id, kind, amount_cents, status, access_token, created_at, paid_at)
-     VALUES (?, ?, ?, ?, 'pending', ?, ?, NULL)`
+    `INSERT INTO billing_invoices (id, seller_id, kind, amount_cents, status, invoice_url, access_token, created_at, paid_at)
+     VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, NULL)`
   )
-    .bind(id, auth.seller.id, kind, amountCents, accessToken, nowIso)
+    .bind(id, auth.seller.id, kind, amountCents, hosted.invoiceUrl, accessToken, nowIso)
     .run();
 
   return jsonResponse(
@@ -5351,11 +5628,11 @@ async function handleCreateProInvoice(request, env, cors) {
         kind,
         amountCents,
         status: 'pending',
-        invoiceUrl: `/vendor?tab=payouts&billing_invoice=${encodeURIComponent(id)}&sandbox=1`,
+        invoiceUrl: hosted.invoiceUrl,
         createdAt: nowIso,
         paidAt: null,
       },
-      accessToken,
+      ...(hosted.sandbox ? { accessToken } : {}),
     },
     200,
     cors
@@ -5380,11 +5657,20 @@ async function handleCreateCreditsInvoice(request, env, cors) {
   const accessToken = crypto.randomUUID();
   const nowIso = new Date().toISOString();
 
+  const hosted = await createBillingHostedInvoiceUrl(request, env, {
+    id,
+    amountCents,
+    description: `ZenxusBay Prepaid Credits Top-up ($${centsToUsd(amountCents).toFixed(2)})`,
+  });
+  if (!hosted.ok) {
+    return jsonResponse({ error: hosted.error }, hosted.status || 503, cors);
+  }
+
   await env.DB.prepare(
-    `INSERT INTO billing_invoices (id, seller_id, kind, amount_cents, status, access_token, created_at, paid_at)
-     VALUES (?, ?, 'credits_topup', ?, 'pending', ?, ?, NULL)`
+    `INSERT INTO billing_invoices (id, seller_id, kind, amount_cents, status, invoice_url, access_token, created_at, paid_at)
+     VALUES (?, ?, 'credits_topup', ?, 'pending', ?, ?, ?, NULL)`
   )
-    .bind(id, auth.seller.id, amountCents, accessToken, nowIso)
+    .bind(id, auth.seller.id, amountCents, hosted.invoiceUrl, accessToken, nowIso)
     .run();
 
   return jsonResponse(
@@ -5396,11 +5682,11 @@ async function handleCreateCreditsInvoice(request, env, cors) {
         kind: 'credits_topup',
         amountCents,
         status: 'pending',
-        invoiceUrl: `/vendor?tab=payouts&billing_invoice=${encodeURIComponent(id)}&sandbox=1`,
+        invoiceUrl: hosted.invoiceUrl,
         createdAt: nowIso,
         paidAt: null,
       },
-      accessToken,
+      ...(hosted.sandbox ? { accessToken } : {}),
     },
     200,
     cors
@@ -5426,7 +5712,7 @@ async function handleConfirmBillingInvoice(request, env, cors) {
   }
 
   const invoice = await env.DB.prepare(
-    'SELECT id, seller_id, kind, amount_cents, status, created_at, paid_at FROM billing_invoices WHERE id = ? LIMIT 1'
+    'SELECT id, seller_id, kind, amount_cents, status, invoice_url, created_at, paid_at FROM billing_invoices WHERE id = ? LIMIT 1'
   )
     .bind(invoiceId)
     .first();
@@ -5460,41 +5746,7 @@ async function handleConfirmBillingInvoice(request, env, cors) {
   }
 
   const nowMs = Date.now();
-  const paidAtIso = new Date(nowMs).toISOString();
-  const upd = await env.DB.prepare(
-    "UPDATE billing_invoices SET status = 'paid', paid_at = ? WHERE id = ? AND status != 'paid'"
-  )
-    .bind(paidAtIso, invoice.id)
-    .run();
-
-  if (upd.meta && upd.meta.changes === 1) {
-    if (invoice.kind === 'pro_monthly' || invoice.kind === 'pro_yearly') {
-      const currentSeller = await env.DB.prepare(`SELECT ${SELLER_SELECT_COLS} FROM sellers WHERE id = ?`)
-        .bind(sellerId)
-        .first();
-      const durationMs = invoice.kind === 'pro_yearly' ? 365 * 24 * 3600_000 : 30 * 24 * 3600_000;
-      const currentExpMs = currentSeller?.plan_expires_at ? Date.parse(currentSeller.plan_expires_at) : 0;
-      const baseMs = Number.isFinite(currentExpMs) && currentExpMs > nowMs ? currentExpMs : nowMs;
-      const nextExpMs = baseMs + durationMs;
-      const nextExpIso = new Date(nextExpMs).toISOString();
-      const nextGraceIso = new Date(nextExpMs + PRO_GRACE_MS).toISOString();
-
-      await env.DB.prepare(
-        "UPDATE sellers SET plan = 'pro', plan_expires_at = ?, grace_until = ? WHERE id = ?"
-      )
-        .bind(nextExpIso, nextGraceIso, sellerId)
-        .run();
-    } else if (invoice.kind === 'credits_topup') {
-      await grantCreditsBatchD1(
-        env,
-        sellerId,
-        Number(invoice.amount_cents),
-        'topup_invoice',
-        { invoiceId: invoice.id },
-        nowMs
-      );
-    }
-  }
+  const res = await settleBillingInvoiceD1(env, invoice, nowMs);
 
   const freshSeller = await env.DB.prepare(`SELECT ${SELLER_SELECT_COLS} FROM sellers WHERE id = ?`)
     .bind(sellerId)
@@ -5504,7 +5756,7 @@ async function handleConfirmBillingInvoice(request, env, cors) {
     .first();
   const storageUsedBytes = await getSellerStorageUsageBytesD1(env, sellerId);
   const freshInv = await env.DB.prepare(
-    'SELECT id, seller_id, kind, amount_cents, status, created_at, paid_at FROM billing_invoices WHERE id = ?'
+    'SELECT id, seller_id, kind, amount_cents, status, invoice_url, created_at, paid_at FROM billing_invoices WHERE id = ?'
   )
     .bind(invoice.id)
     .first();
@@ -5512,8 +5764,8 @@ async function handleConfirmBillingInvoice(request, env, cors) {
   return jsonResponse(
     {
       success: true,
-      alreadyPaid: false,
-      invoice: formatBillingInvoiceRow(freshInv || { ...invoice, status: 'paid', paid_at: paidAtIso }, false),
+      alreadyPaid: Boolean(res.alreadyPaid),
+      invoice: formatBillingInvoiceRow(freshInv || { ...invoice, status: 'paid', paid_at: res.paidAtIso || new Date(nowMs).toISOString() }, false),
       seller: freshSeller ? formatSeller(freshSeller, storageUsedBytes) : null,
       store: owned ? formatStoreRow(owned, env) : null,
     },
@@ -6022,8 +6274,8 @@ async function handleBuilderAiComplete(request, env, cors) {
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${openRouterKey}`,
-      'HTTP-Referer': 'https://zenxusbay.com',
-      'X-Title': 'ZenxusBay Store Engine',
+      'HTTP-Referer': String(env.OPENROUTER_HTTP_REFERER || getSiteBase(request, env)),
+      'X-Title': String(env.OPENROUTER_APP_TITLE || 'ZenxusBay Store Engine'),
     },
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),

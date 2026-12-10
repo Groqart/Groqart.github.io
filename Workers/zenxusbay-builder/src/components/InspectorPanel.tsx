@@ -37,7 +37,6 @@ import {
   FreeformSectionConfig,
   InteractionState,
   Locale,
-  PaymentGatewayId,
   ProductSku,
   SmartCardPreset,
   StoreDocument,
@@ -82,6 +81,10 @@ interface InspectorPanelProps {
   onForkNodePlugin: (pluginId: string, targetNodeId: string) => void;
   onUpgradeNodePlugin: (nodeId: string, latestPlugin: StorePlugin) => void;
   widthClass?: string;
+  mobileFocusedMode?: boolean;
+  onMoveSection?: (sectionId: string, direction: 'up' | 'down') => void;
+  onToggleSectionVisibility?: (sectionId: string) => void;
+  onOpenPublish?: () => void;
 }
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
@@ -103,6 +106,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onForkNodePlugin,
   onUpgradeNodePlugin,
   widthClass = 'w-[288px]',
+  mobileFocusedMode = false,
+  onMoveSection,
+  onToggleSectionVisibility,
+  onOpenPublish,
 }) => {
   const [newNavLink, setNewNavLink] = useState('');
   const selectedNode = doc.nodes[selectedId];
@@ -2794,59 +2801,30 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </label>
           ))}
 
-          {/* Crypto Payment Gateway */}
+          {/* Payment Gateway & Custom Domain moved to Vendor Dashboard */}
           <div className="pt-2 border-t border-white/[0.07] space-y-2">
-            <div className="flex items-center justify-between text-xs gap-2">
-              <span className="text-zinc-400">{tr(locale, 'paymentGatewayLabel')}</span>
-              <select
-                data-testid="inspector-payment-gateway"
-                value={doc.checkout.paymentGateway ?? 'nowpayments'}
-                onChange={(e) =>
-                  onUpdateDoc((prev) => ({
-                    ...prev,
-                    checkout: {
-                      ...prev.checkout,
-                      paymentGateway: e.target.value as PaymentGatewayId,
-                    },
-                  }))
-                }
-                className="w-32 bg-[#0E1014] border border-white/[0.1] rounded px-2 py-1 text-xs text-zinc-100"
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+              {locale === 'ru' ? 'Касса и домен магазина' : 'Store Checkout & Domain'}
+            </div>
+            <p className="text-[11px] text-zinc-400 leading-relaxed">
+              {locale === 'ru'
+                ? 'Платёжный шлюз (NOWPayments, Cryptomus, WalletConnect), ключи и DNS-домен настраиваются в кабинете продавца.'
+                : 'Payment gateway selection (NOWPayments, Cryptomus, WalletConnect), keys, and custom DNS live in Vendor Dashboard.'}
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              <a
+                href="/vendor?tab=payouts"
+                className="px-2.5 py-1.5 rounded bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/35 text-blue-200 text-[11px] font-semibold"
               >
-                <option value="nowpayments">NOWPayments</option>
-                <option value="cryptomus">Cryptomus</option>
-                <option value="walletconnect">WalletConnect</option>
-              </select>
+                {locale === 'ru' ? 'Касса и выплаты' : 'Payouts & Gateway'}
+              </a>
+              <a
+                href="/vendor?tab=domains"
+                className="px-2.5 py-1.5 rounded bg-white/10 hover:bg-white/15 text-zinc-200 text-[11px] font-semibold"
+              >
+                {locale === 'ru' ? 'Домен и DNS' : 'Domains & DNS'}
+              </a>
             </div>
-            <div className="flex items-center justify-between text-xs gap-2">
-              <span className="text-zinc-400">{tr(locale, 'paymentShopIdLabel')}</span>
-              <input
-                type="text"
-                value={doc.checkout.paymentShopId ?? ''}
-                placeholder="zx_merchant_01"
-                onChange={(e) =>
-                  onUpdateDoc((prev) => ({
-                    ...prev,
-                    checkout: { ...prev.checkout, paymentShopId: e.target.value },
-                  }))
-                }
-                className="w-32 bg-[#0E1014] border border-white/[0.1] rounded px-2 py-1 text-xs font-mono text-zinc-100"
-              />
-            </div>
-            <label className="flex items-center justify-between text-xs cursor-pointer">
-              <span className="text-zinc-300">{tr(locale, 'paymentTestModeLabel')}</span>
-              <input
-                type="checkbox"
-                data-testid="inspector-payment-test-mode"
-                checked={doc.checkout.paymentTestMode ?? false}
-                onChange={(e) =>
-                  onUpdateDoc((prev) => ({
-                    ...prev,
-                    checkout: { ...prev.checkout, paymentTestMode: e.target.checked },
-                  }))
-                }
-                className="accent-blue-500 w-3.5 h-3.5"
-              />
-            </label>
           </div>
 
           {/* Digital Fulfillment Method & Vault */}
@@ -2910,6 +2888,223 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       </div>
     );
   };
+
+  if (mobileFocusedMode) {
+    const mobileAccentSwatches = ['#059669', '#2563EB', '#7C3AED', '#DC2626', '#D97706', '#09090B'];
+    return (
+      <aside
+        aria-label="Mobile focused inspector"
+        data-testid="mobile-focused-properties"
+        className="w-full h-full bg-[#161920] flex flex-col overflow-hidden"
+      >
+        <div className="flex-1 overflow-y-auto p-4 space-y-5">
+          {/* 1. Hero Texts */}
+          <div className="p-3.5 rounded-xl bg-[#0E1014] border border-white/[0.08] space-y-3">
+            <div className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+              {locale === 'ru' ? 'Тексты Hero-экрана' : 'Hero Copy'}
+            </div>
+            <div className="space-y-1">
+              <label className="block text-[11px] text-zinc-400">
+                {tr(locale, 'headlineField')}
+              </label>
+              <input
+                type="text"
+                data-testid="mobile-hero-headline"
+                value={doc.hero.headline}
+                onChange={(e) =>
+                  onUpdateDoc((prev) => ({
+                    ...prev,
+                    hero: { ...prev.hero, headline: e.target.value },
+                  }))
+                }
+                className="w-full bg-[#161920] border border-white/[0.12] rounded-lg px-3 py-2 text-sm text-zinc-100"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="block text-[11px] text-zinc-400">
+                {tr(locale, 'subtitleField')}
+              </label>
+              <textarea
+                rows={3}
+                data-testid="mobile-hero-subtitle"
+                value={doc.hero.subtitle}
+                onChange={(e) =>
+                  onUpdateDoc((prev) => ({
+                    ...prev,
+                    hero: { ...prev.hero, subtitle: e.target.value },
+                  }))
+                }
+                className="w-full bg-[#161920] border border-white/[0.12] rounded-lg px-3 py-2 text-xs text-zinc-100 resize-none"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="block text-[11px] text-zinc-400">
+                {tr(locale, 'ctaLabelField')}
+              </label>
+              <input
+                type="text"
+                data-testid="mobile-hero-cta"
+                value={doc.hero.ctaLabel}
+                onChange={(e) =>
+                  onUpdateDoc((prev) => ({
+                    ...prev,
+                    hero: { ...prev.hero, ctaLabel: e.target.value },
+                  }))
+                }
+                className="w-full bg-[#161920] border border-white/[0.12] rounded-lg px-3 py-2 text-xs text-zinc-100"
+              />
+            </div>
+          </div>
+
+          {/* 2. Accent Color */}
+          <div className="p-3.5 rounded-xl bg-[#0E1014] border border-white/[0.08] space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+                {locale === 'ru' ? 'Акцентный цвет' : 'Accent Color'}
+              </span>
+              <span className="font-mono text-xs text-zinc-400 uppercase">
+                {doc.themeTokens.primaryAction}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {mobileAccentSwatches.map((hex) => {
+                const active = doc.themeTokens.primaryAction.toLowerCase() === hex.toLowerCase();
+                return (
+                  <button
+                    key={hex}
+                    type="button"
+                    aria-label={`Accent ${hex}`}
+                    onClick={() =>
+                      onUpdateDoc((prev) => ({
+                        ...prev,
+                        themeTokens: { ...prev.themeTokens, primaryAction: hex },
+                        hero: { ...prev.hero, ctaBg: hex },
+                        cartDrawer: { ...prev.cartDrawer, accentColor: hex },
+                      }))
+                    }
+                    style={{ backgroundColor: hex }}
+                    className={`w-8 h-8 rounded-lg border transition-transform ${
+                      active ? 'border-white ring-2 ring-blue-500 scale-105' : 'border-white/20'
+                    }`}
+                  />
+                );
+              })}
+              <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#161920] border border-white/12 text-xs text-zinc-200 cursor-pointer">
+                <input
+                  type="color"
+                  aria-label="Custom accent color"
+                  value={doc.themeTokens.primaryAction}
+                  onChange={(e) => {
+                    const hex = e.target.value;
+                    onUpdateDoc((prev) => ({
+                      ...prev,
+                      themeTokens: { ...prev.themeTokens, primaryAction: hex },
+                      hero: { ...prev.hero, ctaBg: hex },
+                      cartDrawer: { ...prev.cartDrawer, accentColor: hex },
+                    }));
+                  }}
+                  className="w-5 h-5 bg-transparent border-0 p-0 cursor-pointer"
+                />
+                <span>{locale === 'ru' ? 'Свой' : 'Pick'}</span>
+              </label>
+            </div>
+          </div>
+
+          {/* 3. Sections Visibility & Order */}
+          <div className="p-3.5 rounded-xl bg-[#0E1014] border border-white/[0.08] space-y-2.5">
+            <div className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+              {locale === 'ru' ? 'Секции и порядок' : 'Sections & Order'}
+            </div>
+            <div className="space-y-1.5">
+              {doc.pageOrder.map((sectionId, idx) => {
+                const node = doc.nodes[sectionId];
+                if (!node) return null;
+                return (
+                  <div
+                    key={sectionId}
+                    className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-[#161920] border border-white/[0.06]"
+                  >
+                    <span className={`text-xs font-medium truncate ${node.visible ? 'text-zinc-100' : 'text-zinc-500 line-through'}`}>
+                      {node.name}
+                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {onMoveSection && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            aria-label={`Move ${node.name} up`}
+                            onClick={() => onMoveSection(sectionId, 'up')}
+                            className="p-1.5 rounded bg-white/5 text-zinc-300 disabled:opacity-30"
+                          >
+                            <ArrowUp className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === doc.pageOrder.length - 1}
+                            aria-label={`Move ${node.name} down`}
+                            onClick={() => onMoveSection(sectionId, 'down')}
+                            className="p-1.5 rounded bg-white/5 text-zinc-300 disabled:opacity-30"
+                          >
+                            <ArrowDown className="w-3.5 h-3.5" />
+                          </button>
+                        </>
+                      )}
+                      {onToggleSectionVisibility && (
+                        <button
+                          type="button"
+                          onClick={() => onToggleSectionVisibility(sectionId)}
+                          className={`px-2 py-1 rounded text-[11px] font-semibold ${
+                            node.visible
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-zinc-800 text-zinc-400'
+                          }`}
+                        >
+                          {node.visible ? (locale === 'ru' ? 'Вкл' : 'On') : (locale === 'ru' ? 'Выкл' : 'Off')}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 4. Links to Vendor Studio + Publish */}
+          <div className="p-3.5 rounded-xl bg-[#0E1014] border border-white/[0.08] space-y-2.5">
+            <div className="text-[11px] text-zinc-400">
+              {locale === 'ru'
+                ? 'Домен и касса настраиваются в кабинете продавца:'
+                : 'Domain and payment gateway live in Vendor Dashboard:'}
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <a
+                href="/vendor?tab=domains"
+                className="py-2 px-3 rounded-lg bg-white/5 hover:bg-white/10 text-center text-xs font-medium text-zinc-200"
+              >
+                {locale === 'ru' ? 'Домены' : 'Domains'}
+              </a>
+              <a
+                href="/vendor?tab=payouts"
+                className="py-2 px-3 rounded-lg bg-white/5 hover:bg-white/10 text-center text-xs font-medium text-zinc-200"
+              >
+                {locale === 'ru' ? 'Касса' : 'Payouts'}
+              </a>
+            </div>
+            {onOpenPublish && (
+              <button
+                type="button"
+                onClick={onOpenPublish}
+                className="w-full py-2.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-semibold"
+              >
+                {tr(locale, 'publish')}
+              </button>
+            )}
+          </div>
+        </div>
+      </aside>
+    );
+  }
 
   return (
     <aside

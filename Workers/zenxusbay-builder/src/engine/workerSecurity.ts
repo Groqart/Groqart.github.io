@@ -178,3 +178,66 @@ export function maskWorkerError(err: unknown, env?: { ENVIRONMENT?: string }): s
   }
   return 'Internal builder service error.';
 }
+
+export function parseAiMarkupMultiplier(raw: unknown): number {
+  const parsed = Number(raw);
+  if (Number.isFinite(parsed) && parsed >= 1) return parsed;
+  return 2.0;
+}
+
+export function calculateAiCostCents(params: {
+  costUsd?: unknown;
+  promptTokens?: unknown;
+  completionTokens?: unknown;
+  markupMultiplier?: unknown;
+} = {}): { costCents: number; costSource: 'openrouter_usage' | 'token_estimate_fallback' } {
+  const markup =
+    Number.isFinite(Number(params.markupMultiplier)) && Number(params.markupMultiplier) >= 1
+      ? Number(params.markupMultiplier)
+      : 2.0;
+  if (typeof params.costUsd === 'number' && Number.isFinite(params.costUsd) && params.costUsd > 0) {
+    return {
+      costCents: Math.max(1, Math.round(params.costUsd * 100 * markup)),
+      costSource: 'openrouter_usage',
+    };
+  }
+  const estUsd =
+    Math.max(0, Number(params.promptTokens || 0)) * 0.00000015 +
+    Math.max(0, Number(params.completionTokens || 0)) * 0.0000006;
+  return {
+    costCents: Math.max(1, Math.round(estUsd * 100 * markup)),
+    costSource: 'token_estimate_fallback',
+  };
+}
+
+export function resolveOpenRouterPlatformModel(requestedModelRaw: unknown, envModelRaw: unknown): string {
+  const requested = typeof requestedModelRaw === 'string' ? requestedModelRaw.trim() : '';
+  if (requested && requested.includes('/')) {
+    return requested;
+  }
+  const envDefault = typeof envModelRaw === 'string' ? envModelRaw.trim() : '';
+  return envDefault || 'google/gemini-2.5-flash';
+}
+
+const RUNTIME_ONLY_DOC_KEYS = [
+  'customDomain',
+  'plan',
+  'planExpiresAt',
+  'graceUntil',
+  'gateway',
+  'gatewayApiKey',
+  'gatewaySecret',
+  'apiKey',
+  'secretKey',
+  'walletAddress',
+] as const;
+
+export function stripRuntimeConfigFromDoc<T extends Record<string, unknown>>(doc: T): T {
+  const clean = { ...doc } as Record<string, unknown>;
+  for (const key of RUNTIME_ONLY_DOC_KEYS) {
+    if (key in clean) {
+      delete clean[key];
+    }
+  }
+  return clean as T;
+}

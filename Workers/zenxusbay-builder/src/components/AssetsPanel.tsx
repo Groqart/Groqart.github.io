@@ -306,7 +306,7 @@ export const AssetsPanel: React.FC<AssetsPanelProps> = ({
                         onClick={() => onInsertSkuCard(sku)}
                         title={`Add ${sku.title} card to grid`}
                         aria-label={`Add ${sku.title} to grid`}
-                        className="absolute top-1 right-1 w-5 h-5 rounded bg-zinc-900/80 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-blue-600 transition-opacity"
+                        className="absolute top-1 right-1 w-5 h-5 rounded bg-zinc-900/90 text-white flex items-center justify-center opacity-100 hover:bg-blue-600 transition-colors"
                       >
                         <Plus className="w-3 h-3" />
                       </button>

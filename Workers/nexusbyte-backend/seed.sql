@@ -14,14 +14,62 @@ INSERT OR IGNORE INTO sellers (id, display_name, wallet_address, balance_cents, 
   ('vendor_satoshi_forge', 'SatoshiForge Systems', '0x2222222222222222222222222222222222222222', 0, 1),
   ('vendor_polygon_studio', 'PolygonArts Interactive', '0x3333333333333333333333333333333333333333', 0, 1);
 
+INSERT OR IGNORE INTO stores (
+  id, owner_id, name, slug, custom_domain, dns_verified, ssl_status,
+  is_public_in_feed, theme_config, gateway, wallet_address, preferred_currency
+) VALUES
+  (
+    'store_vendor_alex_dev',
+    'vendor_alex_dev',
+    'Vortex Labs',
+    'vortex-labs',
+    NULL,
+    0,
+    'none',
+    1,
+    '{"template":"featured_hero","templateId":"dev-saas","accentColor":"#3B82F6","defaultTheme":"dark","heroTitle":"Vortex Labs — Full-Stack Boilerplates & UI Kits","heroSubtitle":"Ship production software faster with audited React & Next.js kits.","heroCtaLabel":"Browse Releases","hasCustomApiKey":false}',
+    'nowpayments',
+    '0x1111111111111111111111111111111111111111',
+    'USDT'
+  ),
+  (
+    'store_vendor_satoshi_forge',
+    'vendor_satoshi_forge',
+    'SatoshiForge Systems',
+    'satoshi-forge',
+    NULL,
+    0,
+    'none',
+    1,
+    '{"template":"developer_portfolio","templateId":"dev-saas","accentColor":"#10B981","defaultTheme":"dark","heroTitle":"SatoshiForge — Automation & Quantitative Infrastructure","heroSubtitle":"Low-latency Rust bots, trading engines, and anti-detect APIs.","heroCtaLabel":"Inspect Tools","hasCustomApiKey":false}',
+    'nowpayments',
+    '0x2222222222222222222222222222222222222222',
+    'USDT'
+  ),
+  (
+    'store_vendor_polygon_studio',
+    'vendor_polygon_studio',
+    'PolygonArts Interactive',
+    'polygon-arts',
+    NULL,
+    0,
+    'none',
+    1,
+    '{"template":"minimal_grid","templateId":"ui-assets","accentColor":"#F59E0B","defaultTheme":"dark","heroTitle":"PolygonArts — Rigged 3D Assets & Shaders","heroSubtitle":"AAA Unreal Engine 5, Unity, and Blender production packs.","heroCtaLabel":"View Assets","hasCustomApiKey":false}',
+    'nowpayments',
+    '0x3333333333333333333333333333333333333333',
+    'USDT'
+  );
+
 INSERT OR IGNORE INTO products (
-  id, seller_id, title, slug, price_cents, b2_file_key, file_name, file_size,
-  category, tagline, description, version, delivery_type, tags_json, features_json,
-  banner_gradient, code_snippet_json, status, created_at
+  id, seller_id, store_id, title, slug, price_cents, b2_file_key, file_name, file_size,
+  category, tagline, description, version, delivery_type, preview_media_url, preview_images_json,
+  tags_json, features_json, banner_gradient, code_snippet_json, status, created_at
 ) VALUES
   (
     'prod_hypersaas_next15',
     'vendor_alex_dev',
+    'store_vendor_alex_dev',
     'HyperSaaS - Next.js 15 Full-Stack AI Boilerplate',
     'hypersaas-next15',
     8900,
@@ -33,6 +81,8 @@ INSERT OR IGNORE INTO products (
     'The modern developer boilerplate built on Next.js 15 App Router, React 19, Tailwind CSS v4, Prisma ORM, Server Actions, NOWPayments crypto checkout, and Stripe. Fully typed with TypeScript and production-grade security headers.',
     'v2.4.1',
     'both',
+    '/assets/products/hypersaas.jpg',
+    '["/assets/products/hypersaas.jpg"]',
     '["Next.js 15","TypeScript","Tailwind v4","NOWPayments","Prisma","AI SDK"]',
     '["Next.js 15 App Router with Turbopack & React 19 Server Components","Plug-and-play NOWPayments Crypto & Stripe Dual Payment System","Role-based Access Control (RBAC) & Magic Link Authentication","AI Text & Image streaming pipeline ready out-of-the-box","Lifetime updates and private GitHub access included"]',
     'from-blue-600 via-indigo-600 to-purple-700',
@@ -43,6 +93,7 @@ INSERT OR IGNORE INTO products (
   (
     'prod_telebot_sniper',
     'vendor_satoshi_forge',
+    'store_vendor_satoshi_forge',
     'TeleBot Sniper - Telegram Crypto & DEX Trading Engine',
     'telebot-sniper',
     14900,
@@ -54,6 +105,8 @@ INSERT OR IGNORE INTO products (
     'Ultra-fast asynchronous Telegram bot for monitoring liquidity pools, token snipes, limit orders, and automated take-profit / stop-loss tracking across Uniswap, Raydium, and PancakeSwap.',
     'v3.2.0',
     'both',
+    '/assets/products/telebot-sniper.jpg',
+    '["/assets/products/telebot-sniper.jpg"]',
     '["Python 3.12","Telegram API","WebSockets","Raydium","AsyncIO"]',
     '["Sub-50ms mempool scanning with private RPC failover","Multi-wallet management with encrypted keystore","Interactive Telegram UI with custom inline keyboards & charts","Anti-MEV sandwich protection and simulated gas bumping","One-click Docker compose deployment included"]',
     'from-emerald-600 via-teal-600 to-cyan-700',
@@ -64,6 +117,7 @@ INSERT OR IGNORE INTO products (
   (
     'prod_cybermech_3d',
     'vendor_polygon_studio',
+    'store_vendor_polygon_studio',
     'CyberMech 2099 - Rigged & Animated 3D Sci-Fi Asset Pack',
     'cybermech-2099',
     4500,
@@ -75,6 +129,8 @@ INSERT OR IGNORE INTO products (
     'Modular sci-fi bipedal battle mech rigged for Unreal Engine 5, Unity, and Blender. Includes 4 distinct camouflage skins, modular weaponry (plasma cannon, railgun, shield), and 35 animations.',
     'v1.5.0',
     'file',
+    '/assets/products/cybermech-2099.jpg',
+    '["/assets/products/cybermech-2099.jpg"]',
     '["Unreal Engine 5","Blender","Unity","FBX","4K PBR","Mocap"]',
     '["UE5 Control Rig and Unity Mecanim compatible skeleton","4K UDIM textures (BaseColor, Metallic, Roughness, Normal, Emissive)","3 LOD levels (LOD0: 48k tris, LOD1: 22k tris, LOD2: 8k tris)","Custom sounds FX for footsteps, firing, and hydraulic servos included"]',
     'from-amber-600 via-orange-600 to-rose-700',
@@ -85,6 +141,7 @@ INSERT OR IGNORE INTO products (
   (
     'prod_rust_arbitrage',
     'vendor_satoshi_forge',
+    'store_vendor_satoshi_forge',
     'Fintech Quantum - Rust High-Frequency DEX/CEX Arbitrageur',
     'fintech-quantum-rust',
     29900,
@@ -96,6 +153,8 @@ INSERT OR IGNORE INTO products (
     'Engineered in Rust with Tokio and zero-allocation parsing. Connects via direct WebSocket feeds to Binance, Bybit, OKX, and Raydium. Includes mathematical profit simulation and slippage guard.',
     'v4.0.2',
     'both',
+    '/assets/products/fintech-quantum.jpg',
+    '["/assets/products/fintech-quantum.jpg"]',
     '["Rust","Tokio","HFT","Arbitrage","Zero-Allocation","WebSockets"]',
     '["Microsecond execution times with lock-free ring buffers","Triangular cross-pair pathfinding algorithm with graph theory","Direct order book level 2 & level 3 delta reconstitution","Configurable risk parameters and emergency stop triggers"]',
     'from-violet-600 via-purple-600 to-indigo-800',
@@ -106,6 +165,7 @@ INSERT OR IGNORE INTO products (
   (
     'prod_aura_ui_system',
     'vendor_alex_dev',
+    'store_vendor_alex_dev',
     'Aura UI Pro - Enterprise Figma System & React 19 Components',
     'aura-ui-pro',
     6900,
@@ -117,6 +177,8 @@ INSERT OR IGNORE INTO products (
     'The comprehensive UI kit for enterprise applications, Web3 dashboards, and developer portals. Auto-layout 5.0, variables token system, dark/light modes, WCAG AAA accessibility, and direct React source code.',
     'v3.1.0',
     'file',
+    '/assets/products/aura-ui-pro.jpg',
+    '["/assets/products/aura-ui-pro.jpg"]',
     '["Figma","React 19","Tailwind CSS","Design Tokens","Accessibility"]',
     '["1,400+ auto-layout components with interactive states","Semantic token system mapped 1:1 with Tailwind CSS v4 variables","45 full-page responsive dashboard templates included","Direct copy-paste React 19 + TypeScript components"]',
     'from-fuchsia-600 via-pink-600 to-rose-600',
@@ -127,6 +189,7 @@ INSERT OR IGNORE INTO products (
   (
     'prod_omniscrape_cloud',
     'vendor_satoshi_forge',
+    'store_vendor_satoshi_forge',
     'OmniScrape Engine - Anti-Detect Scraping API & Headless Proxy',
     'omniscrape-engine',
     11900,
@@ -138,6 +201,8 @@ INSERT OR IGNORE INTO products (
     'High-throughput web scraping daemon built in Go. Emulates genuine Chrome canvas fingerprints, WebGL shaders, audio contexts, and bypasses Cloudflare, Datadome, and Akamai challenges.',
     'v2.1.0',
     'both',
+    '/assets/products/omniscrape-engine.jpg',
+    '["/assets/products/omniscrape-engine.jpg"]',
     '["Go (Golang)","Playwright","Fingerprinting","Cloudflare Bypass","Microservice"]',
     '["Dynamic WebGL & Canvas noise generation for zero fingerprint detection","Rotating proxy pool manager with latency-based routing","REST & gRPC endpoints with automatic retry backoff","Resource saving mode: blocks images/fonts automatically for 5x speed"]',
     'from-sky-600 via-blue-600 to-cyan-700',

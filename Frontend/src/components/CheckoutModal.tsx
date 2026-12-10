@@ -51,6 +51,12 @@ export const CheckoutModal: React.FC = () => {
       : storeContext?.gateway === 'walletconnect'
       ? 'Direct Smart Contract Checkout'
       : 'NOWPayments Crypto Checkout';
+  const invoiceHint =
+    storeContext?.gateway === 'cryptomus'
+      ? 'Exact crypto rate & network fee are locked on your Cryptomus invoice.'
+      : storeContext?.gateway === 'walletconnect'
+      ? 'Connect your wallet and sign the direct on-chain transfer on the next step.'
+      : 'Exact crypto rate & network fee are locked on the NOWPayments Hosted Invoice.';
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -109,7 +115,13 @@ export const CheckoutModal: React.FC = () => {
               </h3>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
                 {storeContext?.hasApiKey
-                  ? 'Direct Merchant Gateway · 0% Platform Fee · Instant Delivery'
+                  ? `Direct ${
+                      storeContext.gateway === 'cryptomus'
+                        ? 'Cryptomus'
+                        : storeContext.gateway === 'walletconnect'
+                        ? 'WalletConnect'
+                        : 'NOWPayments'
+                    } Gateway · 0% Platform Fee · Instant Delivery`
                   : '1-Click Guest Invoice · Instant Digital Delivery'}
               </p>
             </div>
@@ -270,7 +282,7 @@ export const CheckoutModal: React.FC = () => {
               className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 placeholder-slate-400 focus:border-cyan-500 focus:outline-none dark:border-slate-800 dark:bg-slate-950 dark:text-white dark:placeholder-slate-500"
             />
             <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-              Exact crypto amount &amp; network fee are locked on the Hosted Invoice.
+              {invoiceHint}
             </p>
           </div>
 

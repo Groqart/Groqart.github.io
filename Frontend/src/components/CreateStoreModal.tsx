@@ -465,11 +465,13 @@ export const CreateStoreModal: React.FC = () => {
               </div>
             )}
 
-            {/* Step 2: 5 Store Engine 2.0 Digital Presets + Blank ("Start from Scratch") */}
+            {/* Step 2: 3 Store Engine 2.0 Digital Presets + Blank ("Start from Scratch") */}
             {step === 2 && (
               <div className="space-y-4 text-xs">
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                  {DIGITAL_TEMPLATES.map((preset) => {
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {DIGITAL_TEMPLATES.filter((preset) =>
+                    ['dev-saas', 'ui-assets', 'creator-flagship'].includes(preset.id)
+                  ).map((preset) => {
                     const selected = templateId === preset.id;
                     return (
                       <button

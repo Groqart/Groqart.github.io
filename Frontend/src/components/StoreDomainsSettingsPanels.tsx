@@ -282,10 +282,10 @@ export const StoreDomainsPanel: React.FC = () => {
               <span className="text-[11px] text-slate-500">Default Subdomain Active</span>
             )}
           </div>
-          <div className="grid grid-cols-3 gap-2 font-mono text-[11px] text-slate-600 dark:text-slate-300 pt-1">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 font-mono text-[11px] text-slate-600 dark:text-slate-300 pt-1">
             <div>Type: CNAME</div>
             <div>Host: @ or shop</div>
-            <div className="truncate">Target: shops.{MARKETPLACE_DOMAIN}</div>
+            <div className="break-all">Target: shops.{MARKETPLACE_DOMAIN}</div>
           </div>
         </div>
       </div>

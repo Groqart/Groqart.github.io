@@ -38,6 +38,7 @@ import {
   getVendorStatsFromStore,
   handleStoreWebhookInStore,
   linkEmailInStore,
+  listPublicStoresInStore,
   loginWithPasswordInStore,
   loginWithTelegramInStore,
   maskEmail,
@@ -1160,4 +1161,42 @@ test('Milestone 6: BYOG merchant_direct 0% fee routing & HMAC webhook verificati
   );
   assert.equal(repeatHook.status, 200);
   assert.equal(store.transactions.get(orderId)!.licenseKey, tx.licenseKey);
+});
+
+test('Vecha 1 coverage: replacingProductId at 95% quota, nextCreditExpiryAt billing field, and featured stores list', () => {
+  const store = createMarketplaceStore();
+  const seller = setupVendor(store, 'quota95@zenxus.dev', 'QuotaStudio', true);
+
+  // Use ~95% of 1 GB Free quota (975 MB)
+  const k = uploadFakeFile(store, seller.id, 'big-v1.zip', 1024);
+  const created = createProductInStore(store, seller, {
+    title: 'Heavy Package',
+    priceUSD: 49,
+    b2_file_key: k,
+    fileName: 'big-v1.zip',
+  });
+  assert.equal(created.status, 201);
+  const prodId = String(created.body.id);
+  const prod = store.products.find((p) => p.id === prodId)!;
+  prod.fileSizeBytes = 975 * 1024 * 1024;
+
+  // Uploading a 200 MB replacement WITHOUT replacingProductId fails with 413
+  const noReplace = checkSellerStorageQuotaInStore(store, seller, 200 * 1024 * 1024);
+  assert.equal(noReplace.ok, false);
+  if (!noReplace.ok) assert.equal(noReplace.status, 413);
+
+  // Uploading a 200 MB replacement WITH replacingProductId succeeds
+  const withReplace = checkSellerStorageQuotaInStore(store, seller, 200 * 1024 * 1024, prodId);
+  assert.equal(withReplace.ok, true);
+
+  // Topup credits -> billing summary includes earliest active batch expiresAt
+  const inv = createCreditsTopupInvoiceInStore(store, seller.id, 10, false);
+  confirmBillingInvoiceInStore(store, String((inv.body.invoice as { id: string }).id), seller.id);
+  const billing = getVendorBillingSummaryInStore(store, seller.id);
+  assert.ok(typeof billing.body.nextCreditExpiryAt === 'string');
+
+  // Public stores showcase skips hidden stores and lists public ones
+  const stores = listPublicStoresInStore(store);
+  assert.ok(stores.length >= 1);
+  assert.ok(stores.every((s) => s.slug && s.name));
 });

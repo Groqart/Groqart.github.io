@@ -28,6 +28,7 @@ import { SUPPORTED_CRYPTO } from '../utils/nowpaymentsLogic';
 import { ReportProductModal } from '../components/ReportProductModal';
 import type {
   CryptoCurrency,
+  PaymentGatewayId,
   Product,
   ProductChangelog,
   ProductLicenseTier,
@@ -72,6 +73,12 @@ export default function ProductRoute() {
   const [selectedTierId, setSelectedTierId] = useState<string>('');
   const [copiedSnippet, setCopiedSnippet] = useState(false);
   const [showReportModal, setShowReportModal] = useState(false);
+  const [storeGatewayInfo, setStoreGatewayInfo] = useState<{
+    storeName: string;
+    storeSlug: string;
+    gateway: PaymentGatewayId;
+    hasApiKey: boolean;
+  } | null>(null);
 
   const fetchProductDetail = useCallback(async () => {
     if (!id) return;
@@ -94,6 +101,21 @@ export default function ProductRoute() {
           );
           setReviews(Array.isArray(data.reviews) ? data.reviews : []);
           setNotFound(false);
+          if (data.product.storeSlug) {
+            fetch(`${API_BASE}/api/stores/${encodeURIComponent(data.product.storeSlug)}`)
+              .then((r) => (r.ok ? r.json() : null))
+              .then((sData) => {
+                if (sData?.store?.paymentConfig) {
+                  setStoreGatewayInfo({
+                    storeName: sData.store.name,
+                    storeSlug: sData.store.slug,
+                    gateway: sData.store.paymentConfig.gateway || 'nowpayments',
+                    hasApiKey: Boolean(sData.store.paymentConfig.hasApiKey),
+                  });
+                }
+              })
+              .catch(() => {});
+          }
         }
       }
     } catch {
@@ -222,7 +244,19 @@ export default function ProductRoute() {
 
       {/* Hero Banner Card */}
       <div className={`relative overflow-hidden rounded-2xl border border-slate-800 bg-gradient-to-br ${product.bannerGradient} p-6 sm:p-8 mb-8 shadow-xl`}>
-        <div className="absolute inset-0 bg-[radial-gradient(#fff_1px,transparent_1px)] [background-size:20px_20px] opacity-15" />
+        {product.previewMediaUrl ? (
+          <>
+            <img
+              src={product.previewMediaUrl}
+              alt={product.title}
+              className="absolute inset-0 h-full w-full object-cover opacity-40"
+              referrerPolicy="no-referrer"
+            />
+            <div className="absolute inset-0 bg-gradient-to-r from-slate-950/90 via-slate-950/75 to-slate-950/55" />
+          </>
+        ) : (
+          <div className="absolute inset-0 bg-[radial-gradient(#fff_1px,transparent_1px)] [background-size:20px_20px] opacity-15" />
+        )}
         <div className="relative z-10 max-w-4xl">
           <div className="flex flex-wrap items-center gap-2 mb-3">
             <span className="rounded-full bg-slate-950/75 px-3 py-1 text-xs font-semibold text-white border border-white/10">
@@ -524,7 +558,14 @@ export default function ProductRoute() {
             <div className="space-y-2.5">
               <button
                 type="button"
-                onClick={() => initiateBuy(product, selectedCrypto, { selectedTier: activeTier })}
+                onClick={() =>
+                  initiateBuy(product, selectedCrypto, {
+                    selectedTier: activeTier,
+                    storeContext: storeGatewayInfo
+                      ? { ...storeGatewayInfo, isStandalone: false }
+                      : undefined,
+                  })
+                }
                 className="w-full flex items-center justify-center gap-2 rounded-xl bg-[#0EA5E9] py-3 text-sm font-bold text-white shadow-sm hover:bg-[#0284C7] transition cursor-pointer"
               >
                 <Zap className="h-4 w-4 text-cyan-100" />
@@ -545,7 +586,13 @@ export default function ProductRoute() {
             <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-2.5 text-xs text-slate-600 dark:text-slate-300">
               <div className="flex items-start gap-2.5">
                 <ShieldCheck className="h-4 w-4 text-emerald-500 dark:text-emerald-400 shrink-0 mt-0.5" />
-                <span>Verified NOWPayments HMAC-SHA512 IPN settlement</span>
+                <span>
+                  {storeGatewayInfo?.gateway === 'cryptomus'
+                    ? 'Verified Cryptomus merchant invoice & webhook settlement'
+                    : storeGatewayInfo?.gateway === 'walletconnect'
+                    ? 'Direct WalletConnect on-chain settlement'
+                    : 'Verified NOWPayments HMAC-SHA512 IPN settlement'}
+                </span>
               </div>
               {product.deliveryType !== 'license_key' && (
                 <div className="flex items-start gap-2.5">

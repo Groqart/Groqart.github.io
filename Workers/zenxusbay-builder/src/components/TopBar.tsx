@@ -92,6 +92,7 @@ interface TopBarProps {
   pages?: Record<string, StorePage>;
   activePage?: PageTemplateId;
   onPageChange?: (page: PageTemplateId) => void;
+  isMobileViewport?: boolean;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -143,6 +144,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   pages,
   activePage = 'home',
   onPageChange,
+  isMobileViewport = false,
 }) => {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const [compactMenuTab, setCompactMenuTab] = useState<string>('File');
@@ -198,7 +200,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           icon: <Ruler className="w-3.5 h-3.5" />,
           action: onToggleGuides,
         },
-        ...(complexity === 'pro'
+        ...(!isMobileViewport && complexity === 'pro'
           ? [
               {
                 label: tr(locale, 'splitResponsive'),
@@ -239,7 +241,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           icon: <Sparkles className="w-3.5 h-3.5 text-violet-400" />,
           action: onOpenAiAudit,
         },
-        ...(complexity === 'pro'
+        ...(!isMobileViewport && complexity === 'pro'
           ? [
               {
                 label: tr(locale, 'aiProviderSettingsBtn'),
@@ -248,11 +250,15 @@ export const TopBar: React.FC<TopBarProps> = ({
               },
             ]
           : []),
-        {
-          label: complexity === 'pro' ? tr(locale, 'switchToLite') : tr(locale, 'switchToPro'),
-          icon: <Layers className="w-3.5 h-3.5" />,
-          action: () => onComplexityChange(complexity === 'pro' ? 'lite' : 'pro'),
-        },
+        ...(!isMobileViewport
+          ? [
+              {
+                label: complexity === 'pro' ? tr(locale, 'switchToLite') : tr(locale, 'switchToPro'),
+                icon: <Layers className="w-3.5 h-3.5" />,
+                action: () => onComplexityChange(complexity === 'pro' ? 'lite' : 'pro'),
+              },
+            ]
+          : []),
       ],
     },
     {
@@ -290,10 +296,10 @@ export const TopBar: React.FC<TopBarProps> = ({
             </svg>
           </div>
           <span className="font-display font-bold tracking-tight text-[12px] 2xl:text-[13px] text-white whitespace-nowrap">
-            ZENXUS <span className="text-blue-400">ENGINE</span>
+            ZENXUS <span className="hidden sm:inline text-blue-400">ENGINE</span>
           </span>
           {storeSlug && (
-            <span className="hidden md:inline-block px-1.5 py-0.5 rounded bg-white/[0.05] border border-white/10 font-mono text-[10px] text-zinc-300 max-w-[110px] truncate">
+            <span className="hidden sm:inline-block px-1.5 py-0.5 rounded bg-white/[0.05] border border-white/10 font-mono text-[10px] text-zinc-300 max-w-[96px] truncate">
               /{storeSlug}
             </span>
           )}
@@ -500,10 +506,32 @@ export const TopBar: React.FC<TopBarProps> = ({
       </div>
 
       <div className="flex items-center gap-1 shrink-0">
+        {/* Mobile Undo/Redo quick buttons */}
+        <div className="flex lg:hidden items-center gap-0.5">
+          <button
+            type="button"
+            aria-label={tr(locale, 'undo')}
+            disabled={!canUndo}
+            onClick={onUndo}
+            className="p-1.5 rounded text-zinc-300 hover:bg-white/10 disabled:opacity-30"
+          >
+            <Undo2 className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            aria-label={tr(locale, 'redo')}
+            disabled={!canRedo}
+            onClick={onRedo}
+            className="p-1.5 rounded text-zinc-300 hover:bg-white/10 disabled:opacity-30"
+          >
+            <Redo2 className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
         <div
           role="group"
           aria-label="Responsive breakpoint"
-          className="flex items-center bg-[#0D0F13] border border-white/[0.08] rounded-md p-0.5 relative"
+          className="hidden lg:flex items-center bg-[#0D0F13] border border-white/[0.08] rounded-md p-0.5 relative"
         >
           {(
             [
@@ -602,7 +630,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         <div
           role="group"
           aria-label="Canvas mode"
-          className="flex items-center bg-[#0D0F13] border border-white/[0.08] rounded-md p-0.5 text-xs"
+          className="hidden lg:flex items-center bg-[#0D0F13] border border-white/[0.08] rounded-md p-0.5 text-xs"
         >
           <button
             type="button"
@@ -632,7 +660,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         </div>
 
         {complexity === 'lite' ? (
-          <div className="relative">
+          <div className="relative hidden lg:block">
             <button
               type="button"
               data-testid="lite-ai-assistant-btn"
@@ -867,7 +895,8 @@ export const TopBar: React.FC<TopBarProps> = ({
           type="button"
           onClick={() => onCanvasModeChange(canvasMode === 'preview' ? 'design' : 'preview')}
           aria-pressed={canvasMode === 'preview'}
-          className={`px-2.5 py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 border ${
+          title={canvasMode === 'preview' ? tr(locale, 'exitPreviewBtn') : tr(locale, 'preview')}
+          className={`px-2 sm:px-2.5 py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 border ${
             canvasMode === 'preview'
               ? 'bg-blue-600 border-blue-500 text-white'
               : 'bg-[#1B1F27] border-white/10 text-zinc-200 hover:bg-zinc-800'
@@ -876,12 +905,12 @@ export const TopBar: React.FC<TopBarProps> = ({
           {canvasMode === 'preview' ? (
             <>
               <Eye className="w-3.5 h-3.5" />
-              <span>{tr(locale, 'exitPreviewBtn')}</span>
+              <span className="hidden sm:inline">{tr(locale, 'exitPreviewBtn')}</span>
             </>
           ) : (
             <>
               <Play className="w-3.5 h-3.5 fill-current" />
-              <span>{tr(locale, 'preview')}</span>
+              <span className="hidden sm:inline">{tr(locale, 'preview')}</span>
             </>
           )}
         </button>
@@ -889,7 +918,8 @@ export const TopBar: React.FC<TopBarProps> = ({
         <div
           role="group"
           aria-label="Editor complexity mode"
-          className="flex items-center bg-[#0D0F13] border border-white/[0.08] rounded-md p-0.5 text-xs"
+          title={locale === 'ru' ? 'Переключатель IDE плагинов, логики событий и экспериментов' : 'Advanced mode: Plugin IDE, Event Logic & Experiments'}
+          className="hidden lg:flex items-center bg-[#0D0F13] border border-white/[0.08] rounded-md p-0.5 text-xs"
         >
           <button
             type="button"
@@ -911,7 +941,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 : 'text-zinc-400 hover:text-zinc-200'
             }`}
           >
-            Pro
+            {locale === 'ru' ? 'Pro · Продв.' : 'Pro'}
           </button>
         </div>
 
@@ -919,7 +949,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           type="button"
           data-testid="topbar-publish-btn"
           onClick={onOpenPublish}
-          className="px-3 py-1.5 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs transition-colors whitespace-nowrap shrink-0"
+          className="px-2.5 sm:px-3 py-1.5 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs transition-colors whitespace-nowrap shrink-0"
         >
           {tr(locale, 'publish')}
         </button>

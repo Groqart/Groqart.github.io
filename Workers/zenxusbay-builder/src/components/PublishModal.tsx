@@ -37,11 +37,12 @@ interface PublishModalProps {
   locale: Locale;
   pluginRegistry: Record<string, StorePlugin>;
   storeSlug?: string;
+  customDomainName?: string | null;
   templateId?: DigitalTemplateMode;
+  embedded?: boolean;
   onPublished?: (publishedAt: string) => void;
   onUpdateWebhooks: (patch: Partial<WebhookConfig>) => void;
   onUpdateOgMeta?: (patch: { ogTitle?: string; ogDescription?: string }) => void;
-  onUpdateCustomDomain?: (customDomain: StoreDocument['customDomain']) => void;
   onClose: () => void;
 }
 
@@ -51,20 +52,18 @@ export const PublishModal: React.FC<PublishModalProps> = ({
   locale,
   pluginRegistry,
   storeSlug,
+  customDomainName,
   templateId = 'dev-saas',
+  embedded = false,
   onPublished,
   onUpdateWebhooks,
   onUpdateOgMeta,
-  onUpdateCustomDomain,
   onClose,
 }) => {
   const [activeTab, setActiveTab] = useState<'summary' | 'webhooks' | 'react' | 'html' | 'json'>('summary');
   const [copied, setCopied] = useState<string | null>(null);
   const [publishing, setPublishing] = useState(false);
   const [publishError, setPublishError] = useState<string | null>(null);
-  const [domainInput, setDomainInput] = useState(doc.customDomain?.domain ?? '');
-  const [domainBusy, setDomainBusy] = useState(false);
-  const [domainInstructions, setDomainInstructions] = useState<string | null>(null);
   const [publishResult, setPublishResult] = useState<{
     slug: string;
     liveUrl: string;
@@ -141,49 +140,6 @@ export const PublishModal: React.FC<PublishModalProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  const handleVerifyDomain = async () => {
-    const clean = domainInput.trim();
-    if (!clean) return;
-    setDomainBusy(true);
-    try {
-      const rawApiUrl = (import.meta.env.VITE_API_URL || '').trim();
-      const apiBase =
-        !rawApiUrl || rawApiUrl.includes('your-worker.workers.dev')
-          ? ''
-          : rawApiUrl.replace(/\/+$/, '');
-      const res = await fetch(`${apiBase}/api/vendor/store/verify-dns`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...getAuthHeaders(),
-        },
-        body: JSON.stringify({ domain: clean, storeSlug }),
-      });
-      const data = await res.json();
-      if (res.ok && (data.domain || data.verified !== undefined)) {
-        const verifiedDomain = data.domain || clean;
-        const cnameHint = data.cnameTarget ? `CNAME @ -> ${data.cnameTarget}` : 'CNAME @ -> shops.nexusbyte.de5.net';
-        const msg =
-          data.message ||
-          (data.verified ? 'DNS Verified & Bound' : `Pending DNS propagation (${cnameHint})`);
-        setDomainInstructions(msg);
-        onUpdateCustomDomain?.({
-          domain: verifiedDomain,
-          verified: Boolean(data.verified),
-          verifiedAt: data.verified ? (data.checkedAt || new Date().toISOString()) : undefined,
-          recordType: 'CNAME',
-          lastCheckedStatus: msg,
-        });
-      } else {
-        setDomainInstructions(data.error || 'Could not verify DNS record yet.');
-      }
-    } catch {
-      setDomainInstructions('Unable to reach DNS verification endpoint.');
-    } finally {
-      setDomainBusy(false);
-    }
-  };
-
   const customPages = Object.values(doc.pages ?? {}).filter(
     (p) => p.id !== 'home' && !p.isSystemTemplate && p.slug,
   );
@@ -196,25 +152,23 @@ export const PublishModal: React.FC<PublishModalProps> = ({
     includeSchemaOrg: true,
   };
 
-  return (
+  const innerCard = (
     <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={tr(locale, 'publishModalTitle')}
-      className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
-      onClick={onClose}
+      onClick={(e) => e.stopPropagation()}
+      className={
+        embedded
+          ? 'w-full h-full bg-[#161920] flex flex-col overflow-hidden'
+          : 'w-full max-w-3xl bg-[#161920] border border-white/12 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]'
+      }
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-3xl bg-[#161920] border border-white/12 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]"
-      >
-        <div className="px-5 py-3.5 border-b border-white/[0.08] flex items-center justify-between shrink-0">
-          <div className="flex items-center gap-2">
-            <Rocket className="w-4 h-4 text-emerald-400" />
-            <h2 className="text-sm font-semibold text-white">
-              {tr(locale, 'publishModalTitle')}
-            </h2>
-          </div>
+      <div className="px-4 sm:px-5 py-3.5 border-b border-white/[0.08] flex items-center justify-between shrink-0">
+        <div className="flex items-center gap-2">
+          <Rocket className="w-4 h-4 text-emerald-400" />
+          <h2 className="text-sm font-semibold text-white">
+            {tr(locale, 'publishModalTitle')}
+          </h2>
+        </div>
+        {!embedded && (
           <button
             type="button"
             aria-label="Close publish modal"
@@ -223,7 +177,8 @@ export const PublishModal: React.FC<PublishModalProps> = ({
           >
             <X className="w-4 h-4" />
           </button>
-        </div>
+        )}
+      </div>
 
         <div className="flex items-center gap-1 px-5 pt-2 bg-[#12151B] border-b border-white/[0.08] text-xs shrink-0 overflow-x-auto">
           {(
@@ -257,11 +212,11 @@ export const PublishModal: React.FC<PublishModalProps> = ({
               <p className="text-zinc-300 leading-relaxed">
                 {locale === 'ru' ? (
                   <>
-                    Витрина <strong className="text-white">{doc.header.brandName}</strong> опубликована в D1 с {visibleCards} активными карточками товаров, токенами (<span className="font-mono text-zinc-200">{doc.themeTokens.primaryAction}</span>) и крипто-оплатой NOWPayments.
+                    Витрина <strong className="text-white">{doc.header.brandName}</strong> опубликована в D1 с {visibleCards} активными карточками товаров и токенами (<span className="font-mono text-zinc-200">{doc.themeTokens.primaryAction}</span>).
                   </>
                 ) : (
                   <>
-                    Your storefront for <strong className="text-white">{doc.header.brandName}</strong> is published to D1 with {visibleCards} active digital product cards, design tokens (<span className="font-mono text-zinc-200">{doc.themeTokens.primaryAction}</span>), and NOWPayments checkout.
+                    Your storefront for <strong className="text-white">{doc.header.brandName}</strong> is published to D1 with {visibleCards} active digital product cards and design tokens (<span className="font-mono text-zinc-200">{doc.themeTokens.primaryAction}</span>).
                   </>
                 )}
               </p>
@@ -364,42 +319,41 @@ export const PublishModal: React.FC<PublishModalProps> = ({
                 )}
 
                 <div
-                  data-testid="publish-custom-domain-box"
-                  className={`p-3 rounded-lg bg-[#0D0F13] border border-white/[0.08] space-y-2 ${
+                  data-testid="publish-vendor-links-box"
+                  className={`p-3 rounded-lg bg-[#0D0F13] border border-white/[0.08] space-y-2.5 ${
                     customPages.length === 0 ? 'md:col-span-2' : ''
                   }`}
                 >
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                      {tr(locale, 'customDomainTitle')}
+                      {locale === 'ru' ? 'Домен и касса магазина' : 'Store Domain & Gateway'}
                     </span>
-                    {doc.customDomain?.verified && (
-                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-mono">
-                        DNS Verified
+                    {customDomainName && (
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-mono truncate max-w-[160px]">
+                        {customDomainName}
                       </span>
                     )}
                   </div>
-                  <div className="flex gap-1.5">
-                    <input
-                      type="text"
-                      data-testid="custom-domain-input"
-                      value={domainInput}
-                      onChange={(e) => setDomainInput(e.target.value)}
-                      placeholder="shop.mybrand.com"
-                      className="min-w-0 flex-1 bg-[#141820] border border-white/10 rounded px-2.5 py-1 text-xs font-mono text-white"
-                    />
-                    <button
-                      type="button"
-                      data-testid="verify-dns-btn"
-                      disabled={domainBusy}
-                      onClick={() => void handleVerifyDomain()}
-                      className="px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-[11px] font-semibold shrink-0"
+                  <p className="text-[11px] text-zinc-400 leading-relaxed">
+                    {locale === 'ru'
+                      ? 'Кастомный домен, DNS и ключи платёжного шлюза управляются только в кабинете продавца.'
+                      : 'Custom domains, DNS verification, and payment gateway keys are managed in Vendor Dashboard.'}
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <a
+                      href="/vendor?tab=domains"
+                      className="px-2.5 py-1.5 rounded bg-white/10 hover:bg-white/15 text-zinc-100 text-[11px] font-semibold inline-flex items-center gap-1"
                     >
-                      {domainBusy ? '...' : tr(locale, 'verifyDnsBtn')}
-                    </button>
-                  </div>
-                  <div className="text-[10px] text-zinc-400 font-mono">
-                    {domainInstructions || 'CNAME @ -> shops.nexusbyte.de5.net'}
+                      <span>{locale === 'ru' ? 'Домены и DNS' : 'Domains & DNS'}</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                    <a
+                      href="/vendor?tab=payouts"
+                      className="px-2.5 py-1.5 rounded bg-blue-600/25 hover:bg-blue-600/35 border border-blue-500/35 text-blue-200 text-[11px] font-semibold inline-flex items-center gap-1"
+                    >
+                      <span>{locale === 'ru' ? 'Настроить кассу' : 'Configure Gateway'}</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
                   </div>
                 </div>
               </div>
@@ -507,14 +461,17 @@ export const PublishModal: React.FC<PublishModalProps> = ({
                   </div>
                   <div className="text-[11px] text-zinc-400 mt-0.5">Schema.org Product</div>
                 </div>
-                <div className="p-3 rounded-lg bg-[#0D0F13] border border-white/[0.06]">
+                <a
+                  href="/vendor?tab=payouts"
+                  className="p-3 rounded-lg bg-[#0D0F13] border border-white/[0.06] hover:border-emerald-500/40 transition-colors block"
+                >
                   <div className="font-mono text-sm font-semibold text-emerald-400">
-                    NOWPayments
+                    {locale === 'ru' ? 'Касса в кабинете' : 'Vendor Payouts'}
                   </div>
                   <div className="text-[11px] text-zinc-400 mt-0.5">
-                    {tr(locale, 'orderWebhookLabel')}
+                    {locale === 'ru' ? 'Управление шлюзом' : 'Gateway settings'}
                   </div>
-                </div>
+                </a>
               </div>
             </div>
           )}
@@ -648,16 +605,33 @@ export const PublishModal: React.FC<PublishModalProps> = ({
           )}
         </div>
 
-        <div className="px-5 py-3 bg-[#12151B] border-t border-white/[0.08] flex items-center justify-end gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-1.5 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs"
-          >
-            {locale === 'ru' ? 'Готово' : 'Done'}
-          </button>
-        </div>
+        {!embedded && (
+          <div className="px-5 py-3 bg-[#12151B] border-t border-white/[0.08] flex items-center justify-end gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-1.5 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs"
+            >
+              {locale === 'ru' ? 'Готово' : 'Done'}
+            </button>
+          </div>
+        )}
       </div>
+  );
+
+  if (embedded) {
+    return innerCard;
+  }
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={tr(locale, 'publishModalTitle')}
+      className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      {innerCard}
     </div>
   );
 };

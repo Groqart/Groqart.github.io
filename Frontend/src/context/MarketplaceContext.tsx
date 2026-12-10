@@ -605,16 +605,15 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
 
         const onMessage = async (event: MessageEvent) => {
           const origin = event.origin || '';
-          const isTrustedOrigin =
-            origin === window.location.origin ||
-            origin.endsWith('.run.app') ||
-            origin.endsWith('.pages.dev') ||
-            origin.endsWith(`.${MARKETPLACE_DOMAIN}`) ||
-            origin.includes(MARKETPLACE_DOMAIN) ||
-            origin.includes('localhost') ||
-            origin.includes('127.0.0.1') ||
-            (API_BASE && origin.startsWith(API_BASE));
-          if (!isTrustedOrigin) return;
+          const trustedOrigins = new Set<string>([window.location.origin]);
+          if (API_BASE) {
+            try {
+              trustedOrigins.add(new URL(API_BASE, window.location.origin).origin);
+            } catch {
+              // ignore malformed API_BASE
+            }
+          }
+          if (!trustedOrigins.has(origin)) return;
 
           if (event.data?.type === 'OAUTH_AUTH_SUCCESS' && event.data?.token) {
             settled = true;

@@ -140,6 +140,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
     graceUntil: number | null;
     creditsCents: number;
     creditsUSD: number;
+    nextCreditExpiryAt: string | null;
     extraStorageGb: number;
     storageUsedBytes: number;
     storageQuotaBytes: number;
@@ -220,6 +221,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
           graceUntil: bData.graceUntil ?? null,
           creditsCents: Number(bData.creditsCents || 0),
           creditsUSD: Number(bData.creditsUSD || 0),
+          nextCreditExpiryAt: bData.nextCreditExpiryAt ?? null,
           extraStorageGb: Number(bData.extraStorageGb || 0),
           storageUsedBytes: Number(bData.storageUsedBytes || 0),
           storageQuotaBytes: Number(bData.storageQuotaBytes || 1073741824),
@@ -257,7 +259,13 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
       if (!res.ok) {
         setBillingError(data.error || 'Could not create Pro invoice');
       } else {
-        showToast(`Created Pro ${interval} invoice (${data.invoice?.id}). Confirm below in sandbox.`);
+        const invUrl = String(data.invoice?.invoiceUrl || '');
+        if (invUrl.startsWith('https://')) {
+          showToast(`Created Pro ${interval} invoice (${data.invoice?.id}). Complete payment to activate.`);
+          window.open(invUrl, '_blank', 'noopener,noreferrer');
+        } else {
+          showToast(`Created Pro ${interval} invoice (${data.invoice?.id}). Confirm below to apply.`);
+        }
         await fetchVendorData();
       }
     } catch {
@@ -284,7 +292,13 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
       if (!res.ok) {
         setBillingError(data.error || 'Could not create credits invoice');
       } else {
-        showToast(`Created $${amountUSD} Credits invoice (${data.invoice?.id}). Confirm below in sandbox.`);
+        const invUrl = String(data.invoice?.invoiceUrl || '');
+        if (invUrl.startsWith('https://')) {
+          showToast(`Created $${amountUSD} Credits invoice (${data.invoice?.id}). Complete payment to credit wallet.`);
+          window.open(invUrl, '_blank', 'noopener,noreferrer');
+        } else {
+          showToast(`Created $${amountUSD} Credits invoice (${data.invoice?.id}). Confirm below to apply.`);
+        }
         await fetchVendorData();
       }
     } catch {
@@ -826,14 +840,24 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
 
             {/* Prepaid Infrastructure Credits Wallet */}
             <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3 dark:border-slate-800 dark:bg-[#111827]">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                   <Coins className="h-4 w-4 text-emerald-500" />
                   <span>Prepaid Credits</span>
                 </h2>
-                <span className="font-mono text-base font-extrabold text-emerald-600 dark:text-emerald-400 tabular-nums">
-                  ${(billing?.creditsUSD ?? seller.creditsUSD ?? 0).toFixed(2)}
-                </span>
+                <div className="text-right">
+                  <span className="font-mono text-base font-extrabold text-emerald-600 dark:text-emerald-400 tabular-nums block">
+                    ${(billing?.creditsUSD ?? seller.creditsUSD ?? 0).toFixed(2)}
+                  </span>
+                  {(billing?.nextCreditExpiryAt ?? seller.nextCreditExpiryAt) && (
+                    <span className="block text-[10px] text-slate-500 dark:text-slate-400">
+                      Next expiry:{' '}
+                      {new Date(
+                        (billing?.nextCreditExpiryAt ?? seller.nextCreditExpiryAt)!
+                      ).toLocaleDateString()}
+                    </span>
+                  )}
+                </div>
               </div>
               <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
                 Covers Builder AI usage (when not using BYOK) and +1 GB storage packs. Non-withdrawable; batches expire 12 months FIFO.
@@ -911,36 +935,50 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
             </div>
           </div>
 
-          {/* Pending Sandbox Invoices */}
+          {/* Pending Billing Invoices */}
           {billing && billing.invoices.some((inv) => inv.status === 'pending') && (
             <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 space-y-2.5 text-xs dark:border-amber-500/40 dark:bg-amber-950/30">
               <div className="font-bold text-amber-900 dark:text-amber-200">
-                Pending Billing Invoices (Sandbox Test Mode)
+                Pending Billing Invoices
               </div>
               <div className="space-y-2">
                 {billing.invoices
                   .filter((inv) => inv.status === 'pending')
-                  .map((inv) => (
-                    <div
-                      key={inv.id}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-white px-3.5 py-2.5 dark:border-amber-500/30 dark:bg-slate-900"
-                    >
-                      <div>
-                        <span className="font-mono font-bold text-slate-900 dark:text-white">{inv.id}</span>
-                        <span className="ml-2 text-slate-600 dark:text-slate-300">
-                          {inv.kind.replace('_', ' ')} · ${(inv.amountCents / 100).toFixed(2)} USD
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={billingBusy}
-                        onClick={() => handleConfirmBillingInvoice(inv.id)}
-                        className="rounded-lg bg-emerald-600 px-3.5 py-1.5 font-bold text-white hover:bg-emerald-500 disabled:opacity-50 cursor-pointer"
+                  .map((inv) => {
+                    const isSandboxInvoice = inv.invoiceUrl.includes('sandbox=1');
+                    return (
+                      <div
+                        key={inv.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-white px-3.5 py-2.5 dark:border-amber-500/30 dark:bg-slate-900"
                       >
-                        Confirm Sandbox Payment
-                      </button>
-                    </div>
-                  ))}
+                        <div>
+                          <span className="font-mono font-bold text-slate-900 dark:text-white">{inv.id}</span>
+                          <span className="ml-2 text-slate-600 dark:text-slate-300">
+                            {inv.kind.replace('_', ' ')} · ${(inv.amountCents / 100).toFixed(2)} USD
+                          </span>
+                        </div>
+                        {isSandboxInvoice ? (
+                          <button
+                            type="button"
+                            disabled={billingBusy}
+                            onClick={() => handleConfirmBillingInvoice(inv.id)}
+                            className="rounded-lg bg-emerald-600 px-3.5 py-1.5 font-bold text-white hover:bg-emerald-500 disabled:opacity-50 cursor-pointer"
+                          >
+                            Confirm Sandbox Payment
+                          </button>
+                        ) : (
+                          <a
+                            href={inv.invoiceUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="rounded-lg bg-[#0EA5E9] px-3.5 py-1.5 font-bold text-white hover:bg-[#0284C7]"
+                          >
+                            Pay Hosted Invoice
+                          </a>
+                        )}
+                      </div>
+                    );
+                  })}
               </div>
             </div>
           )}

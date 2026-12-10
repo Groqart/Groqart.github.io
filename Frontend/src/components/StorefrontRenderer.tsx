@@ -25,6 +25,7 @@ import type {
 } from '../types/marketplace';
 import { SafeMarkdown } from '../utils/markdown';
 import { getCreatorInitials } from '../utils/catalogLogic';
+import { MARKETPLACE_DOMAIN } from '../utils/storefrontLogic';
 
 interface StorefrontRendererProps {
   store: StoreRecord;
@@ -123,10 +124,11 @@ export const StorefrontRenderer: React.FC<StorefrontRendererProps> = ({
             <img
               src={prod.previewMediaUrl}
               alt={prod.title}
-              className="absolute inset-0 h-full w-full object-cover opacity-50"
+              className="absolute inset-0 h-full w-full object-cover opacity-75"
               referrerPolicy="no-referrer"
             />
           )}
+          <div className="absolute inset-0 bg-gradient-to-t from-slate-950/80 via-slate-950/25 to-slate-950/35" />
           <div className="relative z-10 flex items-center justify-between text-[11px] text-white">
             <span className="rounded-md bg-slate-950/75 px-2 py-0.5 font-medium backdrop-blur-sm">
               {prod.category}
@@ -477,7 +479,7 @@ export const StorefrontRenderer: React.FC<StorefrontRendererProps> = ({
                 <div className="text-[11px] font-mono opacity-65 truncate">
                   {store.customDomain && store.dnsVerified
                     ? store.customDomain
-                    : `${store.slug}.nexusbyte.de5.net`}
+                    : `${store.slug}.${MARKETPLACE_DOMAIN}`}
                 </div>
               </div>
             </div>

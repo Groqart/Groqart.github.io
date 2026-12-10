@@ -17,10 +17,14 @@ import type {
   StoreDocument,
 } from './src/engine/types.ts';
 import {
+  calculateAiCostCents,
   checkBoundedRateLimit,
   getBuilderSecurityHeaders,
   maskWorkerError,
+  parseAiMarkupMultiplier,
   resolveBuilderCorsOrigin,
+  resolveOpenRouterPlatformModel,
+  stripRuntimeConfigFromDoc,
   validateSafeAiBaseUrl,
 } from './src/engine/workerSecurity.ts';
 
@@ -43,8 +47,12 @@ export interface BuilderEnv {
   ASSETS: Fetcher;
   DB: D1Database;
   JWT_SECRET?: string;
-  GEMINI_API_KEY?: string;
-  AI_MODEL?: string;
+  OPENROUTER_API_KEY?: string;
+  OPENROUTER_AI_MODEL?: string;
+  AI_MARKUP_MULTIPLIER?: string;
+  OPENROUTER_HTTP_REFERER?: string;
+  OPENROUTER_APP_TITLE?: string;
+  APP_URL?: string;
   APP_DOMAIN?: string;
   ALLOWED_ORIGIN?: string;
   ALLOW_DEV_ORIGINS?: string;
@@ -333,158 +341,456 @@ function buildOpenAiPayload(model: string, aiReq: any): Record<string, unknown> 
   return payload;
 }
 
+interface AiCompletionHttpResult {
+  status: number;
+  body: Record<string, unknown>;
+}
+
+interface SellerCreditRow {
+  id: string;
+  credits_cents: number;
+}
+
+interface CreditBatchRow {
+  id: string;
+  remaining_cents: number;
+  expires_at: string;
+}
+
+async function syncSellerCreditBatchesBuilderD1(
+  db: D1Database,
+  sellerId: string,
+  nowMs = Date.now(),
+): Promise<number> {
+  const nowIso = new Date(nowMs).toISOString();
+  const { results: expiredRows } = await db
+    .prepare(
+      'SELECT id, remaining_cents, expires_at FROM credit_batches WHERE seller_id = ? AND remaining_cents > 0 AND expires_at <= ?',
+    )
+    .bind(sellerId, nowIso)
+    .all<CreditBatchRow>()
+    .catch(() => ({ results: [] as CreditBatchRow[] }));
+
+  for (const batch of expiredRows || []) {
+    const expiredAmount = Number(batch.remaining_cents || 0);
+    if (expiredAmount <= 0) continue;
+    await db
+      .prepare('UPDATE credit_batches SET remaining_cents = 0 WHERE id = ?')
+      .bind(batch.id)
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO credit_ledger (id, seller_id, type, amount_cents, meta_json, created_at)
+         VALUES (?, ?, 'expiry', ?, ?, ?)`,
+      )
+      .bind(
+        `cleg_${crypto.randomUUID().slice(0, 12)}`,
+        sellerId,
+        -expiredAmount,
+        JSON.stringify({ batchId: batch.id, expiredAt: batch.expires_at }),
+        nowIso,
+      )
+      .run();
+  }
+
+  const sumRow = await db
+    .prepare(
+      'SELECT COALESCE(SUM(remaining_cents), 0) AS total FROM credit_batches WHERE seller_id = ? AND remaining_cents > 0 AND expires_at > ?',
+    )
+    .bind(sellerId, nowIso)
+    .first<{ total: number }>()
+    .catch(() => null);
+
+  const totalCents = Math.max(0, Number(sumRow?.total || 0));
+  await db
+    .prepare('UPDATE sellers SET credits_cents = ? WHERE id = ?')
+    .bind(totalCents, sellerId)
+    .run();
+
+  return totalCents;
+}
+
+async function consumeCreditsFifoBuilderD1(
+  db: D1Database,
+  sellerId: string,
+  requestedCents: number,
+  meta: Record<string, unknown>,
+  nowMs = Date.now(),
+): Promise<{ chargedCents: number; remainingCreditsCents: number }> {
+  await syncSellerCreditBatchesBuilderD1(db, sellerId, nowMs);
+  const nowIso = new Date(nowMs).toISOString();
+  const target = Math.max(0, Math.round(Number(requestedCents || 0)));
+  if (target <= 0) {
+    const sellerRow = await db
+      .prepare('SELECT id, credits_cents FROM sellers WHERE id = ?')
+      .bind(sellerId)
+      .first<SellerCreditRow>();
+    return { chargedCents: 0, remainingCreditsCents: Number(sellerRow?.credits_cents || 0) };
+  }
+
+  const { results: batches } = await db
+    .prepare(
+      'SELECT id, remaining_cents, expires_at FROM credit_batches WHERE seller_id = ? AND remaining_cents > 0 AND expires_at > ? ORDER BY expires_at ASC, created_at ASC',
+    )
+    .bind(sellerId, nowIso)
+    .all<CreditBatchRow>();
+
+  let remainingToDeduct = target;
+  let chargedCents = 0;
+
+  for (const batch of batches || []) {
+    if (remainingToDeduct <= 0) break;
+    const avail = Number(batch.remaining_cents || 0);
+    if (avail <= 0) continue;
+    const take = Math.min(avail, remainingToDeduct);
+    await db
+      .prepare('UPDATE credit_batches SET remaining_cents = remaining_cents - ? WHERE id = ?')
+      .bind(take, batch.id)
+      .run();
+    remainingToDeduct -= take;
+    chargedCents += take;
+  }
+
+  if (chargedCents > 0) {
+    await db
+      .prepare(
+        `INSERT INTO credit_ledger (id, seller_id, type, amount_cents, meta_json, created_at)
+         VALUES (?, ?, 'ai_usage', ?, ?, ?)`,
+      )
+      .bind(
+        `cleg_${crypto.randomUUID().slice(0, 12)}`,
+        sellerId,
+        -chargedCents,
+        JSON.stringify(meta || {}),
+        nowIso,
+      )
+      .run();
+  }
+
+  const remainingCreditsCents = await syncSellerCreditBatchesBuilderD1(db, sellerId, nowMs);
+  return { chargedCents, remainingCreditsCents };
+}
+
+function getBuilderSiteBase(request: Request, env: BuilderEnv): string {
+  const appUrl = String(env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (appUrl) return appUrl;
+  const domain = String(env.APP_DOMAIN || '').trim().toLowerCase();
+  if (domain) return `https://${domain}`;
+  try {
+    return new URL(request.url).origin;
+  } catch {
+    return 'https://nexusbyte.de5.net';
+  }
+}
+
 async function handleAiCompletion(
   body: any,
   env: BuilderEnv,
-): Promise<Record<string, unknown>> {
-  const provider = String(body?.provider || 'gemini');
+  user: VerifiedJwtPayload,
+  request: Request,
+): Promise<AiCompletionHttpResult> {
   const apiKey = String(body?.apiKey || '').trim();
-  const requestedModel = String(body?.model || env.AI_MODEL || 'gemini-2.5-flash').trim();
+  const mode: 'byok' | 'platform_credits' =
+    body?.mode === 'byok' || (body?.mode !== 'platform_credits' && Boolean(apiKey))
+      ? 'byok'
+      : 'platform_credits';
   const aiReq = body?.request || {};
   const expectJson = Boolean(aiReq?.jsonSchema);
 
-  if (provider === 'openai' || provider === 'openrouter') {
-    if (!apiKey) throw new Error(`API key is required for ${provider}.`);
-    let endpoint = 'https://openrouter.ai/api/v1/chat/completions';
-    if (provider !== 'openrouter') {
-      const checked = validateSafeAiBaseUrl(body?.baseUrl, 'https://api.openai.com/v1');
-      if (!checked.ok) {
-        throw new Error('error' in checked ? checked.error : 'Invalid AI baseUrl.');
+  if (mode === 'byok') {
+    if (!apiKey) {
+      return {
+        status: 400,
+        body: { error: 'Your own API key is required when using BYOK mode.' },
+      };
+    }
+
+    const provider = String(body?.provider || 'gemini');
+    const requestedModel = String(body?.model || 'gemini-2.5-flash').trim();
+
+    if (provider === 'openai' || provider === 'openrouter') {
+      let endpoint = 'https://openrouter.ai/api/v1/chat/completions';
+      if (provider !== 'openrouter') {
+        const checked = validateSafeAiBaseUrl(body?.baseUrl, 'https://api.openai.com/v1');
+        if (!checked.ok) {
+          return {
+            status: 400,
+            body: { error: 'error' in checked ? checked.error : 'Invalid AI baseUrl.' },
+          };
+        }
+        endpoint = `${'url' in checked ? checked.url : 'https://api.openai.com/v1'}/chat/completions`;
       }
-      endpoint = `${'url' in checked ? checked.url : 'https://api.openai.com/v1'}/chat/completions`;
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(buildOpenAiPayload(requestedModel, aiReq)),
+        signal: AbortSignal.timeout(AI_FETCH_TIMEOUT_MS),
+      });
+      const raw = (await res.json().catch(() => ({}))) as any;
+      if (!res.ok) {
+        return {
+          status: 502,
+          body: { error: raw?.error?.message || `AI upstream returned ${res.status}` },
+        };
+      }
+      const text = String(raw?.choices?.[0]?.message?.content || '');
+      let jsonVal: unknown;
+      if (expectJson) {
+        try {
+          jsonVal = JSON.parse(text);
+        } catch {
+          // leave undefined so client extractor handles fences
+        }
+      }
+      return {
+        status: 200,
+        body: {
+          text,
+          json: jsonVal,
+          toolCalls: [],
+          provider,
+          mode: 'byok',
+          model: requestedModel,
+          usedServerFallback: false,
+        },
+      };
     }
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify(buildOpenAiPayload(requestedModel, aiReq)),
-      signal: AbortSignal.timeout(AI_FETCH_TIMEOUT_MS),
+
+    if (provider === 'anthropic') {
+      const systemText = [
+        aiReq?.systemPrompt || '',
+        aiReq?.jsonSchema
+          ? `Respond strictly with valid JSON matching this schema:\n${JSON.stringify(aiReq.jsonSchema.schema)}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const res = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model: requestedModel,
+          max_tokens: aiReq?.maxTokens || 4096,
+          ...(systemText ? { system: systemText } : {}),
+          messages: (aiReq?.messages || []).map((m: any) => ({
+            role: m.role === 'assistant' ? 'assistant' : 'user',
+            content: m.content || '',
+          })),
+        }),
+        signal: AbortSignal.timeout(AI_FETCH_TIMEOUT_MS),
+      });
+      const raw = (await res.json().catch(() => ({}))) as any;
+      if (!res.ok) {
+        return {
+          status: 502,
+          body: { error: raw?.error?.message || `Anthropic returned ${res.status}` },
+        };
+      }
+      const text = Array.isArray(raw?.content)
+        ? raw.content
+            .filter((b: any) => b?.type === 'text')
+            .map((b: any) => b.text)
+            .join('\n')
+        : '';
+      return {
+        status: 200,
+        body: {
+          text,
+          toolCalls: [],
+          provider: 'anthropic',
+          mode: 'byok',
+          model: requestedModel,
+          usedServerFallback: false,
+        },
+      };
+    }
+
+    // Gemini BYOK only (no free server fallback)
+    const geminiModel = requestedModel.startsWith('gemini-') ? requestedModel : 'gemini-2.5-flash';
+    const contents = (aiReq?.messages || []).map((m: any) => {
+      const parts: Record<string, unknown>[] = [];
+      if (Array.isArray(m.images)) {
+        for (const img of m.images) {
+          parts.push({
+            inlineData: {
+              mimeType: img.mimeType,
+              data: img.dataBase64,
+            },
+          });
+        }
+      }
+      parts.push({ text: String(m.content || '') });
+      return {
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts,
+      };
     });
-    const raw = (await res.json()) as any;
-    if (!res.ok) {
-      throw new Error(raw?.error?.message || `AI upstream returned ${res.status}`);
+
+    const payload: Record<string, unknown> = {
+      contents,
+      generationConfig: {
+        ...(aiReq?.maxTokens ? { maxOutputTokens: aiReq.maxTokens } : {}),
+        ...(expectJson ? { responseMimeType: 'application/json' } : {}),
+      },
+    };
+    if (aiReq?.systemPrompt) {
+      payload.systemInstruction = { parts: [{ text: aiReq.systemPrompt }] };
     }
-    const text = String(raw?.choices?.[0]?.message?.content || '');
+
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(AI_FETCH_TIMEOUT_MS),
+      },
+    );
+    const raw = (await res.json().catch(() => ({}))) as any;
+    if (!res.ok) {
+      return {
+        status: 502,
+        body: { error: raw?.error?.message || `Gemini API returned ${res.status}` },
+      };
+    }
+    const text = String(raw?.candidates?.[0]?.content?.parts?.[0]?.text || '');
     let jsonVal: unknown;
     if (expectJson) {
       try {
         jsonVal = JSON.parse(text);
       } catch {
-        // leave undefined so client extractor handles fences
+        // let client parse fallback fences if any
       }
     }
-    return { text, json: jsonVal, toolCalls: [], provider, model: requestedModel, usedServerFallback: false };
-  }
-
-  if (provider === 'anthropic') {
-    if (!apiKey) throw new Error('API key is required for Anthropic.');
-    const systemText = [
-      aiReq?.systemPrompt || '',
-      aiReq?.jsonSchema
-        ? `Respond strictly with valid JSON matching this schema:\n${JSON.stringify(aiReq.jsonSchema.schema)}`
-        : '',
-    ]
-      .filter(Boolean)
-      .join('\n\n');
-
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model: requestedModel,
-        max_tokens: aiReq?.maxTokens || 4096,
-        ...(systemText ? { system: systemText } : {}),
-        messages: (aiReq?.messages || []).map((m: any) => ({
-          role: m.role === 'assistant' ? 'assistant' : 'user',
-          content: m.content || '',
-        })),
-      }),
-      signal: AbortSignal.timeout(AI_FETCH_TIMEOUT_MS),
-    });
-    const raw = (await res.json()) as any;
-    if (!res.ok) {
-      throw new Error(raw?.error?.message || `Anthropic returned ${res.status}`);
-    }
-    const text = Array.isArray(raw?.content)
-      ? raw.content
-          .filter((b: any) => b?.type === 'text')
-          .map((b: any) => b.text)
-          .join('\n')
-      : '';
-    return { text, toolCalls: [], provider: 'anthropic', model: requestedModel, usedServerFallback: false };
-  }
-
-  // Gemini (BYOK or server GEMINI_API_KEY)
-  const effectiveKey = apiKey || String(env.GEMINI_API_KEY || '').trim();
-  if (!effectiveKey) {
-    throw new Error('GEMINI_API_KEY is not configured. Provide a BYOK Gemini key in AI / BYOK settings.');
-  }
-  const geminiModel = requestedModel.startsWith('gemini-') ? requestedModel : 'gemini-2.5-flash';
-  const contents = (aiReq?.messages || []).map((m: any) => {
-    const parts: Record<string, unknown>[] = [];
-    if (Array.isArray(m.images)) {
-      for (const img of m.images) {
-        parts.push({
-          inlineData: {
-            mimeType: img.mimeType,
-            data: img.dataBase64,
-          },
-        });
-      }
-    }
-    parts.push({ text: String(m.content || '') });
     return {
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts,
+      status: 200,
+      body: {
+        text,
+        json: jsonVal,
+        toolCalls: [],
+        provider: 'gemini',
+        mode: 'byok',
+        model: geminiModel,
+        usedServerFallback: false,
+      },
     };
-  });
+  }
 
-  const payload: Record<string, unknown> = {
-    contents,
-    generationConfig: {
-      ...(aiReq?.maxTokens ? { maxOutputTokens: aiReq.maxTokens } : {}),
-      ...(expectJson ? { responseMimeType: 'application/json' } : {}),
-    },
+  // Platform credits mode -> check prepaid seller credits first, then route to OpenRouter with markup debit
+  const seller = await env.DB.prepare('SELECT id, credits_cents FROM sellers WHERE id = ? LIMIT 1')
+    .bind(String(user.sub))
+    .first<SellerCreditRow>();
+
+  if (!seller) {
+    return {
+      status: 402,
+      body: {
+        error:
+          'No prepaid credits available. Complete onboarding & top up credits, or provide your own BYOK API key.',
+        code: 'INSUFFICIENT_CREDITS',
+      },
+    };
+  }
+
+  const currentCreditsCents = await syncSellerCreditBatchesBuilderD1(env.DB, seller.id);
+  if (currentCreditsCents <= 0) {
+    return {
+      status: 402,
+      body: {
+        error:
+          'Insufficient prepaid credits. Top up credits in Vendor Studio or switch to your own BYOK key.',
+        code: 'INSUFFICIENT_CREDITS',
+        creditsCents: currentCreditsCents,
+      },
+    };
+  }
+
+  const openRouterKey = String(env.OPENROUTER_API_KEY || '').trim();
+  if (!openRouterKey) {
+    return {
+      status: 503,
+      body: {
+        error:
+          'OPENROUTER_API_KEY is not configured on the server. Provide your own BYOK key in AI Settings to continue.',
+      },
+    };
+  }
+
+  const requestedModel = resolveOpenRouterPlatformModel(body?.model, env.OPENROUTER_AI_MODEL);
+  const payload = {
+    ...buildOpenAiPayload(requestedModel, aiReq),
+    usage: { include: true },
   };
-  if (aiReq?.systemPrompt) {
-    payload.systemInstruction = { parts: [{ text: aiReq.systemPrompt }] };
+
+  const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${openRouterKey}`,
+      'HTTP-Referer': String(env.OPENROUTER_HTTP_REFERER || getBuilderSiteBase(request, env)),
+      'X-Title': String(env.OPENROUTER_APP_TITLE || 'ZenxusBay Store Engine'),
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(AI_FETCH_TIMEOUT_MS),
+  });
+  const raw = (await res.json().catch(() => ({}))) as any;
+  if (!res.ok) {
+    return {
+      status: 502,
+      body: { error: raw?.error?.message || `OpenRouter returned ${res.status}` },
+    };
   }
 
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(effectiveKey)}`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(AI_FETCH_TIMEOUT_MS),
-    },
-  );
-  const raw = (await res.json()) as any;
-  if (!res.ok) {
-    throw new Error(raw?.error?.message || `Gemini API returned ${res.status}`);
-  }
-  const text = String(raw?.candidates?.[0]?.content?.parts?.[0]?.text || '');
+  const text = String(raw?.choices?.[0]?.message?.content || '');
   let jsonVal: unknown;
   if (expectJson) {
     try {
       jsonVal = JSON.parse(text);
     } catch {
-      // let client parse fallback fences if any
+      // let client handle fence extraction
     }
   }
+
+  const markupMultiplier = parseAiMarkupMultiplier(env.AI_MARKUP_MULTIPLIER);
+  const { costCents, costSource } = calculateAiCostCents({
+    costUsd: raw?.usage?.cost,
+    promptTokens: raw?.usage?.prompt_tokens,
+    completionTokens: raw?.usage?.completion_tokens,
+    markupMultiplier,
+  });
+
+  const billed = await consumeCreditsFifoBuilderD1(env.DB, seller.id, costCents, {
+    provider: 'openrouter',
+    model: requestedModel,
+    promptTokens: raw?.usage?.prompt_tokens ?? null,
+    completionTokens: raw?.usage?.completion_tokens ?? null,
+    providerCostUsd: raw?.usage?.cost ?? null,
+    costSource,
+    markupMultiplier,
+    actualCostCents: costCents,
+  });
+
   return {
-    text,
-    json: jsonVal,
-    toolCalls: [],
-    provider: 'gemini',
-    model: geminiModel,
-    usedServerFallback: !apiKey,
+    status: 200,
+    body: {
+      text,
+      json: jsonVal,
+      toolCalls: [],
+      provider: 'openrouter',
+      mode: 'platform_credits',
+      model: requestedModel,
+      chargedCents: billed.chargedCents,
+      remainingCreditsCents: billed.remainingCreditsCents,
+      costSource,
+    },
   };
 }
 
@@ -522,7 +828,7 @@ export default {
               checks: {
                 db: dbHealthy,
                 jwtConfigured: Boolean(env.JWT_SECRET),
-                geminiConfigured: Boolean(env.GEMINI_API_KEY),
+                openRouterConfigured: Boolean(env.OPENROUTER_API_KEY),
               },
             },
             dbHealthy ? 200 : 503,
@@ -685,7 +991,9 @@ export default {
 
           const store = storeCheck.store;
           const catalog = await loadLiveCatalogForStore(env.DB, store);
-          const syncedDoc = syncGridCardsWithCatalog(body.doc, catalog);
+          const syncedDoc = stripRuntimeConfigFromDoc(
+            syncGridCardsWithCatalog(body.doc, catalog) as unknown as Record<string, unknown>,
+          );
           const now = new Date().toISOString();
           const tplId =
             body.templateId && VALID_MODES.has(body.templateId)
@@ -731,7 +1039,9 @@ export default {
           const store = storeCheck.store;
           const catalog = await loadLiveCatalogForStore(env.DB, store);
           const effectiveCatalog = catalog.length > 0 ? catalog : DIGITAL_PLACEHOLDER_CATALOG;
-          const syncedDoc = syncGridCardsWithCatalog(body.doc, catalog);
+          const syncedDoc = stripRuntimeConfigFromDoc(
+            syncGridCardsWithCatalog(body.doc, catalog) as unknown as Record<string, unknown>,
+          ) as unknown as StoreDocument;
           const rawHtml =
             typeof body.publishedHtml === 'string' && body.publishedHtml.trim()
               ? body.publishedHtml
@@ -808,8 +1118,8 @@ export default {
             }
           }
 
-          const result = await handleAiCompletion(body, env);
-          return jsonRes(result, 200, cors);
+          const result = await handleAiCompletion(body, env, auth.user, request);
+          return jsonRes(result.body, result.status, cors);
         }
 
         return jsonRes({ error: 'Builder API endpoint not found.' }, 404, cors);

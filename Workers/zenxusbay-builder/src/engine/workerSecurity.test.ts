@@ -1,10 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  calculateAiCostCents,
   checkBoundedRateLimit,
   maskWorkerError,
+  parseAiMarkupMultiplier,
   resolveBuilderCorsOrigin,
+  resolveOpenRouterPlatformModel,
   shouldUseLocalDraftOverServer,
+  stripRuntimeConfigFromDoc,
   validateSafeAiBaseUrl,
 } from './workerSecurity.ts';
 
@@ -88,3 +92,29 @@ test('maskWorkerError hides internal details outside development', () => {
   assert.equal(maskWorkerError(err, { ENVIRONMENT: 'production' }), 'Internal builder service error.');
   assert.equal(maskWorkerError(err, { ENVIRONMENT: 'development' }), 'D1 SQL syntax near SELECT');
 });
+
+test('builder OpenRouter cost calculation, model resolution, and runtime field stripping enforce boundaries', () => {
+  assert.equal(parseAiMarkupMultiplier('3.0'), 3.0);
+  assert.equal(parseAiMarkupMultiplier('0.5'), 2.0);
+  assert.deepEqual(calculateAiCostCents({ costUsd: 0.02, markupMultiplier: 2 }), {
+    costCents: 4,
+    costSource: 'openrouter_usage',
+  });
+  assert.equal(resolveOpenRouterPlatformModel('gemini-2.5-flash', 'openai/gpt-4o-mini'), 'openai/gpt-4o-mini');
+  assert.equal(resolveOpenRouterPlatformModel('anthropic/claude-3.5-sonnet', 'openai/gpt-4o-mini'), 'anthropic/claude-3.5-sonnet');
+
+  const cleaned = stripRuntimeConfigFromDoc({
+    storeName: 'Demo',
+    plan: 'pro',
+    graceUntil: '2026-12-31T00:00:00Z',
+    customDomain: 'shop.example.com',
+    gatewayApiKey: 'secret',
+    nodes: {},
+  });
+  assert.equal(cleaned.storeName, 'Demo');
+  assert.equal('plan' in cleaned, false);
+  assert.equal('graceUntil' in cleaned, false);
+  assert.equal('customDomain' in cleaned, false);
+  assert.equal('gatewayApiKey' in cleaned, false);
+});
+

@@ -45,6 +45,7 @@ import {
   getVendorStatsFromStore,
   handleStoreWebhookInStore,
   linkEmailInStore,
+  listPublicStoresInStore,
   loginWithPasswordInStore,
   loginWithTelegramInStore,
   MAX_UPLOAD_BYTES,
@@ -444,13 +445,20 @@ async function handleBuilderAiProxy(
     usage: { include: true },
   };
 
+  const refererHeader =
+    process.env.OPENROUTER_HTTP_REFERER ||
+    process.env.APP_URL ||
+    process.env.ALLOWED_ORIGIN ||
+    `https://${MARKETPLACE_DOMAIN}`;
+  const titleHeader = process.env.OPENROUTER_APP_TITLE || 'ZenxusBay Store Engine';
+
   const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${openRouterKey}`,
-      'HTTP-Referer': 'https://zenxusbay.com',
-      'X-Title': 'ZenxusBay Store Engine',
+      'HTTP-Referer': refererHeader,
+      'X-Title': titleHeader,
     },
     body: JSON.stringify(payload),
   });
@@ -1187,6 +1195,11 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     }
 
     // 3b. Store Builder Public & Authenticated APIs
+    if (pathname === '/api/stores' && method === 'GET') {
+      sendJson(res, 200, { stores: listPublicStoresInStore(store) });
+      return true;
+    }
+
     if (pathname === '/api/stores/check-slug' && method === 'GET') {
       const slug = parsedUrl.searchParams.get('slug') || '';
       const auth = authenticateRequest(req);
@@ -1325,8 +1338,15 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       const fileName = String(body.fileName || 'package.zip');
       const safeName = fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
       const fileKey = `products/${auth.seller.id}/${Date.now()}_${safeName}`;
+      const replacingId =
+        typeof body.replacingProductId === 'string' && body.replacingProductId.trim()
+          ? body.replacingProductId.trim()
+          : '';
+      const uploadUrl = `/api/mock-b2-upload/${encodeURIComponent(fileKey)}${
+        replacingId ? `?replacingProductId=${encodeURIComponent(replacingId)}` : ''
+      }`;
       sendJson(res, 200, {
-        uploadUrl: `/api/mock-b2-upload/${encodeURIComponent(fileKey)}`,
+        uploadUrl,
         fileKey,
       });
       return true;
@@ -1335,6 +1355,8 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     // 7b. PUT file upload receiver (enforces max file size and seller storage quota)
     if (pathname.startsWith('/api/mock-b2-upload/') && method === 'PUT') {
       const fileKey = decodeURIComponent(pathname.replace('/api/mock-b2-upload/', ''));
+      const replacingProductId =
+        parsedUrl.searchParams.get('replacingProductId')?.trim() || undefined;
       const buf = await readRawBody(req);
       if (buf.byteLength <= 0) {
         sendJson(res, 400, { error: 'Uploaded file cannot be empty' });
@@ -1348,7 +1370,12 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       const keySellerId = keyParts[0] === 'products' ? keyParts[1] : '';
       const keySeller = keySellerId ? store.sellers.get(keySellerId) : undefined;
       if (keySeller) {
-        const quotaCheck = checkSellerStorageQuotaInStore(store, keySeller, buf.byteLength);
+        const quotaCheck = checkSellerStorageQuotaInStore(
+          store,
+          keySeller,
+          buf.byteLength,
+          replacingProductId
+        );
         if (!quotaCheck.ok) {
           sendJson(res, quotaCheck.status, quotaCheck.body);
           return true;

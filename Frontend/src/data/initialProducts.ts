@@ -26,6 +26,7 @@ export const INITIAL_PRODUCTS: Product[] = [
     reviewsCount: 148,
     salesCount: 890,
     bannerGradient: 'from-blue-600 via-indigo-600 to-purple-700',
+    previewMediaUrl: '/assets/products/hypersaas.jpg',
     tags: ['Next.js 15', 'TypeScript', 'Tailwind v4', 'NOWPayments', 'Prisma', 'AI SDK'],
     features: [
       'Next.js 15 App Router with Turbopack & React 19 Server Components',
@@ -109,6 +110,7 @@ Included files:
     reviewsCount: 92,
     salesCount: 420,
     bannerGradient: 'from-emerald-600 via-teal-600 to-cyan-700',
+    previewMediaUrl: '/assets/products/telebot-sniper.jpg',
     tags: ['Python 3.12', 'Telegram API', 'WebSockets', 'Raydium', 'AsyncIO'],
     features: [
       'Sub-50ms mempool scanning with private RPC failover',
@@ -177,6 +179,7 @@ Includes:
     reviewsCount: 215,
     salesCount: 1340,
     bannerGradient: 'from-amber-600 via-orange-600 to-rose-700',
+    previewMediaUrl: '/assets/products/cybermech-2099.jpg',
     tags: ['Unreal Engine 5', 'Blender', 'Unity', 'FBX', '4K PBR', 'Mocap'],
     features: [
       'UE5 Control Rig and Unity Mecanim compatible skeleton',
@@ -227,6 +230,7 @@ Package Contents:
     reviewsCount: 38,
     salesCount: 185,
     bannerGradient: 'from-violet-600 via-purple-600 to-indigo-800',
+    previewMediaUrl: '/assets/products/fintech-quantum.jpg',
     tags: ['Rust', 'Tokio', 'HFT', 'Arbitrage', 'Zero-Allocation', 'WebSockets'],
     features: [
       'Microsecond execution times with lock-free ring buffers',
@@ -296,6 +300,7 @@ Contents:
     reviewsCount: 310,
     salesCount: 2450,
     bannerGradient: 'from-fuchsia-600 via-pink-600 to-rose-600',
+    previewMediaUrl: '/assets/products/aura-ui-pro.jpg',
     tags: ['Figma', 'React 19', 'Tailwind CSS', 'Design Tokens', 'Accessibility'],
     features: [
       '1,400+ auto-layout components with interactive states',
@@ -345,6 +350,7 @@ Contents:
     reviewsCount: 76,
     salesCount: 380,
     bannerGradient: 'from-sky-600 via-blue-600 to-cyan-700',
+    previewMediaUrl: '/assets/products/omniscrape-engine.jpg',
     tags: ['Go (Golang)', 'Playwright', 'Fingerprinting', 'Cloudflare Bypass', 'Microservice'],
     features: [
       'Dynamic WebGL & Canvas noise generation for zero fingerprint detection',

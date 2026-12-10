@@ -682,7 +682,7 @@ export const StorefrontViewport: React.FC<StorefrontViewportProps> = ({
                     <div className="font-semibold">{tr(locale, 'sizeGuide')}</div>
                     <p style={{ color: textMuted }}>
                       {locale === 'ru'
-                        ? 'Коммерческая лицензия + SHA-256 проверка файлов после оплаты NOWPayments.'
+                        ? 'Коммерческая лицензия + SHA-256 проверка файлов сразу после крипто-оплаты.'
                         : 'Commercial digital license with instant vault download and checksum verification.'}
                     </p>
                   </div>
@@ -712,7 +712,7 @@ export const StorefrontViewport: React.FC<StorefrontViewportProps> = ({
                       style={{ borderColor: borderCol, color: textPrimary }}
                       className="py-2.5 px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5"
                     >
-                      <span>NOWPayments</span>
+                      <span>{locale === 'ru' ? 'Крипто-оплата' : 'Crypto Checkout'}</span>
                       <ExternalLink className="w-3 h-3" />
                     </a>
                   )}
@@ -754,7 +754,7 @@ export const StorefrontViewport: React.FC<StorefrontViewportProps> = ({
             >
               <div className="flex items-center justify-between text-xs pb-3 border-b" style={{ borderColor: borderCol }}>
                 <span style={{ color: textMuted }}>{tr(locale, 'paymentGatewayLabel')}</span>
-                <span className="font-semibold font-mono uppercase">{targetDoc.checkout.paymentGateway || 'nowpayments'}</span>
+                <span className="font-semibold text-emerald-600">{locale === 'ru' ? 'Настраивается в кабинете' : 'Configured in Vendor Studio'}</span>
               </div>
 
               {cart.length === 0 ? (

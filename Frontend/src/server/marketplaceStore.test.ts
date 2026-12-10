@@ -1199,4 +1199,25 @@ test('Vecha 1 coverage: replacingProductId at 95% quota, nextCreditExpiryAt bill
   const stores = listPublicStoresInStore(store);
   assert.ok(stores.length >= 1);
   assert.ok(stores.every((s) => s.slug && s.name));
+
+  // Renaming store slug migrates and preserves storefront_builds draft and published HTML
+  createStoreInStore(store, seller.id, {
+    name: 'Quota Studio',
+    slug: 'quotastudio',
+    walletAddress: '0x742d35Cc6634C0532925a3b844Bc454e4438f44e',
+  });
+  const initialBuild = store.storeBuilds.get('quotastudio')!;
+  initialBuild.docJson = JSON.stringify({ ...JSON.parse(initialBuild.docJson), customMarker: 'keep-me' });
+  initialBuild.publishedHtml = '<html><body>Custom Published Html</body></html>';
+
+  const renamed = createStoreInStore(store, seller.id, {
+    name: 'Quota Studio V2',
+    slug: 'quotav2',
+    walletAddress: '0x742d35Cc6634C0532925a3b844Bc454e4438f44e',
+  });
+  assert.equal(renamed.status, 200);
+  assert.equal(store.storeBuilds.has('quotastudio'), false);
+  const migratedBuild = store.storeBuilds.get('quotav2')!;
+  assert.ok(migratedBuild.docJson.includes('keep-me'));
+  assert.equal(migratedBuild.publishedHtml, '<html><body>Custom Published Html</body></html>');
 });

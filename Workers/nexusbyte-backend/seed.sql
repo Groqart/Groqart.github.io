@@ -1,7 +1,9 @@
--- NexusByte Initial Catalog Seed Data
--- Note: In production, ensure the corresponding B2 keys under seed/* are uploaded to your Backblaze B2 bucket,
--- or publish real products via the Vendor Portal.
--- Run with: wrangler d1 execute nexusbyte-db --remote --file=seed.sql
+-- ZenxusBay / NexusByte Development & Demo Seed Data
+-- WARNING: DO NOT run seed.sql against a production database unless real objects under
+-- `seed/*` (e.g. seed/hypersaas-v2.4.zip) exist in your Backblaze B2 bucket.
+-- Prefer `npm run migrate` (guarded) and publish real products via the Vendor Portal.
+-- Local/staging usage only:
+--   node scripts/migrate.mjs --seed --confirm-seed-b2-objects
 
 INSERT OR IGNORE INTO users (id, email, role, display_name) VALUES
   ('admin_nexusbyte', 'admin@nexusbyte.io', 'admin', 'NexusByte Trust & Safety'),

@@ -12,6 +12,7 @@ import {
   builderSaveDraftInStore,
   buyExtraStoragePackInStore,
   calculateAiCostCents,
+  centsToUsd,
   checkBuilderAiRateLimitInStore,
   checkSellerStorageQuotaInStore,
   checkStoreSlugInStore,
@@ -19,14 +20,17 @@ import {
   confirmBillingInvoiceInStore,
   createCreditsTopupInvoiceInStore,
   createMarketplaceStore,
+  createOrderDisputeInStore,
   createPaymentInStore,
   createProductInStore,
   createProPlanInvoiceInStore,
   createReportInStore,
   createReviewInStore,
   createStoreInStore,
+  createVendorPromoInStore,
   createWalletNonceInStore,
   deleteProductInStore,
+  deleteVendorPromoInStore,
   disable2faInStore,
   enforceSellerPlanLifecycle,
   findOrCreateOAuthUserInStore,
@@ -35,26 +39,40 @@ import {
   formatAuthUser,
   formatSellerProfile,
   formatStoreRecord,
+  getAdminMonitoringFromStore,
   getAdminOverviewFromStore,
+  getOrderVersionsInStore,
   getProductDetailFromStore,
   getPublishedProductsFromStore,
   getPublishedStorefrontHtmlInStore,
   getStoreBySlugOrHostInStore,
+  getStorefrontDraftPreviewHtmlInStore,
   getVendorBillingSummaryInStore,
+  getVendorOrdersCsvInStore,
+  getVendorProductKeysInStore,
   getVendorProductsFromStore,
+  getVendorPromosInStore,
   getVendorStatsFromStore,
   handleStoreWebhookInStore,
+  importVendorProductKeysInStore,
   linkEmailInStore,
   listPublicStoresInStore,
   loginWithPasswordInStore,
   loginWithTelegramInStore,
+  maskEmail,
   MAX_UPLOAD_BYTES,
   moderateProductInStore,
   onboardSellerInStore,
   parseAiMarkupMultiplier,
+  recordMonitoringEventInStore,
+  recreateOrderInvoiceInStore,
   requestMagicLinkInStore,
+  resetVendorKeyActivationsInStore,
+  resolveOrderInStore,
   resolveReportInStore,
+  resolveWithdrawalInStore,
   retryWithdrawVerifyInStore,
+  revokeVendorKeyInStore,
   setPasswordInStore,
   setSellerTrustInStore,
   settleTransaction,
@@ -64,6 +82,7 @@ import {
   transferEarningsToCreditsInStore,
   updateProductInStore,
   updateVendorStoreInStore,
+  validatePromoEndpointInStore,
   verify2faLoginInStore,
   verifyJwt,
   verifyLicenseKeyInStore,
@@ -743,6 +762,34 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     !pathname.startsWith('/src/') &&
     !pathname.startsWith('/node_modules/')
   ) {
+    const isDraftPreview = parsedUrl.searchParams.get('preview') === 'draft';
+    if (isDraftPreview) {
+      const token = parsedUrl.searchParams.get('token') || '';
+      const draftRes = getStorefrontDraftPreviewHtmlInStore(store, sfCtx.slugOrHost);
+      const payload = token ? verifyJwt(token, DEV_JWT_SECRET) : null;
+      const authorized = Boolean(
+        draftRes.found &&
+          payload &&
+          payload.purpose === 'storefront_draft_preview' &&
+          payload.slug === draftRes.slug &&
+          (payload.sub === draftRes.ownerId || payload.role === 'admin')
+      );
+      if (!authorized || !draftRes.html) {
+        res.statusCode = 403;
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.end('Draft preview token is invalid or expired.');
+        return true;
+      }
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Content-Security-Policy', STOREFRONT_CSP);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(draftRes.html);
+      return true;
+    }
+
     const published = getPublishedStorefrontHtmlInStore(store, sfCtx.slugOrHost);
     if (published.found && published.html) {
       sendStandaloneStorefrontHtml(res, 200, published.html);
@@ -1394,6 +1441,17 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       return true;
     }
 
+    // 7c. Promo code validation
+    if (pathname === '/api/promos/validate' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = validatePromoEndpointInStore(
+        store,
+        body as Parameters<typeof validatePromoEndpointInStore>[1]
+      );
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
     // 8. Create payment
     if (pathname === '/api/create-payment' && method === 'POST') {
       const body = await readJsonBody(req);
@@ -1446,25 +1504,138 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       }
 
       const product = store.products.find((p) => p.id === tx.productId);
+      const receiptBase = {
+        status: tx.status,
+        order_id: tx.orderId,
+        pay_currency: tx.payCurrency || null,
+        product_id: tx.productId,
+        product_title: product?.title || 'Digital Asset',
+        product_version: product?.version || 'v1.0.0',
+        total_usd: centsToUsd(tx.totalCents),
+        tier_name: tx.tierName || null,
+        promo_code: tx.promoCode || null,
+        discount_usd: tx.discountCents ? centsToUsd(tx.discountCents) : 0,
+        payment_mode: tx.paymentMode || 'platform_escrow',
+        buyer_email_masked: maskEmail(tx.buyerEmail),
+        created_at: tx.createdAt,
+        paid_at: tx.paidAt || null,
+      };
       if (tx.status === 'finished') {
         sendJson(res, 200, {
-          status: 'finished',
-          order_id: tx.orderId,
-          pay_currency: tx.payCurrency || null,
-          product_id: tx.productId,
-          product_title: product?.title || 'Digital Asset',
+          ...receiptBase,
           file_name: product?.fileInfo.fileName || 'archive.zip',
           delivery_type: product?.deliveryType || 'both',
           license_key: tx.licenseKey || null,
           download_url: tx.downloadToken ? `/api/downloads/${tx.downloadToken}` : null,
+          versions: getOrderVersionsInStore(store, tx),
         });
         return true;
       }
-      sendJson(res, 200, {
-        status: tx.status,
-        order_id: tx.orderId,
-        pay_currency: tx.payCurrency || null,
+      sendJson(res, 200, receiptBase);
+      return true;
+    }
+
+    // 10b. Download archived product version for finished order
+    if (
+      pathname.startsWith('/api/orders/') &&
+      pathname.includes('/versions/') &&
+      pathname.endsWith('/download') &&
+      method === 'GET'
+    ) {
+      const rest = pathname.slice('/api/orders/'.length, -'/download'.length);
+      const parts = rest.split('/versions/');
+      if (parts.length !== 2) {
+        sendJson(res, 404, { error: 'Version route not found' });
+        return true;
+      }
+      const orderId = decodeURIComponent(parts[0]);
+      const versionId = decodeURIComponent(parts[1]);
+      const tx = findTransaction(store, orderId);
+      if (!tx) {
+        sendJson(res, 404, { error: 'Order not found' });
+        return true;
+      }
+      const accessToken = parsedUrl.searchParams.get('token') || '';
+      const hasToken = Boolean(accessToken && accessToken === tx.accessToken);
+      const auth = hasToken ? null : authenticateRequest(req);
+      const hasJwtMatch = Boolean(
+        auth && auth.user.email && auth.user.email.toLowerCase() === tx.buyerEmail.toLowerCase()
+      );
+      if (!hasToken && !hasJwtMatch) {
+        sendJson(res, 403, { error: 'Forbidden: valid access token or buyer authentication required' });
+        return true;
+      }
+      if (tx.status !== 'finished') {
+        sendJson(res, 403, { error: 'Order is not paid yet' });
+        return true;
+      }
+      const ver = store.productVersions.find(
+        (v) => v.id === versionId && v.productId === tx.productId
+      );
+      if (!ver) {
+        sendJson(res, 404, { error: 'Product version not found' });
+        return true;
+      }
+      const wantsJson =
+        parsedUrl.searchParams.get('format') === 'json' ||
+        String(req.headers.accept || '').includes('application/json');
+      const downloadUrl = `/api/orders/${encodeURIComponent(tx.orderId)}/versions/${encodeURIComponent(ver.id)}/download?token=${encodeURIComponent(tx.accessToken)}`;
+      if (wantsJson) {
+        sendJson(res, 200, {
+          version: ver.version,
+          fileName: ver.fileName,
+          fileSize: ver.fileSize,
+          downloadUrl,
+        });
+        return true;
+      }
+      const uploaded = store.uploadedFiles.get(ver.b2FileKey);
+      const content =
+        uploaded?.content ||
+        `NexusByte Archived Release\nOrder: ${tx.orderId}\nVersion: ${ver.version}\nFile: ${ver.fileName}\nLicense Key: ${tx.licenseKey || 'N/A'}\n`;
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${ver.fileName}"`);
+      res.end(content);
+      return true;
+    }
+
+    if (
+      pathname.startsWith('/api/orders/') &&
+      pathname.endsWith('/recreate-invoice') &&
+      method === 'POST'
+    ) {
+      const orderId = decodeURIComponent(
+        pathname.slice('/api/orders/'.length, -'/recreate-invoice'.length)
+      );
+      const body = await readJsonBody(req);
+      const auth = authenticateRequest(req);
+      const result = recreateOrderInvoiceInStore(store, orderId, {
+        token: typeof body.token === 'string' ? body.token.trim() : undefined,
+        email: auth?.user.email || undefined,
+        payCurrency: typeof body.pay_currency === 'string' ? body.pay_currency : undefined,
       });
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    if (
+      pathname.startsWith('/api/orders/') &&
+      pathname.endsWith('/dispute') &&
+      method === 'POST'
+    ) {
+      const orderId = decodeURIComponent(
+        pathname.slice('/api/orders/'.length, -'/dispute'.length)
+      );
+      const body = await readJsonBody(req);
+      const auth = authenticateRequest(req);
+      const result = createOrderDisputeInStore(store, orderId, {
+        token: typeof body.token === 'string' ? body.token.trim() : undefined,
+        email: auth?.user.email || undefined,
+        reason: typeof body.reason === 'string' ? body.reason : undefined,
+        details: typeof body.details === 'string' ? body.details : undefined,
+      });
+      sendJson(res, result.status, result.body);
       return true;
     }
 
@@ -1477,9 +1648,10 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       }
       const orders: ReturnType<typeof toClientOrder>[] = [];
       const userEmail = auth.user.email ? auth.user.email.toLowerCase() : null;
+      const visibleStatuses = new Set(['finished', 'partially_paid', 'expired', 'failed']);
       if (userEmail) {
         for (const tx of store.transactions.values()) {
-          if (tx.buyerEmail === userEmail && tx.status === 'finished') {
+          if (tx.buyerEmail === userEmail && visibleStatuses.has(tx.status)) {
             const product = store.products.find((p) => p.id === tx.productId);
             orders.push(toClientOrder(store, tx, product));
           }
@@ -1596,7 +1768,167 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       return true;
     }
 
-    // 13c. Vendor Storefront Builder & Visibility/Domain Controls
+    if (
+      pathname.startsWith('/api/vendor/products/') &&
+      pathname.endsWith('/keys') &&
+      method === 'GET'
+    ) {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      if (!auth.seller) {
+        sendJson(res, 403, { error: 'Complete vendor onboarding first' });
+        return true;
+      }
+      const id = decodeURIComponent(pathname.slice('/api/vendor/products/'.length, -'/keys'.length));
+      const result = getVendorProductKeysInStore(store, id, auth.seller.id);
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    if (
+      pathname.startsWith('/api/vendor/products/') &&
+      pathname.endsWith('/keys/import') &&
+      method === 'POST'
+    ) {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      if (!auth.seller) {
+        sendJson(res, 403, { error: 'Complete vendor onboarding first' });
+        return true;
+      }
+      const id = decodeURIComponent(
+        pathname.slice('/api/vendor/products/'.length, -'/keys/import'.length)
+      );
+      const body = await readJsonBody(req);
+      const result = importVendorProductKeysInStore(store, id, auth.seller.id, {
+        keys: Array.isArray(body.keys)
+          ? (body.keys as string[])
+          : typeof body.keys === 'string'
+          ? body.keys
+          : undefined,
+        maxActivations: typeof body.maxActivations === 'number' ? body.maxActivations : undefined,
+      });
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    if (
+      pathname.startsWith('/api/vendor/keys/') &&
+      pathname.endsWith('/revoke') &&
+      method === 'POST'
+    ) {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      if (!auth.seller) {
+        sendJson(res, 403, { error: 'Complete vendor onboarding first' });
+        return true;
+      }
+      const keyId = decodeURIComponent(pathname.slice('/api/vendor/keys/'.length, -'/revoke'.length));
+      const result = revokeVendorKeyInStore(store, keyId, auth.seller.id);
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    if (
+      pathname.startsWith('/api/vendor/keys/') &&
+      pathname.endsWith('/reset') &&
+      method === 'POST'
+    ) {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      if (!auth.seller) {
+        sendJson(res, 403, { error: 'Complete vendor onboarding first' });
+        return true;
+      }
+      const keyId = decodeURIComponent(pathname.slice('/api/vendor/keys/'.length, -'/reset'.length));
+      const result = resetVendorKeyActivationsInStore(store, keyId, auth.seller.id);
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    // 13c. Vendor Promo Codes & Orders CSV Export
+    if (pathname === '/api/vendor/promos' && method === 'GET') {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      if (!auth.seller) {
+        sendJson(res, 403, { error: 'Complete vendor onboarding first' });
+        return true;
+      }
+      sendJson(res, 200, { promos: getVendorPromosInStore(store, auth.seller.id) });
+      return true;
+    }
+
+    if (pathname === '/api/vendor/promos' && method === 'POST') {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      if (!auth.seller) {
+        sendJson(res, 403, { error: 'Complete vendor onboarding first' });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const result = createVendorPromoInStore(
+        store,
+        auth.seller.id,
+        body as Parameters<typeof createVendorPromoInStore>[2]
+      );
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    if (pathname.startsWith('/api/vendor/promos/') && method === 'DELETE') {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      if (!auth.seller) {
+        sendJson(res, 403, { error: 'Complete vendor onboarding first' });
+        return true;
+      }
+      const promoId = decodeURIComponent(pathname.slice('/api/vendor/promos/'.length));
+      const result = deleteVendorPromoInStore(store, auth.seller.id, promoId);
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    if (pathname === '/api/vendor/export/orders.csv' && method === 'GET') {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      if (!auth.seller) {
+        sendJson(res, 403, { error: 'Complete vendor onboarding first' });
+        return true;
+      }
+      const csv = getVendorOrdersCsvInStore(store, auth.seller.id);
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="zenxusbay-orders.csv"');
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(csv);
+      return true;
+    }
+
+    // 13d. Vendor Storefront Builder & Visibility/Domain Controls
     if (pathname === '/api/vendor/store' && method === 'GET') {
       const auth = authenticateRequest(req);
       if (!auth) {
@@ -1605,6 +1937,38 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       }
       const ownedStore = findStoreByOwner(store, auth.user.id);
       sendJson(res, 200, { store: ownedStore ? formatStoreRecord(ownedStore) : null });
+      return true;
+    }
+
+    if (pathname === '/api/vendor/store/draft-preview' && method === 'GET') {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      const ownedStore = findStoreByOwner(store, auth.user.id);
+      if (!ownedStore) {
+        sendJson(res, 404, { error: 'Create your storefront first' });
+        return true;
+      }
+      const expiresInSec = 900;
+      const token = signJwt(
+        {
+          sub: ownedStore.ownerId,
+          role: auth.user.role,
+          slug: ownedStore.slug,
+          purpose: 'storefront_draft_preview',
+        },
+        DEV_JWT_SECRET,
+        expiresInSec
+      );
+      sendJson(res, 200, {
+        success: true,
+        slug: ownedStore.slug,
+        token,
+        expiresInSec,
+        previewUrl: `/s/${encodeURIComponent(ownedStore.slug)}?preview=draft&token=${encodeURIComponent(token)}`,
+      });
       return true;
     }
 
@@ -1818,7 +2182,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       return true;
     }
 
-    // 16. Admin Moderation Endpoints
+    // 16. Admin Moderation, Audit & Monitoring Endpoints
     if (pathname === '/api/admin/overview' && method === 'GET') {
       const auth = authenticateRequest(req);
       if (!auth) {
@@ -1830,6 +2194,20 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         return true;
       }
       sendJson(res, 200, getAdminOverviewFromStore(store));
+      return true;
+    }
+
+    if (pathname === '/api/admin/monitoring' && method === 'GET') {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      if (auth.user.role !== 'admin') {
+        sendJson(res, 403, { error: 'Forbidden: admin access required' });
+        return true;
+      }
+      sendJson(res, 200, getAdminMonitoringFromStore(store));
       return true;
     }
 
@@ -1855,7 +2233,8 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         store,
         id,
         String(body.action || ''),
-        typeof body.reason === 'string' ? body.reason : undefined
+        typeof body.reason === 'string' ? body.reason : undefined,
+        auth.user.id
       );
       sendJson(res, result.status, result.body);
       return true;
@@ -1879,7 +2258,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         pathname.slice('/api/admin/sellers/'.length, -'/trust'.length)
       );
       const body = await readJsonBody(req);
-      const result = setSellerTrustInStore(store, id, Boolean(body.is_trusted));
+      const result = setSellerTrustInStore(store, id, Boolean(body.is_trusted), auth.user.id);
       sendJson(res, result.status, result.body);
       return true;
     }
@@ -1902,7 +2281,75 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         pathname.slice('/api/admin/reports/'.length, -'/resolve'.length)
       );
       const body = await readJsonBody(req);
-      const result = resolveReportInStore(store, id, String(body.status || ''));
+      const notes =
+        typeof body.resolutionNotes === 'string'
+          ? body.resolutionNotes
+          : typeof body.resolution_notes === 'string'
+          ? body.resolution_notes
+          : undefined;
+      const result = resolveReportInStore(
+        store,
+        id,
+        String(body.status || ''),
+        notes,
+        auth.user.id
+      );
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    if (
+      pathname.startsWith('/api/admin/orders/') &&
+      pathname.endsWith('/resolve') &&
+      method === 'POST'
+    ) {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      if (auth.user.role !== 'admin') {
+        sendJson(res, 403, { error: 'Forbidden: admin access required' });
+        return true;
+      }
+      const id = decodeURIComponent(
+        pathname.slice('/api/admin/orders/'.length, -'/resolve'.length)
+      );
+      const body = await readJsonBody(req);
+      const result = resolveOrderInStore(
+        store,
+        id,
+        String(body.action || ''),
+        typeof body.note === 'string' ? body.note : undefined,
+        auth.user.id
+      );
+      sendJson(res, result.status, result.body);
+      return true;
+    }
+
+    if (
+      pathname.startsWith('/api/admin/withdrawals/') &&
+      pathname.endsWith('/resolve') &&
+      method === 'POST'
+    ) {
+      const auth = authenticateRequest(req);
+      if (!auth) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return true;
+      }
+      if (auth.user.role !== 'admin') {
+        sendJson(res, 403, { error: 'Forbidden: admin access required' });
+        return true;
+      }
+      const id = decodeURIComponent(
+        pathname.slice('/api/admin/withdrawals/'.length, -'/resolve'.length)
+      );
+      const body = await readJsonBody(req);
+      const result = resolveWithdrawalInStore(store, id, String(body.action || ''), {
+        batchId: typeof body.batchId === 'string' ? body.batchId : undefined,
+        note: typeof body.note === 'string' ? body.note : undefined,
+        adminId: auth.user.id,
+      });
       sendJson(res, result.status, result.body);
       return true;
     }
@@ -1911,6 +2358,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     return true;
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Internal Server Error';
+    recordMonitoringEventInStore(store, 'http_5xx', 'error', pathname, message);
     sendJson(res, 500, { error: 'Internal Server Error', details: message });
     return true;
   }

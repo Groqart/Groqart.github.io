@@ -12,6 +12,10 @@ import {
   Loader2,
   BadgeCheck,
   RefreshCw,
+  Activity,
+  History,
+  AlertTriangle,
+  Receipt,
 } from 'lucide-react';
 import { useMarketplace } from '../context/MarketplaceContext';
 import { AuthCard } from '../components/AuthCard';
@@ -165,6 +169,70 @@ export const AdminPage: React.FC = () => {
     }
   };
 
+  const handleResolveOrder = async (
+    orderId: string,
+    action: 'mark_finished' | 'mark_failed' | 'refund'
+  ) => {
+    if (!authToken) return;
+    setBusyKey(`ord:${orderId}`);
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/admin/orders/${encodeURIComponent(orderId)}/resolve`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({ action }),
+        }
+      );
+      const data = await res.json();
+      if (res.ok) {
+        showToast(`Order ${orderId} updated (${data.status})`);
+        await loadOverview();
+      } else {
+        showToast(data.error || 'Failed to resolve order');
+      }
+    } catch {
+      showToast('Network error resolving order');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleResolveWithdrawal = async (
+    withdrawalId: string,
+    action: 'complete' | 'fail_refund'
+  ) => {
+    if (!authToken) return;
+    setBusyKey(`wdres:${withdrawalId}`);
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/admin/withdrawals/${encodeURIComponent(withdrawalId)}/resolve`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({ action }),
+        }
+      );
+      const data = await res.json();
+      if (res.ok) {
+        showToast(`Withdrawal ${withdrawalId} -> ${data.status}`);
+        await loadOverview();
+      } else {
+        showToast(data.error || 'Failed to update withdrawal');
+      }
+    } catch {
+      showToast('Network error updating withdrawal');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   if (isAuthLoading) {
     return (
       <div className="mx-auto max-w-5xl px-4 py-16 text-center">
@@ -298,6 +366,68 @@ export const AdminPage: React.FC = () => {
             </div>
           </div>
 
+          {/* Platform Health & Monitoring */}
+          {overview.monitoring && (
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-base font-bold text-white flex items-center gap-2">
+                  <Activity className="h-4 w-4 text-cyan-400" />
+                  <span>Runtime Monitoring (24h)</span>
+                </h2>
+              </div>
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs tabular-nums">
+                <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
+                  <div className="text-slate-400">HTTP 5xx Errors</div>
+                  <div className={`mt-1 text-xl font-bold ${overview.monitoring.http5xx24h > 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                    {overview.monitoring.http5xx24h}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
+                  <div className="text-slate-400">Email Failures (Resend)</div>
+                  <div className={`mt-1 text-xl font-bold ${overview.monitoring.emailFailures24h > 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                    {overview.monitoring.emailFailures24h}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
+                  <div className="text-slate-400">Expired / Partial Orders</div>
+                  <div className={`mt-1 text-xl font-bold ${overview.monitoring.expiredOrPartialPct24h > 20 ? 'text-amber-400' : 'text-white'}`}>
+                    {overview.monitoring.expiredOrPartialPct24h}%
+                  </div>
+                  <div className="text-[10px] text-slate-500 mt-0.5">
+                    {overview.monitoring.problemOrders24h} / {overview.monitoring.totalOrders24h} orders
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
+                  <div className="text-slate-400">Stuck Withdrawals</div>
+                  <div className={`mt-1 text-xl font-bold ${overview.monitoring.stuckWithdrawals > 0 ? 'text-amber-400' : 'text-emerald-400'}`}>
+                    {overview.monitoring.stuckWithdrawals}
+                  </div>
+                </div>
+              </div>
+              {overview.recentMonitoringEvents && overview.recentMonitoringEvents.length > 0 && (
+                <div className="space-y-2 pt-2">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    Recent Error Events
+                  </div>
+                  {overview.recentMonitoringEvents.slice(0, 8).map((ev) => (
+                    <div
+                      key={ev.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/20 bg-slate-950/80 px-3 py-2 text-xs"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <AlertTriangle className="h-3.5 w-3.5 text-rose-400 shrink-0" />
+                        <span className="font-mono text-[11px] text-rose-300">{ev.kind}</span>
+                        {ev.route && <span className="font-mono text-[11px] text-slate-400">{ev.route}</span>}
+                        <span className="text-slate-200 truncate">{ev.message}</span>
+                      </div>
+                      <span className="text-[11px] text-slate-500">{new Date(ev.createdAt).toLocaleString()}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+
           {/* Product Moderation Queue */}
           <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900/60">
             <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2 mb-4">
@@ -428,11 +558,72 @@ export const AdminPage: React.FC = () => {
             </div>
           </section>
 
-          {/* Buyer Safety Reports */}
+          {/* Order Exception Queue & Manual Resolution */}
+          {overview.orders.length > 0 && (
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
+              <h2 className="text-base font-bold text-white flex items-center gap-2 mb-4">
+                <Receipt className="h-4 w-4 text-cyan-400" />
+                <span>Orders &amp; Manual Resolution ({overview.orders.length})</span>
+              </h2>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs tabular-nums">
+                  <thead>
+                    <tr className="border-b border-slate-800 text-slate-400">
+                      <th className="pb-3 font-semibold">Order</th>
+                      <th className="pb-3 font-semibold">Product</th>
+                      <th className="pb-3 font-semibold">Buyer</th>
+                      <th className="pb-3 font-semibold">Amount</th>
+                      <th className="pb-3 font-semibold">Status</th>
+                      <th className="pb-3 font-semibold text-right">Manual Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60">
+                    {overview.orders.map((ord) => (
+                      <tr key={ord.id} className="hover:bg-slate-800/25 transition">
+                        <td className="py-3 pr-3 font-mono text-[11px] text-slate-300">{ord.id}</td>
+                        <td className="py-3 pr-3 font-semibold text-white max-w-[200px] truncate">{ord.productTitle}</td>
+                        <td className="py-3 pr-3 text-slate-400">{ord.buyerEmailMasked}</td>
+                        <td className="py-3 pr-3 font-bold text-cyan-300">${ord.totalUSD.toFixed(2)}</td>
+                        <td className="py-3 pr-3">
+                          <span className="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] uppercase text-slate-200">
+                            {ord.status}
+                          </span>
+                        </td>
+                        <td className="py-3 text-right whitespace-nowrap space-x-2">
+                          {ord.status !== 'finished' && (
+                            <button
+                              type="button"
+                              onClick={() => handleResolveOrder(ord.id, 'mark_finished')}
+                              disabled={busyKey === `ord:${ord.id}`}
+                              className="rounded-lg bg-emerald-500/20 border border-emerald-500/40 px-2.5 py-1 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/30 cursor-pointer"
+                            >
+                              Mark Finished
+                            </button>
+                          )}
+                          {ord.status !== 'failed' && (
+                            <button
+                              type="button"
+                              onClick={() => handleResolveOrder(ord.id, 'refund')}
+                              disabled={busyKey === `ord:${ord.id}`}
+                              className="rounded-lg bg-rose-500/20 border border-rose-500/40 px-2.5 py-1 text-[11px] font-semibold text-rose-300 hover:bg-rose-500/30 cursor-pointer"
+                            >
+                              Refund / Fail
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+
+          {/* Buyer Safety Reports & Disputes */}
           <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
             <h2 className="text-base font-bold text-white flex items-center gap-2 mb-4">
               <Flag className="h-4 w-4 text-rose-400" />
-              <span>Buyer Reports ({overview.reports.length})</span>
+              <span>Buyer Reports &amp; Disputes ({overview.reports.length})</span>
             </h2>
             {overview.reports.length === 0 ? (
               <p className="text-xs text-slate-400">No product reports filed.</p>
@@ -446,6 +637,11 @@ export const AdminPage: React.FC = () => {
                     <div>
                       <div className="flex flex-wrap items-center gap-2 mb-1">
                         <span className="font-bold text-white">{rep.productTitle}</span>
+                        {rep.orderId && (
+                          <span className="rounded bg-cyan-500/15 border border-cyan-500/30 px-2 py-0.5 font-mono text-[10px] text-cyan-300">
+                            Order {rep.orderId}
+                          </span>
+                        )}
                         <span className="rounded bg-rose-500/15 border border-rose-500/30 px-2 py-0.5 text-[10px] font-semibold text-rose-300">
                           {rep.reason}
                         </span>
@@ -454,6 +650,11 @@ export const AdminPage: React.FC = () => {
                         </span>
                       </div>
                       <p className="text-slate-300">{rep.details || 'No additional notes'}</p>
+                      {rep.resolutionNotes && (
+                        <p className="text-[11px] text-emerald-300 mt-1">
+                          Resolution: {rep.resolutionNotes}
+                        </p>
+                      )}
                       <span className="text-[11px] text-slate-400 block mt-1">
                         Reporter: {rep.reporterEmailMasked} • {new Date(rep.createdAt).toLocaleString()}
                       </span>
@@ -499,18 +700,68 @@ export const AdminPage: React.FC = () => {
                     <div>
                       <span className="font-bold text-white">{w.sellerName}</span> •{' '}
                       <span className="font-mono text-cyan-300">${w.amountUSD.toFixed(2)} USDC</span> •{' '}
-                      <span className="font-mono text-slate-400">Batch: {w.batchId || 'creating'}</span>
+                      <span className="font-mono text-slate-400">Batch: {w.batchId || 'creating'}</span> •{' '}
+                      <span className="uppercase text-[10px] text-amber-300">{w.status}</span>
                     </div>
-                    {w.status === 'pending_verification' && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {w.status === 'pending_verification' && (
+                        <button
+                          type="button"
+                          onClick={() => handleRetryWithdraw(w.id)}
+                          disabled={busyKey === `wd:${w.id}`}
+                          className="rounded-lg bg-cyan-500 px-3 py-1.5 font-bold text-slate-950 hover:bg-cyan-400 cursor-pointer"
+                        >
+                          Retry Verify
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={() => handleRetryWithdraw(w.id)}
-                        disabled={busyKey === `wd:${w.id}`}
-                        className="rounded-lg bg-cyan-500 px-3 py-1.5 font-bold text-slate-950 hover:bg-cyan-400 cursor-pointer"
+                        onClick={() => handleResolveWithdrawal(w.id, 'complete')}
+                        disabled={busyKey === `wdres:${w.id}`}
+                        className="rounded-lg bg-emerald-500/20 border border-emerald-500/40 px-3 py-1.5 font-semibold text-emerald-300 hover:bg-emerald-500/30 cursor-pointer"
                       >
-                        Retry Verify
+                        Mark Completed
                       </button>
-                    )}
+                      <button
+                        type="button"
+                        onClick={() => handleResolveWithdrawal(w.id, 'fail_refund')}
+                        disabled={busyKey === `wdres:${w.id}`}
+                        className="rounded-lg bg-rose-500/20 border border-rose-500/40 px-3 py-1.5 font-semibold text-rose-300 hover:bg-rose-500/30 cursor-pointer"
+                      >
+                        Fail &amp; Refund
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Admin Audit Log */}
+          {overview.auditLogs && overview.auditLogs.length > 0 && (
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
+              <h2 className="text-base font-bold text-white flex items-center gap-2 mb-4">
+                <History className="h-4 w-4 text-cyan-400" />
+                <span>Admin Audit Log ({overview.auditLogs.length})</span>
+              </h2>
+              <div className="space-y-2 text-xs">
+                {overview.auditLogs.map((log) => (
+                  <div
+                    key={log.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/70 px-3.5 py-2.5"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rounded bg-cyan-500/15 border border-cyan-500/30 px-2 py-0.5 font-mono text-[10px] text-cyan-300">
+                        {log.action}
+                      </span>
+                      <span className="font-mono text-slate-300">
+                        {log.targetType}:{log.targetId}
+                      </span>
+                      <span className="text-slate-500">by {log.adminId}</span>
+                    </div>
+                    <span className="text-[11px] text-slate-500">
+                      {new Date(log.createdAt).toLocaleString()}
+                    </span>
                   </div>
                 ))}
               </div>

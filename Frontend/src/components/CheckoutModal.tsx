@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate, Link } from 'react-router';
-import { ShieldCheck, Mail, X, ArrowRight, Loader2, AlertCircle, LogIn, CheckCircle2 } from 'lucide-react';
+import { ShieldCheck, Mail, X, ArrowRight, Loader2, AlertCircle, LogIn, CheckCircle2, Tag } from 'lucide-react';
 import { useMarketplace } from '../context/MarketplaceContext';
+import { API_BASE } from '../utils/apiBase';
 import { SUPPORTED_CRYPTO } from '../utils/nowpaymentsLogic';
 import type { CryptoCurrency } from '../types/marketplace';
 import { useModalDismiss } from '../utils/useModalDismiss';
@@ -23,12 +24,25 @@ export const CheckoutModal: React.FC = () => {
   const [signInDevUrl, setSignInDevUrl] = useState<string | null>(null);
   const [signInError, setSignInError] = useState<string | null>(null);
 
+  const [promoInput, setPromoInput] = useState('');
+  const [promoChecking, setPromoChecking] = useState(false);
+  const [promoError, setPromoError] = useState<string | null>(null);
+  const [appliedPromo, setAppliedPromo] = useState<{
+    code: string;
+    discountPct: number;
+    discountUSD: number;
+    finalPriceUSD: number;
+  } | null>(null);
+
   useEffect(() => {
     if (pendingCheckout) {
       setErrorMsg(null);
       setShowSignInBox(false);
       setSignInDevUrl(null);
       setSignInError(null);
+      setPromoInput('');
+      setPromoError(null);
+      setAppliedPromo(null);
       setSelectedCurrency(pendingCheckout.cryptoCurrency);
       if (user?.email) {
         setEmail(user.email);
@@ -44,6 +58,7 @@ export const CheckoutModal: React.FC = () => {
 
   const { product, selectedTier, storeContext } = pendingCheckout;
   const activePrice = selectedTier ? selectedTier.priceUSD : product.priceUSD;
+  const finalPriceUSD = appliedPromo ? appliedPromo.finalPriceUSD : activePrice;
   const networkMeta = SUPPORTED_CRYPTO[selectedCurrency] || SUPPORTED_CRYPTO.USDT;
   const gatewayTitle =
     storeContext?.gateway === 'cryptomus'
@@ -58,12 +73,47 @@ export const CheckoutModal: React.FC = () => {
       ? 'Connect your wallet and sign the direct on-chain transfer on the next step.'
       : 'Exact crypto rate & network fee are locked on the NOWPayments Hosted Invoice.';
 
+  const handleApplyPromo = async () => {
+    const code = promoInput.trim().toUpperCase();
+    if (!code) return;
+    setPromoChecking(true);
+    setPromoError(null);
+    try {
+      const res = await fetch(`${API_BASE}/api/promos/validate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          product_id: product.id,
+          code,
+          tier_id: selectedTier?.id,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.valid) {
+        setAppliedPromo(null);
+        setPromoError(data.error || 'Promo code invalid');
+        return;
+      }
+      setAppliedPromo({
+        code: data.code,
+        discountPct: Number(data.discountPct),
+        discountUSD: Number(data.discountUSD),
+        finalPriceUSD: Number(data.finalPriceUSD),
+      });
+      setPromoInput(data.code);
+    } catch {
+      setPromoError('Could not validate promo code right now');
+    } finally {
+      setPromoChecking(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     setIsSubmitting(true);
 
-    const result = await createPaymentCheckout(email, selectedCurrency);
+    const result = await createPaymentCheckout(email, selectedCurrency, appliedPromo?.code);
     setIsSubmitting(false);
 
     if (!result.ok || !result.invoiceUrl) {
@@ -158,13 +208,60 @@ export const CheckoutModal: React.FC = () => {
               </span>
             </div>
             <div className="text-right">
+              {appliedPromo && (
+                <div className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">
+                  <span className="line-through text-slate-400 mr-1.5">${activePrice.toFixed(2)}</span>
+                  -{appliedPromo.discountPct}% (${appliedPromo.discountUSD.toFixed(2)} off)
+                </div>
+              )}
               <span className="text-base font-extrabold text-slate-900 dark:text-white tabular-nums">
-                ${activePrice.toFixed(2)} USD
+                ${finalPriceUSD.toFixed(2)} USD
               </span>
               <span className="block text-[10px] text-slate-500 dark:text-slate-400">
                 Exact rate locked on invoice
               </span>
             </div>
+          </div>
+          <div className="border-t border-slate-200 pt-2.5 dark:border-slate-800 space-y-1.5">
+            {appliedPromo ? (
+              <div className="flex items-center justify-between gap-2 rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-[11px] text-emerald-700 dark:bg-emerald-950/30 dark:border-emerald-500/30 dark:text-emerald-300">
+                <span className="inline-flex items-center gap-1 font-semibold">
+                  <Tag className="h-3 w-3" />
+                  Promo <span className="font-mono">{appliedPromo.code}</span> applied
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAppliedPromo(null);
+                    setPromoError(null);
+                  }}
+                  className="font-semibold underline hover:no-underline cursor-pointer"
+                >
+                  Remove
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={promoInput}
+                  onChange={(e) => setPromoInput(e.target.value.toUpperCase())}
+                  placeholder="Promo code (optional)"
+                  className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-mono uppercase text-slate-900 placeholder-slate-400 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                />
+                <button
+                  type="button"
+                  disabled={promoChecking || !promoInput.trim()}
+                  onClick={handleApplyPromo}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                >
+                  {promoChecking ? 'Checking...' : 'Apply'}
+                </button>
+              </div>
+            )}
+            {promoError && (
+              <p className="text-[11px] text-rose-600 dark:text-rose-400">{promoError}</p>
+            )}
           </div>
         </div>
 

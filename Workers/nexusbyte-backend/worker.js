@@ -6,17 +6,22 @@ import {
   CREDITS_TOPUP_PACKAGES_CENTS,
   CREDIT_EXPIRY_MS,
   decryptGatewayApiKey,
+  deleteCloudflareCustomHostname,
   encryptGatewayApiKey,
+  ensureCloudflareCustomHostname,
   EXTRA_STORAGE_PACK_CENTS,
   getAllowedOrigins,
   getSecurityHeaders,
   getSellerStorageQuotaBytes,
   hasB2StorageConfig,
+  hasCloudflareSaasConfig,
   hasNowPaymentsCheckoutConfig,
   hasNowPaymentsIpnConfig,
   hasNowPaymentsPayoutConfig,
   isDevSandboxEnabled,
   isSellerProActive,
+  isValidWorkerWallet,
+  isWalletConnectEnabled,
   maskBackendError,
   md5Hex,
   parseAiMarkupMultiplier,
@@ -33,6 +38,12 @@ import {
   verifyDomainDnsRecords,
   verifyStoreGatewayWebhookSignature,
 } from './lib/productionGuards.mjs';
+import {
+  buildCanonicalStoreDoc,
+  generateStandaloneHtmlBundle as generateCanonicalStorefrontHtml,
+  mapDigitalProductRowToSku,
+  sanitizeStorefrontHtml as sanitizeSharedStorefrontHtml,
+} from '../shared/storefrontRenderer.mjs';
 
 const USER_SELECT_COLS =
   'id, email, password_hash, wallet_address, telegram_id, oauth_providers_json, totp_secret, totp_enabled, role, display_name, created_at';
@@ -41,12 +52,38 @@ const SELLER_SELECT_COLS =
 const EXTERNAL_FETCH_TIMEOUT_MS = 15_000;
 const routeRateLimitMap = new Map();
 
-function applyIpRateLimit(request, routeKey, cors, maxRequests = 20, windowMs = 60_000) {
+async function applyRateLimit(request, env, routeKey, cors, maxRequests = 20, windowMs = 60_000) {
   const ip =
     String(request.headers.get('CF-Connecting-IP') || '')
       .split(',')[0]
       .trim() || 'unknown';
-  const rate = checkSlidingRateLimit(routeRateLimitMap, `${routeKey}:${ip}`, {
+  const limitKey = `${routeKey}:${ip}`;
+
+  const cfBinding = routeKey.startsWith('auth:')
+    ? env?.AUTH_RATE_LIMITER
+    : routeKey.startsWith('checkout:')
+    ? env?.CHECKOUT_RATE_LIMITER
+    : routeKey.startsWith('builder:')
+    ? env?.BUILDER_AI_RATE_LIMITER
+    : null;
+
+  if (cfBinding && typeof cfBinding.limit === 'function') {
+    try {
+      const outcome = await cfBinding.limit({ key: limitKey });
+      if (outcome && outcome.success === false) {
+        return jsonResponse(
+          { error: 'Too many requests. Please wait a moment and retry.' },
+          429,
+          { ...cors, 'Retry-After': '60' }
+        );
+      }
+      return null;
+    } catch {
+      // Fall through to bounded sliding-window fallback if binding errors
+    }
+  }
+
+  const rate = checkSlidingRateLimit(routeRateLimitMap, limitKey, {
     maxRequests,
     windowMs,
   });
@@ -228,10 +265,8 @@ export default {
 
       // Builder AI completion proxy (BYOK vs Platform Credits / OpenRouter)
       if (url.pathname === '/builder/api/ai/complete' && request.method === 'POST') {
-        return (
-          applyIpRateLimit(request, 'builder:ai', cors, 20, 60_000) ||
-          (await handleBuilderAiComplete(request, env, cors))
-        );
+        const limited = await applyRateLimit(request, env, 'builder:ai', cors, 20, 60_000);
+        return limited || (await handleBuilderAiComplete(request, env, cors));
       }
 
       // Dynamic SEO Sitemap
@@ -239,20 +274,28 @@ export default {
         return await handleSitemap(request, env, cors);
       }
 
-      // Store Engine 2.0 Published Standalone Storefront (/s/:slug or custom domain / subdomain)
+      // Store Engine 2.0 Published & Draft Preview Storefront (/s/:slug or custom domain / subdomain)
       if (request.method === 'GET' && !url.pathname.startsWith('/api/') && !url.pathname.startsWith('/builder')) {
         const legacyBypass =
           url.searchParams.get('legacy') === '1' ||
           String(env.USE_LEGACY_STOREFRONT || '').toLowerCase() === 'true';
         if (!legacyBypass) {
+          const draftOptions =
+            url.searchParams.get('preview') === 'draft'
+              ? { isDraftPreview: true, token: url.searchParams.get('token') || '' }
+              : null;
           const standaloneMatch = url.pathname.match(/^\/s\/([a-z0-9-]+)\/?$/i);
           if (standaloneMatch) {
-            const served = await handleServePublishedStorefront(standaloneMatch[1].toLowerCase(), env);
+            const served = await handleServePublishedStorefront(
+              standaloneMatch[1].toLowerCase(),
+              env,
+              draftOptions
+            );
             if (served) return served;
           } else if (url.pathname === '/' || url.pathname === '') {
             const hostLookup = resolveStoreLookupFromHost(url.hostname, env);
             if (hostLookup) {
-              const served = await handleServePublishedStorefront(hostLookup, env);
+              const served = await handleServePublishedStorefront(hostLookup, env, draftOptions);
               if (served) return served;
             }
           }
@@ -288,7 +331,7 @@ export default {
 
       // Auth (Magic Links + OAuth + Telegram + Web3 Wallet + Password + 2FA)
       if (url.pathname === '/api/auth/request-link' && request.method === 'POST') {
-        return applyIpRateLimit(request, 'auth:magic', cors, 10, 60_000) || (await handleAuthRequestLink(request, env, cors));
+        return (await applyRateLimit(request, env, 'auth:magic', cors, 10, 60_000)) || (await handleAuthRequestLink(request, env, cors));
       }
       if (url.pathname === '/api/auth/verify' && request.method === 'POST') {
         return await handleAuthVerify(request, env, cors);
@@ -310,19 +353,19 @@ export default {
         return await handleOAuthCallback(provider, request, env, cors);
       }
       if (url.pathname === '/api/auth/telegram' && request.method === 'POST') {
-        return applyIpRateLimit(request, 'auth:telegram', cors, 20, 60_000) || (await handleTelegramLogin(request, env, cors));
+        return (await applyRateLimit(request, env, 'auth:telegram', cors, 20, 60_000)) || (await handleTelegramLogin(request, env, cors));
       }
       if (url.pathname === '/api/auth/wallet/nonce' && request.method === 'POST') {
-        return applyIpRateLimit(request, 'auth:wallet-nonce', cors, 20, 60_000) || (await handleWalletNonce(request, env, cors));
+        return (await applyRateLimit(request, env, 'auth:wallet-nonce', cors, 20, 60_000)) || (await handleWalletNonce(request, env, cors));
       }
       if (url.pathname === '/api/auth/wallet/verify' && request.method === 'POST') {
-        return applyIpRateLimit(request, 'auth:wallet-verify', cors, 20, 60_000) || (await handleWalletVerify(request, env, cors));
+        return (await applyRateLimit(request, env, 'auth:wallet-verify', cors, 20, 60_000)) || (await handleWalletVerify(request, env, cors));
       }
       if (url.pathname === '/api/auth/login-password' && request.method === 'POST') {
-        return applyIpRateLimit(request, 'auth:password', cors, 15, 60_000) || (await handleLoginPassword(request, env, cors));
+        return (await applyRateLimit(request, env, 'auth:password', cors, 15, 60_000)) || (await handleLoginPassword(request, env, cors));
       }
       if (url.pathname === '/api/auth/verify-2fa' && request.method === 'POST') {
-        return applyIpRateLimit(request, 'auth:verify-2fa', cors, 15, 60_000) || (await handleVerify2fa(request, env, cors));
+        return (await applyRateLimit(request, env, 'auth:verify-2fa', cors, 15, 60_000)) || (await handleVerify2fa(request, env, cors));
       }
       if (url.pathname === '/api/auth/security/link-email' && request.method === 'POST') {
         return await handleSecurityLinkEmail(request, env, cors);
@@ -365,17 +408,46 @@ export default {
         return await handleGetUploadUrl(request, env, cors);
       }
 
-      // NOWPayments Checkout & IPN
+      // NOWPayments Checkout, Promos & IPN
+      if (url.pathname === '/api/promos/validate' && request.method === 'POST') {
+        return await handlePromoValidate(request, env, cors);
+      }
       if (url.pathname === '/api/create-payment' && request.method === 'POST') {
-        return applyIpRateLimit(request, 'checkout:create', cors, 20, 60_000) || (await handleCreatePayment(request, env, cors));
+        return (await applyRateLimit(request, env, 'checkout:create', cors, 20, 60_000)) || (await handleCreatePayment(request, env, cors));
       }
       if (url.pathname === '/api/nowpayments-ipn' && request.method === 'POST') {
         return await handleIPN(request, env);
       }
 
-      // Order Status & Buyer Library
+      // Order Status, Recreate Invoice, Version Downloads, Disputes & Buyer Library
       if (url.pathname === '/api/order-status' && request.method === 'GET') {
         return await handleOrderStatus(request, env, cors);
+      }
+      if (
+        url.pathname.startsWith('/api/orders/') &&
+        url.pathname.includes('/versions/') &&
+        url.pathname.endsWith('/download') &&
+        request.method === 'GET'
+      ) {
+        const inner = url.pathname.slice('/api/orders/'.length, -'/download'.length);
+        const parts = inner.split('/versions/');
+        if (parts.length === 2 && parts[0] && parts[1]) {
+          return await handleDownloadOrderVersion(
+            decodeURIComponent(parts[0]),
+            decodeURIComponent(parts[1]),
+            request,
+            env,
+            cors
+          );
+        }
+      }
+      if (url.pathname.startsWith('/api/orders/') && url.pathname.endsWith('/recreate-invoice') && request.method === 'POST') {
+        const orderId = decodeURIComponent(url.pathname.slice('/api/orders/'.length, -'/recreate-invoice'.length));
+        return await handleRecreateOrderInvoice(orderId, request, env, cors);
+      }
+      if (url.pathname.startsWith('/api/orders/') && url.pathname.endsWith('/dispute') && request.method === 'POST') {
+        const orderId = decodeURIComponent(url.pathname.slice('/api/orders/'.length, -'/dispute'.length));
+        return await handleCreateOrderDispute(orderId, request, env, cors);
       }
       if (url.pathname === '/api/orders/my' && request.method === 'GET') {
         return await handleMyOrders(request, env, cors);
@@ -392,12 +464,41 @@ export default {
         return await handleCreateReport(request, env, cors);
       }
 
-      // Multi-Vendor Onboarding, Inventory, Stats, Withdrawals
+      // Multi-Vendor Onboarding, Inventory, Keys, Promos, CSV Export, Stats, Withdrawals
       if (url.pathname === '/api/vendor/onboarding' && request.method === 'POST') {
         return await handleVendorOnboarding(request, env, cors);
       }
       if (url.pathname === '/api/vendor/products' && request.method === 'GET') {
         return await handleVendorProducts(request, env, cors);
+      }
+      if (url.pathname.startsWith('/api/vendor/products/') && url.pathname.endsWith('/keys/import') && request.method === 'POST') {
+        const prodId = decodeURIComponent(url.pathname.slice('/api/vendor/products/'.length, -'/keys/import'.length));
+        return await handleVendorImportKeys(prodId, request, env, cors);
+      }
+      if (url.pathname.startsWith('/api/vendor/products/') && url.pathname.endsWith('/keys') && request.method === 'GET') {
+        const prodId = decodeURIComponent(url.pathname.slice('/api/vendor/products/'.length, -'/keys'.length));
+        return await handleVendorGetProductKeys(prodId, request, env, cors);
+      }
+      if (url.pathname.startsWith('/api/vendor/keys/') && url.pathname.endsWith('/revoke') && request.method === 'POST') {
+        const keyId = decodeURIComponent(url.pathname.slice('/api/vendor/keys/'.length, -'/revoke'.length));
+        return await handleVendorRevokeKey(keyId, request, env, cors);
+      }
+      if (url.pathname.startsWith('/api/vendor/keys/') && url.pathname.endsWith('/reset') && request.method === 'POST') {
+        const keyId = decodeURIComponent(url.pathname.slice('/api/vendor/keys/'.length, -'/reset'.length));
+        return await handleVendorResetKeyActivations(keyId, request, env, cors);
+      }
+      if (url.pathname === '/api/vendor/promos' && request.method === 'GET') {
+        return await handleVendorPromosList(request, env, cors);
+      }
+      if (url.pathname === '/api/vendor/promos' && request.method === 'POST') {
+        return await handleVendorCreatePromo(request, env, cors);
+      }
+      if (url.pathname.startsWith('/api/vendor/promos/') && request.method === 'DELETE') {
+        const promoId = decodeURIComponent(url.pathname.slice('/api/vendor/promos/'.length));
+        return await handleVendorDeletePromo(promoId, request, env, cors);
+      }
+      if (url.pathname === '/api/vendor/export/orders.csv' && request.method === 'GET') {
+        return await handleVendorExportOrdersCsv(request, env, cors);
       }
       if (url.pathname === '/api/vendor/stats' && request.method === 'GET') {
         return await handleVendorStats(request, env, cors);
@@ -441,9 +542,12 @@ export default {
         return await handleRetryWithdrawVerify(id, request, env, cors);
       }
 
-      // Admin Moderation & Trust Management
+      // Admin Moderation, Audit, Monitoring & Manual Ops
       if (url.pathname === '/api/admin/overview' && request.method === 'GET') {
         return await handleAdminOverview(request, env, cors);
+      }
+      if (url.pathname === '/api/admin/monitoring' && request.method === 'GET') {
+        return await handleAdminMonitoring(request, env, cors);
       }
       if (url.pathname.startsWith('/api/admin/products/') && url.pathname.endsWith('/moderate') && request.method === 'POST') {
         const id = decodeURIComponent(url.pathname.slice('/api/admin/products/'.length, -'/moderate'.length));
@@ -456,6 +560,14 @@ export default {
       if (url.pathname.startsWith('/api/admin/reports/') && url.pathname.endsWith('/resolve') && request.method === 'POST') {
         const id = decodeURIComponent(url.pathname.slice('/api/admin/reports/'.length, -'/resolve'.length));
         return await handleAdminResolveReport(id, request, env, cors);
+      }
+      if (url.pathname.startsWith('/api/admin/orders/') && url.pathname.endsWith('/resolve') && request.method === 'POST') {
+        const id = decodeURIComponent(url.pathname.slice('/api/admin/orders/'.length, -'/resolve'.length));
+        return await handleAdminResolveOrder(id, request, env, cors);
+      }
+      if (url.pathname.startsWith('/api/admin/withdrawals/') && url.pathname.endsWith('/resolve') && request.method === 'POST') {
+        const id = decodeURIComponent(url.pathname.slice('/api/admin/withdrawals/'.length, -'/resolve'.length));
+        return await handleAdminResolveWithdrawal(id, request, env, cors);
       }
 
       // Dual-Mode Storefront Builder & Merchant Domains API
@@ -481,9 +593,20 @@ export default {
       if (url.pathname === '/api/vendor/store/verify-dns' && request.method === 'POST') {
         return await handleVerifyVendorStoreDns(request, env, cors);
       }
+      if (url.pathname === '/api/vendor/store/draft-preview' && request.method === 'GET') {
+        return await handleGetVendorDraftPreview(request, env, cors);
+      }
 
       return jsonResponse({ error: 'Endpoint Not Found' }, 404, cors);
     } catch (globalError) {
+      await recordMonitoringEvent(
+        env,
+        'http_5xx',
+        'error',
+        `${request.method} ${url.pathname}`,
+        globalError instanceof Error ? globalError.message : String(globalError || 'Unhandled error'),
+        { pathname: url.pathname }
+      );
       return jsonResponse(
         { error: 'Internal Server Error', details: maskBackendError(globalError, env) },
         500,
@@ -589,20 +712,20 @@ async function handleAuthRequestLink(request, env, cors) {
   if (env.RESEND_API_KEY) {
     await sendResendEmail(env, {
       to: email,
-      subject: 'Your NexusByte Sign-In Link',
+      subject: 'Your ZenxusBay Sign-In Link',
       html: `
         <div style="font-family: system-ui, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; background: #0f172a; color: #e2e8f0; border-radius: 12px;">
-          <h2 style="color: #22d3ee; margin-top: 0;">Sign in to NexusByte</h2>
+          <h2 style="color: #22d3ee; margin-top: 0;">Sign in to ZenxusBay</h2>
           <p>Click the secure magic link below to access your purchases vault, vendor portal, or admin console. This link expires in 15 minutes and can only be used once.</p>
           <p style="margin: 24px 0;">
-            <a href="${verifyUrl}" style="display: inline-block; background: #06b6d4; color: #020617; font-weight: 700; padding: 12px 24px; border-radius: 8px; text-decoration: none;">Sign in to NexusByte</a>
+            <a href="${verifyUrl}" style="display: inline-block; background: #06b6d4; color: #020617; font-weight: 700; padding: 12px 24px; border-radius: 8px; text-decoration: none;">Sign in to ZenxusBay</a>
           </p>
           <p style="font-size: 12px; color: #94a3b8;">If you did not request this email, you can safely ignore it.</p>
         </div>
       `,
     });
   } else {
-    console.log(`[NexusByte Magic Link] ${email} -> ${verifyUrl}`);
+    console.log(`[ZenxusBay Magic Link] ${email} -> ${verifyUrl}`);
   }
 
   return jsonResponse({ success: true, message: 'Magic sign-in link sent to your email' }, 200, cors);
@@ -1487,6 +1610,47 @@ function formatSeller(seller, storageUsedBytes = 0) {
 // ==========================================
 // PRODUCTS (D1 + REAL STATS + LIFECYCLE)
 // ==========================================
+function sanitizeOptionalHttpUrl(raw) {
+  const val = String(raw || '').trim();
+  if (!val) return null;
+  if (/^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(val)) {
+    return val.slice(0, 500);
+  }
+  return null;
+}
+
+function normalizeLicenseTiersInput(rawTiers) {
+  if (rawTiers === undefined || rawTiers === null) return { ok: true, tiers: undefined };
+  if (!Array.isArray(rawTiers)) {
+    return { ok: false, error: 'licenseTiers must be an array' };
+  }
+  const normalized = [];
+  for (let i = 0; i < rawTiers.length; i += 1) {
+    const item = rawTiers[i];
+    if (!item || typeof item !== 'object') {
+      return { ok: false, error: 'Each license tier must be an object' };
+    }
+    const name = String(item.name || '').trim().slice(0, 80);
+    const priceUSD = Number(item.priceUSD);
+    if (!name || !Number.isFinite(priceUSD) || priceUSD <= 0) {
+      return { ok: false, error: 'Each license tier requires a name and positive priceUSD' };
+    }
+    const id =
+      String(item.id || '')
+        .trim()
+        .replace(/[^a-zA-Z0-9_-]/g, '')
+        .slice(0, 48) || `tier_${i + 1}`;
+    const description = item.description ? String(item.description).trim().slice(0, 240) : undefined;
+    normalized.push({
+      id,
+      name,
+      priceUSD: Number(priceUSD.toFixed(2)),
+      ...(description ? { description } : {}),
+    });
+  }
+  return { ok: true, tiers: normalized };
+}
+
 function mapProductRow(p, changelogEntries = [], includePrivate = false) {
   const tags = safeParseJsonArray(p.tags_json, [p.category || 'Software']);
   const features = safeParseJsonArray(p.features_json, [
@@ -1494,6 +1658,18 @@ function mapProductRow(p, changelogEntries = [], includePrivate = false) {
     'Protected cloud file delivery',
   ]);
   const previewImages = safeParseJsonArray(p.preview_images_json, []);
+  const parsedTiers = safeParseJsonArray(p.license_tiers_json, []);
+  const licenseTiers =
+    parsedTiers.length > 0
+      ? parsedTiers
+          .filter((t) => t && t.name && Number(t.priceUSD) > 0)
+          .map((t, idx) => ({
+            id: String(t.id || `tier_${idx + 1}`),
+            name: String(t.name),
+            priceUSD: Number(t.priceUSD),
+            description: t.description ? String(t.description) : undefined,
+          }))
+      : undefined;
   const codeSnippetPreview = safeParseJsonObject(p.code_snippet_json, undefined);
   const reviewsCount = Number(p.reviews_count || 0);
   const avgRating = reviewsCount > 0 ? Number(Number(p.avg_rating || 0).toFixed(2)) : 0;
@@ -1514,8 +1690,17 @@ function mapProductRow(p, changelogEntries = [], includePrivate = false) {
     fileInfo: {
       fileName: p.file_name || 'package.zip',
       fileSize: p.file_size || 'ZIP',
-      format: 'Archive',
+      format: p.repo_url && !p.b2_file_key ? 'GitHub Repo' : 'Archive',
     },
+    fileSizeBytes: Number(p.file_size_bytes || 0),
+    demoUrl: p.demo_url || undefined,
+    repoUrl: p.repo_url || undefined,
+    previewMediaUrl: p.preview_media_url || previewImages[0] || undefined,
+    licenseTiers,
+    licenseKeysAvailable:
+      p.license_keys_available !== undefined && p.license_keys_available !== null
+        ? Number(p.license_keys_available)
+        : undefined,
     vendorId: p.seller_id,
     vendorName: p.seller_display_name || p.seller_id,
     isTrustedVendor: Boolean(p.seller_is_trusted),
@@ -1523,7 +1708,6 @@ function mapProductRow(p, changelogEntries = [], includePrivate = false) {
     reviewsCount,
     salesCount: Number(p.sales_count || 0),
     bannerGradient: p.banner_gradient || 'from-cyan-600 via-blue-600 to-indigo-700',
-    previewMediaUrl: p.preview_media_url || previewImages[0] || undefined,
     previewImages,
     storeId: p.store_id || undefined,
     storeSlug: p.store_slug || undefined,
@@ -1564,15 +1748,16 @@ async function fetchChangelogsMap(env, productIds) {
 async function handleGetProducts(env, cors) {
   await sweepExpiredProPlansD1(env);
   const { results } = await env.DB.prepare(
-    `SELECT p.id, p.seller_id, p.store_id, p.title, p.slug, p.price_cents, p.file_name, p.file_size, p.file_size_bytes,
-            p.category, p.tagline, p.description, p.version, p.delivery_type, p.preview_media_url,
+    `SELECT p.id, p.seller_id, p.store_id, p.title, p.slug, p.price_cents, p.b2_file_key, p.file_name, p.file_size, p.file_size_bytes,
+            p.category, p.tagline, p.description, p.version, p.delivery_type, p.demo_url, p.repo_url, p.preview_media_url, p.license_tiers_json,
             p.tags_json, p.features_json, p.banner_gradient, p.preview_images_json,
             p.code_snippet_json, p.status, p.created_at,
             s.display_name AS seller_display_name, s.is_trusted AS seller_is_trusted,
             st.slug AS store_slug,
             (SELECT COUNT(*) FROM transactions t WHERE t.product_id = p.id AND t.status = 'finished') AS sales_count,
             (SELECT COUNT(*) FROM reviews r WHERE r.product_id = p.id) AS reviews_count,
-            (SELECT COALESCE(AVG(r.rating), 0) FROM reviews r WHERE r.product_id = p.id) AS avg_rating
+            (SELECT COALESCE(AVG(r.rating), 0) FROM reviews r WHERE r.product_id = p.id) AS avg_rating,
+            (SELECT COUNT(*) FROM license_key_pool kp WHERE kp.product_id = p.id AND kp.status = 'available') AS license_keys_available
      FROM products p
      LEFT JOIN sellers s ON p.seller_id = s.id
      LEFT JOIN stores st ON (st.id = p.store_id OR (p.store_id IS NULL AND st.owner_id = p.seller_id))
@@ -1593,7 +1778,8 @@ async function handleGetProductById(idOrSlug, request, env, cors) {
             st.slug AS store_slug,
             (SELECT COUNT(*) FROM transactions t WHERE t.product_id = p.id AND t.status = 'finished') AS sales_count,
             (SELECT COUNT(*) FROM reviews r WHERE r.product_id = p.id) AS reviews_count,
-            (SELECT COALESCE(AVG(r.rating), 0) FROM reviews r WHERE r.product_id = p.id) AS avg_rating
+            (SELECT COALESCE(AVG(r.rating), 0) FROM reviews r WHERE r.product_id = p.id) AS avg_rating,
+            (SELECT COUNT(*) FROM license_key_pool kp WHERE kp.product_id = p.id AND kp.status = 'available') AS license_keys_available
      FROM products p
      LEFT JOIN sellers s ON p.seller_id = s.id
      LEFT JOIN stores st ON (st.id = p.store_id OR (p.store_id IS NULL AND st.owner_id = p.seller_id))
@@ -1662,41 +1848,69 @@ async function handleCreateProduct(request, env, cors) {
   const title = String(body.title || '').trim();
   const priceCents = usdToCents(body.priceUSD);
   const b2FileKey = String(body.b2_file_key || '').trim();
+  const deliveryType = ALLOWED_DELIVERY_TYPES.has(body.deliveryType) ? body.deliveryType : 'both';
+  const demoUrl = sanitizeOptionalHttpUrl(body.demoUrl);
+  const repoUrl = sanitizeOptionalHttpUrl(body.repoUrl);
+  const previewMediaUrl = sanitizeOptionalHttpUrl(body.previewMediaUrl);
+  const tiersRes = normalizeLicenseTiersInput(body.licenseTiers);
+  if (!tiersRes.ok) {
+    return jsonResponse({ error: tiersRes.error }, 400, cors);
+  }
+  const licenseTiersJson =
+    tiersRes.tiers && tiersRes.tiers.length > 0 ? JSON.stringify(tiersRes.tiers) : null;
 
-  if (!title || !Number.isFinite(priceCents) || priceCents <= 0 || !b2FileKey) {
-    return jsonResponse({ error: 'title, positive priceUSD, and b2_file_key are required' }, 400, cors);
+  if (!title || !Number.isFinite(priceCents) || priceCents <= 0) {
+    return jsonResponse({ error: 'title and positive priceUSD are required' }, 400, cors);
+  }
+  if (!b2FileKey && !repoUrl && deliveryType !== 'license_key') {
+    return jsonResponse({ error: 'b2_file_key or repoUrl is required' }, 400, cors);
   }
 
-  if (!validateSellerB2Key(auth.seller.id, b2FileKey)) {
-    return jsonResponse(
-      { error: 'Forbidden: b2_file_key must belong to your seller prefix' },
-      403,
-      cors
-    );
-  }
+  let b2Check = { ok: true, sizeBytes: 0, formattedSize: repoUrl ? 'GitHub Repo' : 'License Key' };
+  let incomingBytes = 0;
 
-  const b2Check = await verifyB2ObjectAndSize(b2FileKey, env);
-  if (!b2Check.ok) {
-    return jsonResponse({ error: b2Check.error }, b2Check.status || 400, cors);
-  }
-
-  const incomingBytes = Number(b2Check.sizeBytes || 0);
-  if (incomingBytes > 0) {
-    const usedBytes = await getSellerStorageUsageBytesD1(env, auth.seller.id);
-    const quotaBytes = getSellerStorageQuotaBytes(auth.seller);
-    const quotaRes = checkStorageQuotaLimits(usedBytes, incomingBytes, quotaBytes, MAX_UPLOAD_BYTES);
-    if (!quotaRes.ok) {
+  if (b2FileKey) {
+    if (!validateSellerB2Key(auth.seller.id, b2FileKey)) {
       return jsonResponse(
-        {
-          error: quotaRes.error,
-          code: quotaRes.code || 'STORAGE_QUOTA_EXCEEDED',
-          usedBytes: quotaRes.usedBytes,
-          incomingBytes,
-          quotaBytes,
-        },
-        quotaRes.status,
+        { error: 'Forbidden: b2_file_key must belong to your seller prefix' },
+        403,
         cors
       );
+    }
+
+    b2Check = await verifyB2ObjectAndSize(b2FileKey, env);
+    if (!b2Check.ok) {
+      return jsonResponse({ error: b2Check.error }, b2Check.status || 400, cors);
+    }
+
+    incomingBytes = Number(b2Check.sizeBytes || 0);
+    if (!isDevSandboxEnabled(env) && incomingBytes <= 0) {
+      return jsonResponse(
+        {
+          error: 'Uploaded file size could not be confirmed in cloud storage (B2).',
+          code: 'B2_SIZE_UNCONFIRMED',
+        },
+        400,
+        cors
+      );
+    }
+    if (incomingBytes > 0) {
+      const usedBytes = await getSellerStorageUsageBytesD1(env, auth.seller.id);
+      const quotaBytes = getSellerStorageQuotaBytes(auth.seller);
+      const quotaRes = checkStorageQuotaLimits(usedBytes, incomingBytes, quotaBytes, MAX_UPLOAD_BYTES);
+      if (!quotaRes.ok) {
+        return jsonResponse(
+          {
+            error: quotaRes.error,
+            code: quotaRes.code || 'STORAGE_QUOTA_EXCEEDED',
+            usedBytes: quotaRes.usedBytes,
+            incomingBytes,
+            quotaBytes,
+          },
+          quotaRes.status,
+          cors
+        );
+      }
     }
   }
 
@@ -1734,7 +1948,6 @@ async function handleCreateProduct(request, env, cors) {
 
   const productId = `prod_${crypto.randomUUID().slice(0, 8)}`;
   const category = String(body.category || 'Scripts & Code');
-  const deliveryType = ALLOWED_DELIVERY_TYPES.has(body.deliveryType) ? body.deliveryType : 'both';
   const version = String(body.version || 'v1.0.0').trim() || 'v1.0.0';
   const bannerGradient = String(body.bannerGradient || 'from-cyan-600 via-blue-600 to-indigo-700').trim();
   const finalTags = tags.length > 0 ? tags : [category];
@@ -1750,9 +1963,9 @@ async function handleCreateProduct(request, env, cors) {
   await env.DB.prepare(
     `INSERT INTO products (
       id, seller_id, store_id, title, slug, price_cents, b2_file_key, file_name, file_size, file_size_bytes,
-      category, tagline, description, version, delivery_type, tags_json, features_json,
-      banner_gradient, preview_images_json, code_snippet_json, status
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      category, tagline, description, version, delivery_type, demo_url, repo_url, preview_media_url, license_tiers_json,
+      tags_json, features_json, banner_gradient, preview_images_json, code_snippet_json, status
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       productId,
@@ -1762,7 +1975,7 @@ async function handleCreateProduct(request, env, cors) {
       productId,
       priceCents,
       b2FileKey,
-      String(body.fileName || 'package.zip'),
+      String(body.fileName || (repoUrl ? 'github-repo-access.txt' : 'package.zip')),
       realFileSize,
       incomingBytes,
       category,
@@ -1770,6 +1983,10 @@ async function handleCreateProduct(request, env, cors) {
       String(body.description || ''),
       version,
       deliveryType,
+      demoUrl,
+      repoUrl,
+      previewMediaUrl,
+      licenseTiersJson,
       JSON.stringify(finalTags),
       JSON.stringify(finalFeatures),
       bannerGradient,
@@ -1789,8 +2006,23 @@ async function handleCreateProduct(request, env, cors) {
     .bind(`chg_${crypto.randomUUID().slice(0, 10)}`, productId, version, JSON.stringify(initialNotes))
     .run();
 
+  const createdRow = await env.DB.prepare(
+    `SELECT p.*, s.display_name AS seller_display_name, s.is_trusted AS seller_is_trusted,
+            0 AS sales_count, 0 AS reviews_count, 0 AS avg_rating, 0 AS license_keys_available
+     FROM products p LEFT JOIN sellers s ON p.seller_id = s.id WHERE p.id = ?`
+  )
+    .bind(productId)
+    .first();
+
   return jsonResponse(
-    { success: true, id: productId, status: initialStatus, fileSize: realFileSize, fileSizeBytes: incomingBytes },
+    {
+      success: true,
+      id: productId,
+      status: initialStatus,
+      fileSize: realFileSize,
+      fileSizeBytes: incomingBytes,
+      product: createdRow ? mapProductRow(createdRow, [{ version, date: new Date().toISOString().slice(0, 10), changes: initialNotes }], true) : undefined,
+    },
     201,
     cors
   );
@@ -1835,30 +2067,37 @@ async function handleUpdateProduct(id, request, env, cors) {
       return jsonResponse({ error: b2Check.error }, b2Check.status || 400, cors);
     }
     const incomingBytes = Number(b2Check.sizeBytes || 0);
-    if (incomingBytes > 0) {
-      const usedBytes = await getSellerStorageUsageBytesD1(env, auth.seller.id);
-      const effectiveUsed = Math.max(0, usedBytes - Number(existing.file_size_bytes || 0));
-      const quotaBytes = getSellerStorageQuotaBytes(auth.seller);
-      const quotaRes = checkStorageQuotaLimits(effectiveUsed, incomingBytes, quotaBytes, MAX_UPLOAD_BYTES);
-      if (!quotaRes.ok) {
-        return jsonResponse(
-          {
-            error: quotaRes.error,
-            code: quotaRes.code || 'STORAGE_QUOTA_EXCEEDED',
-            usedBytes: effectiveUsed,
-            incomingBytes,
-            quotaBytes,
-          },
-          quotaRes.status,
-          cors
-        );
-      }
-      nextFileSizeBytes = incomingBytes;
+    if (!isDevSandboxEnabled(env) && incomingBytes <= 0) {
+      return jsonResponse(
+        {
+          error: 'Replacement file size could not be confirmed in cloud storage (B2).',
+          code: 'B2_SIZE_UNCONFIRMED',
+        },
+        400,
+        cors
+      );
     }
-    oldB2KeyToCleanup = existing.b2_file_key;
+    // Outgoing file is archived into product_versions so storage usage retains existing bytes
+    const usedBytes = await getSellerStorageUsageBytesD1(env, auth.seller.id);
+    const quotaBytes = getSellerStorageQuotaBytes(auth.seller);
+    const quotaRes = checkStorageQuotaLimits(usedBytes, incomingBytes, quotaBytes, MAX_UPLOAD_BYTES);
+    if (!quotaRes.ok) {
+      return jsonResponse(
+        {
+          error: quotaRes.error,
+          code: quotaRes.code || 'STORAGE_QUOTA_EXCEEDED',
+          usedBytes,
+          incomingBytes,
+          quotaBytes,
+        },
+        quotaRes.status,
+        cors
+      );
+    }
+    nextFileSizeBytes = incomingBytes;
     nextB2Key = candidateKey;
     nextFileName = String(body.fileName || existing.file_name);
-    nextFileSize = b2Check.formattedSize || String(body.fileSize || existing.file_size);
+    nextFileSize = b2Check.formattedSize || String(body.fileSize || 'Unknown');
     fileUpdated = true;
   }
 
@@ -1868,6 +2107,25 @@ async function handleUpdateProduct(id, request, env, cors) {
     body.deliveryType && ALLOWED_DELIVERY_TYPES.has(body.deliveryType)
       ? body.deliveryType
       : existing.delivery_type;
+
+  const demoUrl =
+    body.demoUrl !== undefined ? sanitizeOptionalHttpUrl(body.demoUrl) : existing.demo_url;
+  const repoUrl =
+    body.repoUrl !== undefined ? sanitizeOptionalHttpUrl(body.repoUrl) : existing.repo_url;
+  const previewMediaUrl =
+    body.previewMediaUrl !== undefined
+      ? sanitizeOptionalHttpUrl(body.previewMediaUrl)
+      : existing.preview_media_url;
+
+  let licenseTiersJson = existing.license_tiers_json;
+  if (body.licenseTiers !== undefined) {
+    const tiersRes = normalizeLicenseTiersInput(body.licenseTiers);
+    if (!tiersRes.ok) {
+      return jsonResponse({ error: tiersRes.error }, 400, cors);
+    }
+    licenseTiersJson =
+      tiersRes.tiers && tiersRes.tiers.length > 0 ? JSON.stringify(tiersRes.tiers) : null;
+  }
 
   const tagsJson =
     body.tags !== undefined
@@ -1920,11 +2178,48 @@ async function handleUpdateProduct(id, request, env, cors) {
     nextStatus = auth.seller.is_trusted === 1 || auth.user.role === 'admin' ? 'published' : 'pending_review';
     nextRejectionReason = null;
   }
+  if (
+    !isDevSandboxEnabled(env) &&
+    nextStatus === 'published' &&
+    !repoUrl &&
+    deliveryType !== 'license_key' &&
+    nextFileSizeBytes <= 0
+  ) {
+    return jsonResponse(
+      {
+        error: 'Cannot publish product without confirmed file size in cloud storage (B2).',
+        code: 'B2_SIZE_UNCONFIRMED',
+      },
+      400,
+      cors
+    );
+  }
+
+  const changelogNote = String(body.changelogNote || '').trim();
+  if (fileUpdated && existing.b2_file_key) {
+    await env.DB.prepare(
+      `INSERT INTO product_versions (
+         id, product_id, version, b2_file_key, file_name, file_size, file_size_bytes, changelog_note
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        `ver_${crypto.randomUUID().slice(0, 12)}`,
+        existing.id,
+        existing.version || 'v1.0.0',
+        existing.b2_file_key,
+        existing.file_name || 'archive.zip',
+        existing.file_size || 'Unknown',
+        Number(existing.file_size_bytes || 0),
+        changelogNote ? `Archived before release ${nextVersion}: ${changelogNote}` : `Replaced by ${nextVersion}`
+      )
+      .run();
+  }
 
   await env.DB.prepare(
     `UPDATE products SET
        title = ?, tagline = ?, description = ?, price_cents = ?, category = ?,
        delivery_type = ?, version = ?, b2_file_key = ?, file_name = ?, file_size = ?, file_size_bytes = ?,
+       demo_url = ?, repo_url = ?, preview_media_url = ?, license_tiers_json = ?,
        tags_json = ?, features_json = ?, banner_gradient = ?, preview_images_json = ?,
        code_snippet_json = ?, status = ?, rejection_reason = ?
      WHERE id = ? AND seller_id = ?`
@@ -1941,6 +2236,10 @@ async function handleUpdateProduct(id, request, env, cors) {
       nextFileName,
       nextFileSize,
       nextFileSizeBytes,
+      demoUrl,
+      repoUrl,
+      previewMediaUrl,
+      licenseTiersJson,
       tagsJson,
       featuresJson,
       body.bannerGradient !== undefined ? String(body.bannerGradient) : existing.banner_gradient,
@@ -1953,27 +2252,6 @@ async function handleUpdateProduct(id, request, env, cors) {
     )
     .run();
 
-  if (
-    fileUpdated &&
-    oldB2KeyToCleanup &&
-    oldB2KeyToCleanup !== nextB2Key &&
-    String(oldB2KeyToCleanup).startsWith(`products/${auth.seller.id}/`)
-  ) {
-    const refRow = await env.DB.prepare(
-      'SELECT COUNT(*) AS cnt FROM products WHERE b2_file_key = ? AND id != ?'
-    )
-      .bind(oldB2KeyToCleanup, existing.id)
-      .first();
-    if (Number(refRow?.cnt || 0) === 0) {
-      try {
-        await deleteB2Object(oldB2KeyToCleanup, env);
-      } catch (cleanupErr) {
-        console.error('Replaced file cleanup error (non-fatal):', cleanupErr);
-      }
-    }
-  }
-
-  const changelogNote = String(body.changelogNote || '').trim();
   if (versionChanged || fileUpdated || changelogNote) {
     const notes = changelogNote
       ? changelogNote.split('\n').map((s) => s.trim()).filter(Boolean)
@@ -1993,8 +2271,27 @@ async function handleUpdateProduct(id, request, env, cors) {
     }
   }
 
+  const updatedRow = await env.DB.prepare(
+    `SELECT p.*, s.display_name AS seller_display_name, s.is_trusted AS seller_is_trusted,
+            (SELECT COUNT(*) FROM transactions t WHERE t.product_id = p.id AND t.status = 'finished') AS sales_count,
+            (SELECT COUNT(*) FROM reviews r WHERE r.product_id = p.id) AS reviews_count,
+            (SELECT COALESCE(AVG(r.rating), 0) FROM reviews r WHERE r.product_id = p.id) AS avg_rating,
+            (SELECT COUNT(*) FROM license_key_pool kp WHERE kp.product_id = p.id AND kp.status = 'available') AS license_keys_available
+     FROM products p LEFT JOIN sellers s ON p.seller_id = s.id WHERE p.id = ?`
+  )
+    .bind(existing.id)
+    .first();
+  const changelogMap = await fetchChangelogsMap(env, [existing.id]);
+
   return jsonResponse(
-    { success: true, id: existing.id, version: nextVersion, status: nextStatus, fileSize: nextFileSize },
+    {
+      success: true,
+      id: existing.id,
+      version: nextVersion,
+      status: nextStatus,
+      fileSize: nextFileSize,
+      product: updatedRow ? mapProductRow(updatedRow, changelogMap.get(existing.id) || [], true) : undefined,
+    },
     200,
     cors
   );
@@ -2016,7 +2313,7 @@ async function notifyBuyersOfUpdate(env, productId, title, version, changelogNot
       html: `
         <div style="font-family: system-ui, sans-serif; max-width: 540px; margin: 0 auto; padding: 24px; background: #0f172a; color: #e2e8f0; border-radius: 12px;">
           <h2 style="color: #22d3ee; margin-top: 0;">New Release: ${escapeHtml(title)} ${escapeHtml(version)}</h2>
-          <p>The creator has published an update for a digital product in your NexusByte Library.</p>
+          <p>The creator has published an update for a digital product in your ZenxusBay Library.</p>
           ${changelogNote ? `<p style="background: #1e293b; padding: 12px; border-radius: 8px; font-size: 13px;">${escapeHtml(changelogNote)}</p>` : ''}
           <p style="margin: 24px 0;">
             <a href="${siteBase}/purchases" style="display: inline-block; background: #06b6d4; color: #020617; font-weight: 700; padding: 12px 24px; border-radius: 8px; text-decoration: none;">Download Update in My Library</a>
@@ -2054,19 +2351,31 @@ async function handleDeleteProduct(id, request, env, cors) {
     return jsonResponse({ success: true, archived: true }, 200, cors);
   }
 
+  const archivedVersionKeysRes = await env.DB.prepare(
+    'SELECT b2_file_key FROM product_versions WHERE product_id = ?'
+  )
+    .bind(existing.id)
+    .all()
+    .catch(() => ({ results: [] }));
+
   await env.DB.prepare('DELETE FROM products WHERE id = ? AND seller_id = ?')
     .bind(existing.id, auth.seller.id)
     .run();
 
-  if (existing.b2_file_key && String(existing.b2_file_key).startsWith(`products/${auth.seller.id}/`)) {
+  const keysToConsider = [
+    existing.b2_file_key,
+    ...(archivedVersionKeysRes.results || []).map((r) => r.b2_file_key),
+  ].filter((k) => k && String(k).startsWith(`products/${auth.seller.id}/`));
+
+  for (const key of keysToConsider) {
     const refRow = await env.DB.prepare(
-      'SELECT COUNT(*) AS cnt FROM products WHERE b2_file_key = ? AND id != ?'
+      'SELECT COUNT(*) AS cnt FROM products WHERE b2_file_key = ?'
     )
-      .bind(existing.b2_file_key, existing.id)
+      .bind(key)
       .first();
     if (Number(refRow?.cnt || 0) === 0) {
       try {
-        await deleteB2Object(existing.b2_file_key, env);
+        await deleteB2Object(key, env);
       } catch (b2Err) {
         console.error('B2 delete cleanup error (non-fatal):', b2Err);
       }
@@ -2095,17 +2404,8 @@ async function handleGetUploadUrl(request, env, cors) {
 
   const fileSizeBytes = Number(body.fileSizeBytes || 0);
   if (Number.isFinite(fileSizeBytes) && fileSizeBytes > 0) {
-    let usedBytes = await getSellerStorageUsageBytesD1(env, auth.seller.id);
-    if (typeof body.replacingProductId === 'string' && body.replacingProductId.trim()) {
-      const existingProd = await env.DB.prepare(
-        'SELECT file_size_bytes FROM products WHERE id = ? AND seller_id = ?'
-      )
-        .bind(body.replacingProductId.trim(), auth.seller.id)
-        .first();
-      if (existingProd?.file_size_bytes) {
-        usedBytes = Math.max(0, usedBytes - Number(existingProd.file_size_bytes));
-      }
-    }
+    // Replacements archive previous releases in product_versions, so keep full storage usage
+    const usedBytes = await getSellerStorageUsageBytesD1(env, auth.seller.id);
     const quotaBytes = getSellerStorageQuotaBytes(auth.seller);
     const quotaRes = checkStorageQuotaLimits(usedBytes, fileSizeBytes, quotaBytes, MAX_UPLOAD_BYTES);
     if (!quotaRes.ok) {
@@ -2179,83 +2479,29 @@ async function deleteB2Object(key, env) {
 // ==========================================
 // CHECKOUT (PLATFORM ESCROW + PRO BYOG DIRECT)
 // ==========================================
-async function handleCreatePayment(request, env, cors) {
-  const body = await request.json().catch(() => ({}));
-  const turnstile = await verifyTurnstileIfConfigured(request, body, env);
-  if (!turnstile.ok) {
-    return jsonResponse({ error: turnstile.error }, 400, cors);
-  }
-
-  const productId = String(body.product_id || '').trim();
-  const buyerEmail = String(body.buyer_email || '').trim().toLowerCase();
-  const rawPayCurrency = String(body.pay_currency || '').trim().toLowerCase();
-  const payCurrency = ALLOWED_PAY_CURRENCIES.has(rawPayCurrency) ? rawPayCurrency : null;
-  const tierId = typeof body.tier_id === 'string' ? body.tier_id.trim() : '';
-
-  if (!productId) {
-    return jsonResponse({ error: 'product_id is required' }, 400, cors);
-  }
-  if (!EMAIL_RE.test(buyerEmail)) {
-    return jsonResponse({ error: 'Valid buyer_email is required' }, 400, cors);
-  }
-
-  const product = await env.DB.prepare(
-    "SELECT id, seller_id, store_id, title, price_cents, license_tiers_json FROM products WHERE (id = ? OR slug = ?) AND status = 'published'"
-  )
-    .bind(productId, productId)
-    .first();
-
-  if (!product) {
-    return jsonResponse({ error: 'Product not found in database' }, 404, cors);
-  }
-
-  let unitPriceCents = Number(product.price_cents);
-  let tierName = null;
-  if (tierId && product.license_tiers_json) {
-    const tiers = safeParseJsonArray(product.license_tiers_json, []);
-    const matchedTier = tiers.find((t) => t && t.id === tierId && Number(t.priceUSD) > 0);
-    if (matchedTier) {
-      unitPriceCents = usdToCents(matchedTier.priceUSD);
-      tierName = String(matchedTier.name || '').trim() || null;
-    }
-  }
-
-  const rawSeller = await env.DB.prepare(`SELECT ${SELLER_SELECT_COLS} FROM sellers WHERE id = ?`)
-    .bind(product.seller_id)
-    .first();
-  const seller = rawSeller ? await enforceSellerPlanLifecycleD1(env, rawSeller) : null;
-
-  const storeRow = product.store_id
-    ? await env.DB.prepare('SELECT * FROM stores WHERE id = ?').bind(product.store_id).first()
-    : await env.DB.prepare('SELECT * FROM stores WHERE owner_id = ? LIMIT 1').bind(product.seller_id).first();
-
-  let decryptedStoreKey = null;
-  if (storeRow?.gateway_api_key_enc && env.GATEWAY_ENCRYPTION_KEY) {
-    try {
-      decryptedStoreKey = await decryptGatewayApiKey(storeRow.gateway_api_key_enc, env.GATEWAY_ENCRYPTION_KEY);
-    } catch {
-      decryptedStoreKey = null;
-    }
-  }
-
-  const routing = resolvePaymentRouting(seller, storeRow, decryptedStoreKey);
+async function createGatewayCheckoutInvoice({
+  env,
+  request,
+  cors,
+  routing,
+  storeRow,
+  decryptedStoreKey,
+  seller,
+  orderId,
+  accessToken,
+  totalAmount,
+  description,
+  payCurrency,
+  siteBase,
+}) {
   const isDirectMerchant = routing.paymentMode === 'merchant_direct';
-
-  const orderId = `ORDER-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
-  const accessToken = crypto.randomUUID();
-  const totalCents = unitPriceCents;
-  const sellerShareCents = isDirectMerchant ? totalCents : Math.round(totalCents * 0.95);
-  const platformShareCents = totalCents - sellerShareCents;
-  const totalAmount = centsToUsd(totalCents);
-  const siteBase = getSiteBase(request, env);
-
   const activeNowPaymentsKey =
     isDirectMerchant && routing.gateway === 'nowpayments'
       ? decryptedStoreKey
       : env.NOWPAYMENTS_API_KEY;
 
   if (routing.gateway === 'nowpayments' && !isDirectMerchant && !hasNowPaymentsCheckoutConfig(env)) {
-    return jsonResponse({ error: 'Crypto checkout gateway is not configured on this server.' }, 503, cors);
+    return { error: jsonResponse({ error: 'Crypto checkout gateway is not configured on this server.' }, 503, cors) };
   }
 
   let invoiceId = `${Math.floor(5000000000 + Math.random() * 900000000)}`;
@@ -2280,7 +2526,7 @@ async function handleCreatePayment(request, env, cors) {
           }
         }
       } catch {
-        // non-fatal; exact rate locked on Hosted Invoice
+        // non-fatal
       }
     }
 
@@ -2293,7 +2539,7 @@ async function handleCreatePayment(request, env, cors) {
       price_amount: totalAmount,
       price_currency: 'usd',
       order_id: orderId,
-      order_description: `Purchase: ${product.title}${tierName ? ` (${tierName})` : ''}`,
+      order_description: description,
       ipn_callback_url: ipnUrl,
       success_url: `${siteBase}/purchases?order_id=${encodeURIComponent(orderId)}&token=${encodeURIComponent(accessToken)}`,
       cancel_url: `${siteBase}/?canceled=1`,
@@ -2314,7 +2560,7 @@ async function handleCreatePayment(request, env, cors) {
 
     if (!invoiceRes.ok) {
       const errorText = await invoiceRes.text();
-      return jsonResponse({ error: `NOWPayments error: ${errorText}` }, invoiceRes.status, cors);
+      return { error: jsonResponse({ error: `NOWPayments error: ${errorText}` }, invoiceRes.status, cors) };
     }
 
     const invoiceData = await invoiceRes.json();
@@ -2326,15 +2572,17 @@ async function handleCreatePayment(request, env, cors) {
       : parseCryptomusCredentials(env.CRYPTOMUS_API_KEY, env.CRYPTOMUS_MERCHANT_ID);
 
     if (!creds.merchantId || !creds.apiKey) {
-      return jsonResponse(
-        {
-          error: isDirectMerchant
-            ? 'Cryptomus requires "merchantId:apiKey" credentials in Vendor Store settings.'
-            : 'Cryptomus gateway is not configured on this server.',
-        },
-        isDirectMerchant ? 400 : 503,
-        cors
-      );
+      return {
+        error: jsonResponse(
+          {
+            error: isDirectMerchant
+              ? 'Cryptomus requires "merchantId:apiKey" credentials in Vendor Store settings.'
+              : 'Cryptomus gateway is not configured on this server.',
+          },
+          isDirectMerchant ? 400 : 503,
+          cors
+        ),
+      };
     }
 
     const callbackUrl = storeRow?.slug
@@ -2365,22 +2613,38 @@ async function handleCreatePayment(request, env, cors) {
     });
     const cryptomusData = await cryptomusRes.json().catch(() => ({}));
     if (!cryptomusRes.ok || cryptomusData?.state !== 0 || !cryptomusData?.result?.url) {
-      return jsonResponse(
-        { error: cryptomusData?.message || `Cryptomus error (${cryptomusRes.status})` },
-        cryptomusRes.ok ? 502 : cryptomusRes.status,
-        cors
-      );
+      return {
+        error: jsonResponse(
+          { error: cryptomusData?.message || `Cryptomus error (${cryptomusRes.status})` },
+          cryptomusRes.ok ? 502 : cryptomusRes.status,
+          cors
+        ),
+      };
     }
     invoiceId = String(cryptomusData.result.uuid || invoiceId);
     invoiceUrl = String(cryptomusData.result.url);
   } else if (routing.gateway === 'walletconnect') {
+    if (!isWalletConnectEnabled(env)) {
+      return {
+        error: jsonResponse(
+          {
+            error:
+              'WalletConnect checkout is disabled in production until on-chain tx_hash verification is implemented.',
+          },
+          400,
+          cors
+        ),
+      };
+    }
     const recipientAddress = String(storeRow?.wallet_address || seller?.wallet_address || '').trim();
     if (!recipientAddress || recipientAddress.toLowerCase() === '0xadmin') {
-      return jsonResponse(
-        { error: 'Seller EVM payout wallet address is required for WalletConnect checkout.' },
-        400,
-        cors
-      );
+      return {
+        error: jsonResponse(
+          { error: 'Seller EVM payout wallet address is required for WalletConnect checkout.' },
+          400,
+          cors
+        ),
+      };
     }
     const preferredCurrency = String(storeRow?.preferred_currency || 'USDT').trim().toUpperCase();
     invoiceUrl = `${siteBase}/purchases?order_id=${encodeURIComponent(orderId)}&token=${encodeURIComponent(accessToken)}&gateway=walletconnect&wallet=${encodeURIComponent(recipientAddress)}`;
@@ -2392,14 +2656,237 @@ async function handleCreatePayment(request, env, cors) {
     };
   }
 
+  return { invoiceId, invoiceUrl, estimatedAmount, walletconnectMeta };
+}
+
+async function validatePromoForCheckoutD1(env, sellerId, productId, rawCode, baseCents) {
+  const normalizedCode = String(rawCode || '').trim().toUpperCase();
+  if (!normalizedCode) {
+    return { ok: false, status: 400, error: 'Promo code is required' };
+  }
+  const promo = await env.DB.prepare(
+    'SELECT * FROM promo_codes WHERE seller_id = ? AND UPPER(code) = ? AND is_active = 1 LIMIT 1'
+  )
+    .bind(sellerId, normalizedCode)
+    .first()
+    .catch(() => null);
+
+  if (!promo) {
+    return { ok: false, status: 404, error: 'Promo code not found or inactive' };
+  }
+  if (promo.product_id && promo.product_id !== productId) {
+    return { ok: false, status: 400, error: 'Promo code is not valid for this product' };
+  }
+  if (promo.expires_at && Date.parse(promo.expires_at) <= Date.now()) {
+    return { ok: false, status: 400, error: 'Promo code has expired' };
+  }
+  if (promo.max_uses !== null && promo.max_uses !== undefined && Number(promo.uses_count || 0) >= Number(promo.max_uses)) {
+    return { ok: false, status: 409, error: 'Promo code usage limit reached' };
+  }
+
+  const pct = Math.min(90, Math.max(1, Number(promo.discount_pct || 0)));
+  const rawDiscount = Math.round((baseCents * pct) / 100);
+  const finalCents = Math.max(100, baseCents - rawDiscount);
+  const discountCents = Math.max(0, baseCents - finalCents);
+
+  return {
+    ok: true,
+    promo,
+    code: promo.code,
+    discountPct: pct,
+    discountCents,
+    finalCents,
+  };
+}
+
+async function handlePromoValidate(request, env, cors) {
+  const body = await request.json().catch(() => ({}));
+  const productId = String(body.product_id || '').trim();
+  const code = String(body.code || '').trim();
+  const tierId = typeof body.tier_id === 'string' ? body.tier_id.trim() : '';
+
+  if (!productId || !code) {
+    return jsonResponse({ error: 'product_id and code are required' }, 400, cors);
+  }
+
+  const product = await env.DB.prepare(
+    "SELECT id, seller_id, price_cents, license_tiers_json FROM products WHERE (id = ? OR slug = ?) AND status = 'published'"
+  )
+    .bind(productId, productId)
+    .first();
+
+  if (!product) {
+    return jsonResponse({ error: 'Product not found' }, 404, cors);
+  }
+
+  let unitPriceCents = Number(product.price_cents);
+  if (tierId && product.license_tiers_json) {
+    const tiers = safeParseJsonArray(product.license_tiers_json, []);
+    const matchedTier = tiers.find((t) => t && t.id === tierId && Number(t.priceUSD) > 0);
+    if (matchedTier) {
+      unitPriceCents = usdToCents(matchedTier.priceUSD);
+    }
+  }
+
+  const check = await validatePromoForCheckoutD1(env, product.seller_id, product.id, code, unitPriceCents);
+  if (!check.ok) {
+    return jsonResponse({ valid: false, error: check.error }, check.status, cors);
+  }
+
+  return jsonResponse(
+    {
+      valid: true,
+      code: check.code,
+      discountPct: check.discountPct,
+      originalUSD: centsToUsd(unitPriceCents),
+      discountUSD: centsToUsd(check.discountCents),
+      finalPriceUSD: centsToUsd(check.finalCents),
+    },
+    200,
+    cors
+  );
+}
+
+async function handleCreatePayment(request, env, cors) {
+  const body = await request.json().catch(() => ({}));
+  const turnstile = await verifyTurnstileIfConfigured(request, body, env);
+  if (!turnstile.ok) {
+    return jsonResponse({ error: turnstile.error }, 400, cors);
+  }
+
+  const productId = String(body.product_id || '').trim();
+  const buyerEmail = String(body.buyer_email || '').trim().toLowerCase();
+  const rawPayCurrency = String(body.pay_currency || '').trim().toLowerCase();
+  const payCurrency = ALLOWED_PAY_CURRENCIES.has(rawPayCurrency) ? rawPayCurrency : null;
+  const tierId = typeof body.tier_id === 'string' ? body.tier_id.trim() : '';
+  const promoCodeRaw = typeof body.promo_code === 'string' ? body.promo_code.trim() : '';
+
+  if (!productId) {
+    return jsonResponse({ error: 'product_id is required' }, 400, cors);
+  }
+  if (!EMAIL_RE.test(buyerEmail)) {
+    return jsonResponse({ error: 'Valid buyer_email is required' }, 400, cors);
+  }
+
+  const product = await env.DB.prepare(
+    "SELECT id, seller_id, store_id, title, price_cents, license_tiers_json FROM products WHERE (id = ? OR slug = ?) AND status = 'published'"
+  )
+    .bind(productId, productId)
+    .first();
+
+  if (!product) {
+    return jsonResponse({ error: 'Product not found in database' }, 404, cors);
+  }
+
+  let unitPriceCents = Number(product.price_cents);
+  let tierName = null;
+  if (tierId && product.license_tiers_json) {
+    const tiers = safeParseJsonArray(product.license_tiers_json, []);
+    const matchedTier = tiers.find((t) => t && t.id === tierId && Number(t.priceUSD) > 0);
+    if (matchedTier) {
+      unitPriceCents = usdToCents(matchedTier.priceUSD);
+      tierName = String(matchedTier.name || '').trim() || null;
+    }
+  }
+
+  let appliedPromoCode = null;
+  let discountCents = 0;
+  let totalCents = unitPriceCents;
+  let promoIdToConsume = null;
+
+  if (promoCodeRaw) {
+    const promoCheck = await validatePromoForCheckoutD1(
+      env,
+      product.seller_id,
+      product.id,
+      promoCodeRaw,
+      unitPriceCents
+    );
+    if (!promoCheck.ok) {
+      return jsonResponse({ error: promoCheck.error }, promoCheck.status, cors);
+    }
+    appliedPromoCode = promoCheck.code;
+    discountCents = promoCheck.discountCents;
+    totalCents = promoCheck.finalCents;
+    promoIdToConsume = promoCheck.promo.id;
+  }
+
+  const rawSeller = await env.DB.prepare(`SELECT ${SELLER_SELECT_COLS} FROM sellers WHERE id = ?`)
+    .bind(product.seller_id)
+    .first();
+  const seller = rawSeller ? await enforceSellerPlanLifecycleD1(env, rawSeller) : null;
+
+  const storeRow = product.store_id
+    ? await env.DB.prepare('SELECT * FROM stores WHERE id = ?').bind(product.store_id).first()
+    : await env.DB.prepare('SELECT * FROM stores WHERE owner_id = ? LIMIT 1').bind(product.seller_id).first();
+
+  let decryptedStoreKey = null;
+  if (storeRow?.gateway_api_key_enc && env.GATEWAY_ENCRYPTION_KEY) {
+    try {
+      decryptedStoreKey = await decryptGatewayApiKey(storeRow.gateway_api_key_enc, env.GATEWAY_ENCRYPTION_KEY);
+    } catch {
+      decryptedStoreKey = null;
+    }
+  }
+
+  if (storeRow?.gateway === 'walletconnect' && !isWalletConnectEnabled(env)) {
+    return jsonResponse(
+      {
+        error:
+          'WalletConnect checkout is disabled in production until on-chain tx_hash verification is implemented.',
+      },
+      400,
+      cors
+    );
+  }
+
+  const routing = resolvePaymentRouting(seller, storeRow, decryptedStoreKey, Date.now(), env);
+  const isDirectMerchant = routing.paymentMode === 'merchant_direct';
+
+  const orderId = `ORDER-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+  const accessToken = crypto.randomUUID();
+  const sellerShareCents = isDirectMerchant ? totalCents : Math.round(totalCents * 0.95);
+  const platformShareCents = totalCents - sellerShareCents;
+  const totalAmount = centsToUsd(totalCents);
+  const siteBase = getSiteBase(request, env);
+
+  if (promoIdToConsume) {
+    const consumeRes = await env.DB.prepare(
+      'UPDATE promo_codes SET uses_count = uses_count + 1 WHERE id = ? AND is_active = 1 AND (max_uses IS NULL OR uses_count < max_uses)'
+    )
+      .bind(promoIdToConsume)
+      .run();
+    if (!consumeRes?.meta || consumeRes.meta.changes !== 1) {
+      return jsonResponse({ error: 'Promo code usage limit reached' }, 409, cors);
+    }
+  }
+
+  const inv = await createGatewayCheckoutInvoice({
+    env,
+    request,
+    cors,
+    routing,
+    storeRow,
+    decryptedStoreKey,
+    seller,
+    orderId,
+    accessToken,
+    totalAmount,
+    description: `Purchase: ${product.title}${tierName ? ` (${tierName})` : ''}`,
+    payCurrency,
+    siteBase,
+  });
+  if (inv.error) return inv.error;
+
   await env.DB.prepare(
     `INSERT INTO transactions (
       id, order_id, access_token, product_id, seller_id, store_id, buyer_email,
-      total_cents, seller_share_cents, platform_share_cents, payment_mode, platform_fee_pct, pay_currency, status
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting')`
+      total_cents, seller_share_cents, platform_share_cents, payment_mode, platform_fee_pct,
+      pay_currency, tier_name, promo_code, discount_cents, status
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting')`
   )
     .bind(
-      invoiceId,
+      inv.invoiceId,
       orderId,
       accessToken,
       String(product.id),
@@ -2411,24 +2898,29 @@ async function handleCreatePayment(request, env, cors) {
       platformShareCents,
       routing.paymentMode,
       routing.platformFeePct,
-      payCurrency
+      payCurrency,
+      tierName,
+      appliedPromoCode,
+      discountCents
     )
     .run();
 
   return jsonResponse(
     {
       order_id: orderId,
-      invoice_id: invoiceId,
-      invoice_url: invoiceUrl,
+      invoice_id: inv.invoiceId,
+      invoice_url: inv.invoiceUrl,
       access_token: accessToken,
       amount: totalAmount,
       pay_currency: payCurrency,
       tier_name: tierName,
-      estimated_amount: estimatedAmount,
+      promo_code: appliedPromoCode,
+      discount_usd: centsToUsd(discountCents),
+      estimated_amount: inv.estimatedAmount,
       payment_mode: routing.paymentMode,
       platform_fee_pct: routing.platformFeePct,
       gateway: routing.gateway,
-      ...(walletconnectMeta ? { walletconnect: walletconnectMeta } : {}),
+      ...(inv.walletconnectMeta ? { walletconnect: inv.walletconnectMeta } : {}),
     },
     200,
     cors
@@ -2438,6 +2930,31 @@ async function handleCreatePayment(request, env, cors) {
 // ==========================================
 // NOWPAYMENTS IPN WEBHOOK (ATOMIC + INTERMEDIATE + SMART LICENSES)
 // ==========================================
+async function claimPooledLicenseKeyD1(env, productId, orderId) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const candidate = await env.DB.prepare(
+      "SELECT id, license_key, max_activations FROM license_key_pool WHERE product_id = ? AND status = 'available' ORDER BY created_at ASC LIMIT 1"
+    )
+      .bind(productId)
+      .first()
+      .catch(() => null);
+    if (!candidate) return null;
+
+    const claim = await env.DB.prepare(
+      "UPDATE license_key_pool SET status = 'assigned', assigned_order_id = ?, assigned_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'available'"
+    )
+      .bind(orderId, candidate.id)
+      .run();
+    if (claim?.meta?.changes === 1) {
+      return {
+        licenseKey: candidate.license_key,
+        maxActivations: Number(candidate.max_activations || 3),
+      };
+    }
+  }
+  return null;
+}
+
 async function settleOrderTransactionD1(env, tx, nextStatus, payCurrencyRaw = null) {
   const status = String(nextStatus || '').toLowerCase();
   const normalizedPayCurrency = payCurrencyRaw ? String(payCurrencyRaw).toLowerCase() : null;
@@ -2449,9 +2966,17 @@ async function settleOrderTransactionD1(env, tx, nextStatus, payCurrencyRaw = nu
         .first();
       const needsLicenseKey = product?.delivery_type === 'license_key' || product?.delivery_type === 'both';
 
-      const licenseKey = needsLicenseKey
-        ? `KEY-${crypto.randomUUID().slice(0, 4).toUpperCase()}-${crypto.randomUUID().slice(0, 4).toUpperCase()}-${crypto.randomUUID().slice(0, 4).toUpperCase()}`
-        : null;
+      let licenseKey = null;
+      let maxActivations = 3;
+      if (needsLicenseKey) {
+        const pooled = await claimPooledLicenseKeyD1(env, tx.product_id, tx.order_id);
+        if (pooled) {
+          licenseKey = pooled.licenseKey;
+          maxActivations = pooled.maxActivations;
+        } else {
+          licenseKey = `KEY-${crypto.randomUUID().slice(0, 4).toUpperCase()}-${crypto.randomUUID().slice(0, 4).toUpperCase()}-${crypto.randomUUID().slice(0, 4).toUpperCase()}`;
+        }
+      }
 
       // Atomic conditional update to prevent double-credit race condition
       const updateRes = await env.DB.prepare(
@@ -2471,9 +2996,16 @@ async function settleOrderTransactionD1(env, tx, nextStatus, payCurrencyRaw = nu
           await env.DB.prepare(
             `INSERT OR IGNORE INTO license_keys (
               id, license_key, product_id, order_id, buyer_email, status, activations_count, max_activations
-            ) VALUES (?, ?, ?, ?, ?, 'active', 0, 3)`
+            ) VALUES (?, ?, ?, ?, ?, 'active', 0, ?)`
           )
-            .bind(`lic_${crypto.randomUUID().slice(0, 10)}`, licenseKey, tx.product_id, tx.order_id, tx.buyer_email)
+            .bind(
+              `lic_${crypto.randomUUID().slice(0, 10)}`,
+              licenseKey,
+              tx.product_id,
+              tx.order_id,
+              tx.buyer_email,
+              maxActivations
+            )
             .run();
         }
 
@@ -2559,7 +3091,7 @@ async function handleIPN(request, env) {
     return new Response('OK', { status: 200 });
   }
 
-  if ((status === 'finished' || status === 'confirmed') && tx.status !== 'finished') {
+  if ((status === 'finished' || status === 'confirmed' || status === 'paid' || status === 'paid_over') && tx.status !== 'finished') {
     const expectedAmount = centsToUsd(tx.total_cents);
     const paidPriceAmount = parseFloat(event.price_amount || 0);
     const actuallyPaid = parseFloat(event.actually_paid || 0);
@@ -2589,7 +3121,7 @@ async function sendOrderNotifications(env, tx, licenseKey, product) {
   const buyerEmailHtml = `
     <div style="font-family: system-ui, sans-serif; max-width: 540px; margin: 0 auto; padding: 24px; background: #0f172a; color: #e2e8f0; border-radius: 12px;">
       <h2 style="color: #22d3ee; margin-top: 0;">Order Confirmed: ${escapeHtml(productTitle)}</h2>
-      <p>Thank you for your crypto purchase on NexusByte (Order <code>${escapeHtml(tx.order_id)}</code>).</p>
+      <p>Thank you for your crypto purchase on ZenxusBay (Order <code>${escapeHtml(tx.order_id)}</code>).</p>
       ${licenseKey && product?.delivery_type !== 'file' ? `<p style="background: #1e293b; padding: 12px; border-radius: 8px; font-family: monospace; color: #fbbf24;">License Key: <strong>${escapeHtml(licenseKey)}</strong></p>` : ''}
       <p style="margin: 24px 0;">
         <a href="${vaultUrl}" style="display: inline-block; background: #10b981; color: #020617; font-weight: 700; padding: 12px 24px; border-radius: 8px; text-decoration: none;">Download Your Digital Asset</a>
@@ -2601,20 +3133,24 @@ async function sendOrderNotifications(env, tx, licenseKey, product) {
   if (env.RESEND_API_KEY) {
     await sendResendEmail(env, {
       to: tx.buyer_email,
-      subject: `Your NexusByte Purchase: ${productTitle}`,
+      subject: `Your ZenxusBay Purchase: ${productTitle}`,
       html: buyerEmailHtml,
     });
   } else {
-    console.log(`[NexusByte Buyer Email] ${tx.buyer_email} -> ${vaultUrl} (${licenseKey || 'no-key'})`);
+    console.log(`[ZenxusBay Buyer Email] ${tx.buyer_email} -> ${vaultUrl} (${licenseKey || 'no-key'})`);
   }
 
   if (sellerUser?.email) {
     const shareUsd = centsToUsd(tx.seller_share_cents).toFixed(2);
+    const isDirect = tx.payment_mode === 'merchant_direct' || Number(tx.platform_fee_pct) === 0;
+    const earningsLabel = isDirect
+      ? 'Direct Merchant Payout Received (100% — 0% platform fee)'
+      : 'Net Earnings Credited (95%)';
     const sellerHtml = `
       <div style="font-family: system-ui, sans-serif; max-width: 540px; margin: 0 auto; padding: 24px; background: #0f172a; color: #e2e8f0; border-radius: 12px;">
         <h2 style="color: #34d399; margin-top: 0;">New Sale Completed!</h2>
         <p>Your product <strong>${escapeHtml(productTitle)}</strong> was purchased (Order <code>${escapeHtml(tx.order_id)}</code>).</p>
-        <p style="font-size: 16px;">Net Earnings Credited (95%): <strong style="color: #22d3ee;">$${shareUsd} USD</strong></p>
+        <p style="font-size: 16px;">${earningsLabel}: <strong style="color: #22d3ee;">$${shareUsd} USD</strong></p>
         <p style="margin: 24px 0;">
           <a href="${siteBase}/vendor" style="display: inline-block; background: #06b6d4; color: #020617; font-weight: 700; padding: 12px 24px; border-radius: 8px; text-decoration: none;">Open Vendor Studio</a>
         </p>
@@ -2623,11 +3159,11 @@ async function sendOrderNotifications(env, tx, licenseKey, product) {
     if (env.RESEND_API_KEY) {
       await sendResendEmail(env, {
         to: sellerUser.email,
-        subject: `New NexusByte Sale: +$${shareUsd} USD (${productTitle})`,
+        subject: `New ZenxusBay Sale: +$${shareUsd} USD (${productTitle})`,
         html: sellerHtml,
       });
     } else {
-      console.log(`[NexusByte Seller Email] ${sellerUser.email} -> +$${shareUsd} USD`);
+      console.log(`[ZenxusBay Seller Email] ${sellerUser.email} -> +$${shareUsd} USD`);
     }
   }
 }
@@ -2659,13 +3195,30 @@ async function handleOrderStatus(request, env, cors) {
     return jsonResponse({ error: 'Forbidden: valid access token or buyer authentication required' }, 403, cors);
   }
 
-  if (tx.status === 'finished') {
-    const product = await env.DB.prepare(
-      'SELECT title, file_name, b2_file_key, digital_content, delivery_type FROM products WHERE id = ?'
-    )
-      .bind(tx.product_id)
-      .first();
+  const product = await env.DB.prepare(
+    'SELECT title, file_name, b2_file_key, digital_content, delivery_type, version FROM products WHERE id = ?'
+  )
+    .bind(tx.product_id)
+    .first();
 
+  const receiptBase = {
+    status: tx.status,
+    order_id: tx.order_id,
+    pay_currency: tx.pay_currency,
+    product_id: tx.product_id,
+    product_title: product?.title || 'Digital Asset',
+    product_version: product?.version || 'v1.0.0',
+    total_usd: centsToUsd(tx.total_cents),
+    tier_name: tx.tier_name || null,
+    promo_code: tx.promo_code || null,
+    discount_usd: tx.discount_cents ? centsToUsd(tx.discount_cents) : 0,
+    payment_mode: tx.payment_mode || 'platform_escrow',
+    buyer_email_masked: maskEmail(tx.buyer_email),
+    created_at: tx.created_at,
+    paid_at: tx.paid_at || null,
+  };
+
+  if (tx.status === 'finished') {
     let downloadUrl = null;
     if (product?.b2_file_key && product?.delivery_type !== 'license_key') {
       downloadUrl = await createB2PresignedUrl({
@@ -2677,27 +3230,236 @@ async function handleOrderStatus(request, env, cors) {
       });
     }
 
+    const { results: versionRows } = await env.DB.prepare(
+      'SELECT id, version, file_name, file_size, changelog_note, created_at FROM product_versions WHERE product_id = ? ORDER BY created_at DESC LIMIT 20'
+    )
+      .bind(tx.product_id)
+      .all()
+      .catch(() => ({ results: [] }));
+
     return jsonResponse(
       {
-        status: 'finished',
-        order_id: tx.order_id,
-        pay_currency: tx.pay_currency,
-        product_id: tx.product_id,
-        product_title: product?.title || 'Digital Asset',
+        ...receiptBase,
         file_name: product?.file_name || 'archive.zip',
         delivery_type: product?.delivery_type || 'both',
         license_key: tx.license_key || null,
         download_url: downloadUrl,
         digital_content: product?.digital_content || null,
+        versions: (versionRows || []).map((v) => ({
+          id: v.id,
+          version: v.version,
+          fileName: v.file_name,
+          fileSize: v.file_size,
+          changelogNote: v.changelog_note || undefined,
+          createdAt: v.created_at,
+          downloadUrl: `/api/orders/${encodeURIComponent(tx.order_id)}/versions/${encodeURIComponent(v.id)}/download?token=${encodeURIComponent(tx.access_token)}`,
+        })),
       },
       200,
       cors
     );
   }
 
+  return jsonResponse(receiptBase, 200, cors);
+}
+
+async function authorizeBuyerOrderAccess(orderId, bodyToken, request, env, cors) {
+  const tx = await env.DB.prepare('SELECT * FROM transactions WHERE order_id = ?')
+    .bind(orderId)
+    .first();
+  if (!tx) {
+    return { error: jsonResponse({ error: 'Order not found' }, 404, cors) };
+  }
+  const hasValidToken = Boolean(bodyToken && bodyToken === tx.access_token);
+  let hasBuyerAuth = false;
+  if (!hasValidToken) {
+    const auth = await requireAuth(request, env);
+    hasBuyerAuth = Boolean(
+      auth && auth.user.email && auth.user.email.toLowerCase() === tx.buyer_email.toLowerCase()
+    );
+  }
+  if (!hasValidToken && !hasBuyerAuth) {
+    return {
+      error: jsonResponse(
+        { error: 'Forbidden: valid access token or buyer authentication required' },
+        403,
+        cors
+      ),
+    };
+  }
+  return { tx };
+}
+
+async function handleDownloadOrderVersion(orderId, versionId, request, env, cors) {
+  const url = new URL(request.url);
+  const tokenParam = url.searchParams.get('token') || '';
+  const { tx, error } = await authorizeBuyerOrderAccess(orderId, tokenParam.trim(), request, env, cors);
+  if (error) return error;
+
+  if (tx.status !== 'finished') {
+    return jsonResponse({ error: 'Order is not paid yet' }, 403, cors);
+  }
+
+  const ver = await env.DB.prepare(
+    'SELECT * FROM product_versions WHERE id = ? AND product_id = ? LIMIT 1'
+  )
+    .bind(versionId, tx.product_id)
+    .first()
+    .catch(() => null);
+
+  if (!ver) {
+    return jsonResponse({ error: 'Product version not found' }, 404, cors);
+  }
+
+  const downloadUrl = ver.b2_file_key
+    ? await createB2PresignedUrl({
+        method: 'GET',
+        key: ver.b2_file_key,
+        expiresIn: 900,
+        downloadFileName: ver.file_name || 'archive.zip',
+        env,
+      })
+    : null;
+
+  if (url.searchParams.get('format') === 'json' || String(request.headers.get('Accept') || '').includes('application/json')) {
+    return jsonResponse(
+      {
+        version: ver.version,
+        fileName: ver.file_name,
+        fileSize: ver.file_size,
+        downloadUrl,
+      },
+      200,
+      cors
+    );
+  }
+
+  if (!downloadUrl) {
+    return jsonResponse({ error: 'Version file is not available in cloud storage' }, 404, cors);
+  }
+  return Response.redirect(downloadUrl, 302);
+}
+
+async function handleRecreateOrderInvoice(orderId, request, env, cors) {
+  const body = await request.json().catch(() => ({}));
+  const { tx, error } = await authorizeBuyerOrderAccess(
+    orderId,
+    typeof body.token === 'string' ? body.token.trim() : '',
+    request,
+    env,
+    cors
+  );
+  if (error) return error;
+
+  if (!['expired', 'partially_paid', 'failed', 'waiting'].includes(tx.status)) {
+    return jsonResponse(
+      { error: `Cannot recreate invoice for order in status "${tx.status}"` },
+      409,
+      cors
+    );
+  }
+
+  const product = await env.DB.prepare('SELECT id, title FROM products WHERE id = ?')
+    .bind(tx.product_id)
+    .first();
+  const rawSeller = await env.DB.prepare(`SELECT ${SELLER_SELECT_COLS} FROM sellers WHERE id = ?`)
+    .bind(tx.seller_id)
+    .first();
+  const seller = rawSeller ? await enforceSellerPlanLifecycleD1(env, rawSeller) : null;
+  const storeRow = tx.store_id
+    ? await env.DB.prepare('SELECT * FROM stores WHERE id = ?').bind(tx.store_id).first()
+    : null;
+
+  let decryptedStoreKey = null;
+  if (storeRow?.gateway_api_key_enc && env.GATEWAY_ENCRYPTION_KEY) {
+    try {
+      decryptedStoreKey = await decryptGatewayApiKey(
+        storeRow.gateway_api_key_enc,
+        env.GATEWAY_ENCRYPTION_KEY
+      );
+    } catch {
+      decryptedStoreKey = null;
+    }
+  }
+
+  const routing = resolvePaymentRouting(seller, storeRow, decryptedStoreKey, Date.now(), env);
+  const rawPayCurrency = String(body.pay_currency || tx.pay_currency || '').trim().toLowerCase();
+  const payCurrency = ALLOWED_PAY_CURRENCIES.has(rawPayCurrency) ? rawPayCurrency : tx.pay_currency;
+  const totalAmount = centsToUsd(tx.total_cents);
+  const siteBase = getSiteBase(request, env);
+
+  const inv = await createGatewayCheckoutInvoice({
+    env,
+    request,
+    cors,
+    routing,
+    storeRow,
+    decryptedStoreKey,
+    seller,
+    orderId: tx.order_id,
+    accessToken: tx.access_token,
+    totalAmount,
+    description: `Purchase: ${product?.title || 'Digital Asset'}${tx.tier_name ? ` (${tx.tier_name})` : ''}`,
+    payCurrency,
+    siteBase,
+  });
+  if (inv.error) return inv.error;
+
+  await env.DB.prepare(
+    "UPDATE transactions SET id = ?, status = 'waiting', pay_currency = COALESCE(?, pay_currency) WHERE order_id = ?"
+  )
+    .bind(inv.invoiceId, payCurrency, tx.order_id)
+    .run();
+
   return jsonResponse(
-    { status: tx.status, order_id: tx.order_id, pay_currency: tx.pay_currency },
+    {
+      success: true,
+      order_id: tx.order_id,
+      invoice_id: inv.invoiceId,
+      invoice_url: inv.invoiceUrl,
+      status: 'waiting',
+      amount: totalAmount,
+      pay_currency: payCurrency,
+    },
     200,
+    cors
+  );
+}
+
+async function handleCreateOrderDispute(orderId, request, env, cors) {
+  const body = await request.json().catch(() => ({}));
+  const { tx, error } = await authorizeBuyerOrderAccess(
+    orderId,
+    typeof body.token === 'string' ? body.token.trim() : '',
+    request,
+    env,
+    cors
+  );
+  if (error) return error;
+
+  const reason = String(body.reason || '').trim();
+  const details = String(body.details || '').trim();
+  if (reason.length < 3) {
+    return jsonResponse({ error: 'Dispute reason is required (min 3 characters)' }, 400, cors);
+  }
+
+  const reportId = `rep_${crypto.randomUUID().slice(0, 10)}`;
+  await env.DB.prepare(
+    "INSERT INTO reports (id, product_id, order_id, reporter_email, reason, details, status) VALUES (?, ?, ?, ?, ?, ?, 'open')"
+  )
+    .bind(
+      reportId,
+      tx.product_id,
+      tx.order_id,
+      tx.buyer_email,
+      reason.slice(0, 120),
+      details.slice(0, 1000)
+    )
+    .run();
+
+  return jsonResponse(
+    { success: true, id: reportId, orderId: tx.order_id, status: 'open' },
+    201,
     cors
   );
 }
@@ -2723,20 +3485,53 @@ async function handleMyOrders(request, env, cors) {
   const { results } = await env.DB.prepare(
     `SELECT t.*, p.title AS product_title, p.category AS product_category, p.version AS product_version,
             p.file_name, p.b2_file_key, p.delivery_type,
-            r.id AS review_id, r.rating AS review_rating
+            r.id AS review_id, r.rating AS review_rating,
+            rep.status AS dispute_status, rep.reason AS dispute_reason, rep.resolution_notes AS dispute_resolution_notes
      FROM transactions t
      LEFT JOIN products p ON t.product_id = p.id
      LEFT JOIN reviews r ON r.order_id = t.order_id
-     WHERE t.buyer_email = ? AND t.status = 'finished'
+     LEFT JOIN reports rep ON rep.order_id = t.order_id
+     WHERE t.buyer_email = ? AND t.status IN ('finished', 'partially_paid', 'expired', 'failed')
      ORDER BY t.created_at DESC`
   )
     .bind(auth.user.email.toLowerCase())
     .all();
 
+  const finishedProductIds = [...new Set(
+    (results || []).filter((r) => r.status === 'finished' && r.product_id).map((r) => r.product_id)
+  )];
+  const versionsByProduct = new Map();
+  if (finishedProductIds.length > 0) {
+    const placeholders = finishedProductIds.map(() => '?').join(',');
+    const { results: verRows } = await env.DB.prepare(
+      `SELECT id, product_id, version, file_name, file_size, changelog_note, created_at
+       FROM product_versions WHERE product_id IN (${placeholders}) ORDER BY created_at DESC`
+    )
+      .bind(...finishedProductIds)
+      .all()
+      .catch(() => ({ results: [] }));
+    for (const v of verRows || []) {
+      const list = versionsByProduct.get(v.product_id) || [];
+      list.push(v);
+      versionsByProduct.set(v.product_id, list);
+    }
+  }
+
+  const statusMap = {
+    finished: 'paid',
+    partially_paid: 'partially_paid',
+    expired: 'expired',
+    failed: 'failed',
+    waiting: 'pending',
+    confirming: 'confirming',
+    sending: 'sending',
+  };
+
   const orders = await Promise.all(
     (results || []).map(async (row) => {
+      const mappedStatus = statusMap[row.status] || 'pending';
       let downloadUrl = null;
-      if (row.b2_file_key && row.delivery_type !== 'license_key') {
+      if (row.status === 'finished' && row.b2_file_key && row.delivery_type !== 'license_key') {
         downloadUrl = await createB2PresignedUrl({
           method: 'GET',
           key: row.b2_file_key,
@@ -2745,6 +3540,7 @@ async function handleMyOrders(request, env, cors) {
           env,
         });
       }
+      const rawVersions = row.status === 'finished' ? versionsByProduct.get(row.product_id) || [] : [];
       return {
         id: row.order_id,
         buyerEmail: row.buyer_email,
@@ -2755,22 +3551,50 @@ async function handleMyOrders(request, env, cors) {
         productVersion: row.product_version || 'v1.0.0',
         deliveryType: row.delivery_type || 'both',
         priceUSD: centsToUsd(row.total_cents),
-        status: 'paid',
+        tierName: row.tier_name || undefined,
+        promoCode: row.promo_code || undefined,
+        discountUSD: row.discount_cents ? centsToUsd(row.discount_cents) : undefined,
+        status: mappedStatus,
+        accessToken: row.access_token,
         hasReviewed: Boolean(row.review_id),
         reviewRating: row.review_rating ? Number(row.review_rating) : undefined,
+        dispute: row.dispute_status
+          ? {
+              status: row.dispute_status,
+              reason: row.dispute_reason,
+              resolutionNotes: row.dispute_resolution_notes || undefined,
+            }
+          : undefined,
+        versions:
+          rawVersions.length > 0
+            ? rawVersions.map((v) => ({
+                id: v.id,
+                version: v.version,
+                fileName: v.file_name,
+                fileSize: v.file_size,
+                changelogNote: v.changelog_note || undefined,
+                createdAt: v.created_at,
+                downloadUrl: `/api/orders/${encodeURIComponent(row.order_id)}/versions/${encodeURIComponent(v.id)}/download?token=${encodeURIComponent(row.access_token)}`,
+              }))
+            : undefined,
         paymentMeta: {
           trackId: row.id,
           cryptoCurrency: (row.pay_currency || 'CRYPTO').toUpperCase(),
+          paymentMode: row.payment_mode || 'platform_escrow',
+          platformFeePct: row.platform_fee_pct !== undefined ? Number(row.platform_fee_pct) : 5,
         },
-        secureDelivery: {
-          downloadUrl,
-          downloadToken: row.order_id,
-          downloadExpiresAt: Date.now() + 900 * 1000,
-          downloadCount: 0,
-          maxDownloads: 99,
-          licenseKey: row.license_key || undefined,
-          fileName: row.file_name || 'package.zip',
-        },
+        secureDelivery:
+          row.status === 'finished'
+            ? {
+                downloadUrl,
+                downloadToken: row.order_id,
+                downloadExpiresAt: Date.now() + 900 * 1000,
+                downloadCount: 0,
+                maxDownloads: 99,
+                licenseKey: row.license_key || undefined,
+                fileName: row.file_name || 'package.zip',
+              }
+            : undefined,
         createdAt: row.created_at,
         paidAt: row.paid_at,
       };
@@ -3042,7 +3866,8 @@ async function handleVendorProducts(request, env, cors) {
             st.slug AS store_slug,
             (SELECT COUNT(*) FROM transactions t WHERE t.product_id = p.id AND t.status = 'finished') AS sales_count,
             (SELECT COUNT(*) FROM reviews r WHERE r.product_id = p.id) AS reviews_count,
-            (SELECT COALESCE(AVG(r.rating), 0) FROM reviews r WHERE r.product_id = p.id) AS avg_rating
+            (SELECT COALESCE(AVG(r.rating), 0) FROM reviews r WHERE r.product_id = p.id) AS avg_rating,
+            (SELECT COUNT(*) FROM license_key_pool kp WHERE kp.product_id = p.id AND kp.status = 'available') AS license_keys_available
      FROM products p
      LEFT JOIN sellers s ON p.seller_id = s.id
      LEFT JOIN stores st ON (st.id = p.store_id OR (p.store_id IS NULL AND st.owner_id = p.seller_id))
@@ -3057,6 +3882,375 @@ async function handleVendorProducts(request, env, cors) {
   const mapped = (results || []).map((p) => mapProductRow(p, changelogMap.get(p.id) || [], true));
 
   return jsonResponse({ products: mapped }, 200, cors);
+}
+
+async function handleVendorGetProductKeys(productId, request, env, cors) {
+  const { auth, error } = await requireSeller(request, env, cors);
+  if (error) return error;
+
+  const prod = await env.DB.prepare('SELECT id, title FROM products WHERE id = ? AND seller_id = ?')
+    .bind(productId, auth.seller.id)
+    .first();
+  if (!prod) return jsonResponse({ error: 'Product not found' }, 404, cors);
+
+  const poolRes = await env.DB.prepare(
+    'SELECT id, license_key, status, assigned_order_id, max_activations, created_at, assigned_at FROM license_key_pool WHERE product_id = ? ORDER BY created_at DESC LIMIT 200'
+  )
+    .bind(productId)
+    .all();
+
+  const issuedRes = await env.DB.prepare(
+    'SELECT id, license_key, order_id, buyer_email, status, activations_count, max_activations, created_at FROM license_keys WHERE product_id = ? ORDER BY created_at DESC LIMIT 200'
+  )
+    .bind(productId)
+    .all();
+
+  return jsonResponse(
+    {
+      productId: prod.id,
+      productTitle: prod.title,
+      pool: (poolRes.results || []).map((k) => ({
+        id: k.id,
+        licenseKey: k.license_key,
+        status: k.status,
+        assignedOrderId: k.assigned_order_id || null,
+        maxActivations: Number(k.max_activations || 3),
+        createdAt: k.created_at,
+        assignedAt: k.assigned_at || null,
+      })),
+      issued: (issuedRes.results || []).map((k) => ({
+        id: k.id,
+        licenseKey: k.license_key,
+        orderId: k.order_id,
+        buyerEmailMasked: maskEmail(k.buyer_email),
+        status: k.status,
+        activationsCount: Number(k.activations_count || 0),
+        maxActivations: Number(k.max_activations || 3),
+        createdAt: k.created_at,
+      })),
+    },
+    200,
+    cors
+  );
+}
+
+async function handleVendorImportKeys(productId, request, env, cors) {
+  const { auth, error } = await requireSeller(request, env, cors);
+  if (error) return error;
+
+  const prod = await env.DB.prepare("SELECT id FROM products WHERE id = ? AND seller_id = ? AND status != 'archived'")
+    .bind(productId, auth.seller.id)
+    .first();
+  if (!prod) return jsonResponse({ error: 'Product not found' }, 404, cors);
+
+  const body = await request.json().catch(() => ({}));
+  const maxActivationsRaw = Number(body.maxActivations || 3);
+  const maxActivations = Number.isInteger(maxActivationsRaw) && maxActivationsRaw > 0 && maxActivationsRaw <= 100 ? maxActivationsRaw : 3;
+
+  const rawList = Array.isArray(body.keys)
+    ? body.keys
+    : String(body.keys || '').split(/[\r\n,]+/);
+
+  const uniqueKeys = [...new Set(rawList.map((k) => String(k || '').trim()).filter((k) => k.length >= 4 && k.length <= 128))];
+  if (uniqueKeys.length === 0) {
+    return jsonResponse({ error: 'Provide at least one valid license key (4-128 chars)' }, 400, cors);
+  }
+  if (uniqueKeys.length > 500) {
+    return jsonResponse({ error: 'Import at most 500 keys per request' }, 400, cors);
+  }
+
+  let importedCount = 0;
+  const stmts = uniqueKeys.map((keyStr) =>
+    env.DB.prepare(
+      "INSERT OR IGNORE INTO license_key_pool (id, product_id, license_key, status, max_activations) VALUES (?, ?, ?, 'available', ?)"
+    ).bind(`kp_${crypto.randomUUID().slice(0, 12)}`, productId, keyStr, maxActivations)
+  );
+  const results = await env.DB.batch(stmts);
+  for (const r of results || []) {
+    if (r?.meta?.changes === 1) importedCount += 1;
+  }
+
+  const countRow = await env.DB.prepare(
+    "SELECT COUNT(*) AS cnt FROM license_key_pool WHERE product_id = ? AND status = 'available'"
+  )
+    .bind(productId)
+    .first();
+
+  return jsonResponse(
+    {
+      success: true,
+      importedCount,
+      skippedDuplicates: uniqueKeys.length - importedCount,
+      totalAvailable: Number(countRow?.cnt || 0),
+    },
+    201,
+    cors
+  );
+}
+
+async function handleVendorRevokeKey(keyId, request, env, cors) {
+  const { auth, error } = await requireSeller(request, env, cors);
+  if (error) return error;
+
+  const poolRow = await env.DB.prepare(
+    `SELECT kp.id, kp.license_key FROM license_key_pool kp
+     JOIN products p ON kp.product_id = p.id
+     WHERE kp.id = ? AND p.seller_id = ?`
+  )
+    .bind(keyId, auth.seller.id)
+    .first();
+
+  const issuedRow = !poolRow
+    ? await env.DB.prepare(
+        `SELECT lk.id, lk.license_key FROM license_keys lk
+         JOIN products p ON lk.product_id = p.id
+         WHERE lk.id = ? AND p.seller_id = ?`
+      )
+        .bind(keyId, auth.seller.id)
+        .first()
+    : null;
+
+  const match = poolRow || issuedRow;
+  if (!match) {
+    return jsonResponse({ error: 'License key not found' }, 404, cors);
+  }
+
+  await env.DB.batch([
+    env.DB.prepare("UPDATE license_key_pool SET status = 'revoked' WHERE license_key = ?").bind(match.license_key),
+    env.DB.prepare("UPDATE license_keys SET status = 'revoked' WHERE license_key = ?").bind(match.license_key),
+  ]);
+
+  return jsonResponse({ success: true, id: keyId, licenseKey: match.license_key, status: 'revoked' }, 200, cors);
+}
+
+async function handleVendorResetKeyActivations(keyId, request, env, cors) {
+  const { auth, error } = await requireSeller(request, env, cors);
+  if (error) return error;
+
+  const issuedRow = await env.DB.prepare(
+    `SELECT lk.id, lk.license_key FROM license_keys lk
+     JOIN products p ON lk.product_id = p.id
+     WHERE lk.id = ? AND p.seller_id = ?`
+  )
+    .bind(keyId, auth.seller.id)
+    .first();
+
+  if (!issuedRow) {
+    return jsonResponse({ error: 'Issued license key not found' }, 404, cors);
+  }
+
+  await env.DB.prepare('UPDATE license_keys SET activations_count = 0 WHERE id = ?')
+    .bind(issuedRow.id)
+    .run();
+
+  return jsonResponse(
+    { success: true, id: issuedRow.id, licenseKey: issuedRow.license_key, activationsCount: 0 },
+    200,
+    cors
+  );
+}
+
+function formatCsvCell(val) {
+  const raw = val === null || val === undefined ? '' : String(val);
+  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  if (/[",\n\r]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
+async function handleVendorPromosList(request, env, cors) {
+  const { auth, error } = await requireSeller(request, env, cors);
+  if (error) return error;
+
+  const { results } = await env.DB.prepare(
+    `SELECT pr.*, p.title AS product_title
+     FROM promo_codes pr
+     LEFT JOIN products p ON pr.product_id = p.id
+     WHERE pr.seller_id = ?
+     ORDER BY pr.created_at DESC`
+  )
+    .bind(auth.seller.id)
+    .all();
+
+  return jsonResponse(
+    {
+      promos: (results || []).map((pr) => ({
+        id: pr.id,
+        sellerId: pr.seller_id,
+        code: pr.code,
+        discountPct: Number(pr.discount_pct),
+        productId: pr.product_id || null,
+        productTitle: pr.product_title || null,
+        maxUses: pr.max_uses !== null && pr.max_uses !== undefined ? Number(pr.max_uses) : null,
+        usesCount: Number(pr.uses_count || 0),
+        expiresAt: pr.expires_at || null,
+        isActive: Boolean(pr.is_active),
+        createdAt: pr.created_at,
+      })),
+    },
+    200,
+    cors
+  );
+}
+
+async function handleVendorCreatePromo(request, env, cors) {
+  const { auth, error } = await requireSeller(request, env, cors);
+  if (error) return error;
+
+  const body = await request.json().catch(() => ({}));
+  const code = String(body.code || '').trim().toUpperCase();
+  const discountPct = Number(body.discountPct);
+  const productId = body.productId ? String(body.productId).trim() : null;
+  const maxUses =
+    body.maxUses !== undefined && body.maxUses !== null && body.maxUses !== ''
+      ? Number(body.maxUses)
+      : null;
+  const expiresAt = body.expiresAt ? String(body.expiresAt).trim() : null;
+
+  if (!/^[A-Z0-9_-]{3,24}$/.test(code)) {
+    return jsonResponse({ error: 'Promo code must be 3-24 uppercase letters, numbers, _ or -' }, 400, cors);
+  }
+  if (!Number.isInteger(discountPct) || discountPct < 1 || discountPct > 90) {
+    return jsonResponse({ error: 'discountPct must be an integer between 1 and 90' }, 400, cors);
+  }
+  if (maxUses !== null && (!Number.isInteger(maxUses) || maxUses < 1)) {
+    return jsonResponse({ error: 'maxUses must be a positive integer' }, 400, cors);
+  }
+  if (expiresAt && !Number.isFinite(Date.parse(expiresAt))) {
+    return jsonResponse({ error: 'Invalid expiresAt timestamp' }, 400, cors);
+  }
+
+  let productTitle = null;
+  if (productId) {
+    const prod = await env.DB.prepare('SELECT id, title FROM products WHERE id = ? AND seller_id = ?')
+      .bind(productId, auth.seller.id)
+      .first();
+    if (!prod) {
+      return jsonResponse({ error: 'Selected product not found in your catalog' }, 404, cors);
+    }
+    productTitle = prod.title;
+  }
+
+  const clash = await env.DB.prepare(
+    'SELECT id FROM promo_codes WHERE seller_id = ? AND UPPER(code) = ? LIMIT 1'
+  )
+    .bind(auth.seller.id, code)
+    .first();
+  if (clash) {
+    return jsonResponse({ error: `Promo code "${code}" already exists` }, 409, cors);
+  }
+
+  const id = `prm_${crypto.randomUUID().slice(0, 12)}`;
+  const now = new Date().toISOString();
+  await env.DB.prepare(
+    `INSERT INTO promo_codes (id, seller_id, code, discount_pct, product_id, max_uses, uses_count, expires_at, is_active, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, 0, ?, 1, ?)`
+  )
+    .bind(id, auth.seller.id, code, discountPct, productId, maxUses, expiresAt, now)
+    .run();
+
+  return jsonResponse(
+    {
+      success: true,
+      promo: {
+        id,
+        sellerId: auth.seller.id,
+        code,
+        discountPct,
+        productId,
+        productTitle,
+        maxUses,
+        usesCount: 0,
+        expiresAt,
+        isActive: true,
+        createdAt: now,
+      },
+    },
+    201,
+    cors
+  );
+}
+
+async function handleVendorDeletePromo(promoId, request, env, cors) {
+  const { auth, error } = await requireSeller(request, env, cors);
+  if (error) return error;
+
+  const res = await env.DB.prepare('DELETE FROM promo_codes WHERE id = ? AND seller_id = ?')
+    .bind(promoId, auth.seller.id)
+    .run();
+  if (!res?.meta || res.meta.changes === 0) {
+    return jsonResponse({ error: 'Promo code not found' }, 404, cors);
+  }
+  return jsonResponse({ success: true, id: promoId }, 200, cors);
+}
+
+async function handleVendorExportOrdersCsv(request, env, cors) {
+  const { auth, error } = await requireSeller(request, env, cors);
+  if (error) return error;
+
+  const { results } = await env.DB.prepare(
+    `SELECT t.order_id, t.created_at, t.paid_at, t.product_id, p.title AS product_title,
+            t.tier_name, t.promo_code, t.discount_cents, t.total_cents, t.seller_share_cents,
+            t.payment_mode, t.status, t.pay_currency, t.buyer_email
+     FROM transactions t
+     LEFT JOIN products p ON t.product_id = p.id
+     WHERE t.seller_id = ?
+     ORDER BY t.created_at DESC
+     LIMIT 5000`
+  )
+    .bind(auth.seller.id)
+    .all();
+
+  const header = [
+    'order_id',
+    'created_at',
+    'paid_at',
+    'product_id',
+    'product_title',
+    'tier_name',
+    'promo_code',
+    'discount_usd',
+    'total_usd',
+    'seller_share_usd',
+    'payment_mode',
+    'status',
+    'pay_currency',
+    'buyer_email_masked',
+  ];
+
+  const rows = [header.join(',')];
+  for (const r of results || []) {
+    rows.push(
+      [
+        formatCsvCell(r.order_id),
+        formatCsvCell(r.created_at || ''),
+        formatCsvCell(r.paid_at || ''),
+        formatCsvCell(r.product_id),
+        formatCsvCell(r.product_title || 'Digital Asset'),
+        formatCsvCell(r.tier_name || ''),
+        formatCsvCell(r.promo_code || ''),
+        formatCsvCell(centsToUsd(r.discount_cents || 0).toFixed(2)),
+        formatCsvCell(centsToUsd(r.total_cents || 0).toFixed(2)),
+        formatCsvCell(centsToUsd(r.seller_share_cents || 0).toFixed(2)),
+        formatCsvCell(r.payment_mode || 'platform_escrow'),
+        formatCsvCell(r.status || ''),
+        formatCsvCell(r.pay_currency ? String(r.pay_currency).toUpperCase() : ''),
+        formatCsvCell(maskEmail(r.buyer_email)),
+      ].join(',')
+    );
+  }
+
+  return new Response(rows.join('\r\n'), {
+    status: 200,
+    headers: {
+      ...cors,
+      ...getSecurityHeaders(false),
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="zenxusbay-orders.csv"',
+      'Cache-Control': 'no-store',
+    },
+  });
 }
 
 async function handleVendorStats(request, env, cors) {
@@ -3363,8 +4557,114 @@ async function handleRetryWithdrawVerify(withdrawalId, request, env, cors) {
 }
 
 // ==========================================
-// ADMIN MODERATION & TRUST CONSOLE
+// ADMIN MODERATION, AUDIT & MONITORING CONSOLE
 // ==========================================
+async function recordAdminAuditLog(env, adminUser, action, targetType, targetId, details = null) {
+  try {
+    if (!env?.DB) return;
+    await env.DB.prepare(
+      'INSERT INTO admin_audit_logs (id, admin_id, action, target_type, target_id, details_json) VALUES (?, ?, ?, ?, ?, ?)'
+    )
+      .bind(
+        `aud_${crypto.randomUUID().slice(0, 12)}`,
+        String(adminUser?.id || adminUser?.sub || 'admin'),
+        String(action || 'unknown'),
+        String(targetType || 'system'),
+        String(targetId || ''),
+        details ? JSON.stringify(details) : null
+      )
+      .run();
+  } catch {
+    // Non-blocking audit persistence
+  }
+}
+
+async function recordMonitoringEvent(env, kind, severity, route, message, meta = null) {
+  try {
+    if (!env?.DB) return;
+    await env.DB.prepare(
+      'INSERT INTO monitoring_events (id, kind, severity, route, message, meta_json) VALUES (?, ?, ?, ?, ?, ?)'
+    )
+      .bind(
+        `mon_${crypto.randomUUID().slice(0, 12)}`,
+        String(kind || 'system'),
+        String(severity || 'error'),
+        route ? String(route).slice(0, 200) : null,
+        String(message || 'Unexpected error').slice(0, 1000),
+        meta ? JSON.stringify(meta) : null
+      )
+      .run();
+  } catch {
+    // Never mask primary error if monitoring insert fails
+  }
+}
+
+async function getAdminMonitoringSnapshot(env) {
+  const countsRow = await env.DB.prepare(
+    `SELECT
+       (SELECT COUNT(*) FROM monitoring_events WHERE kind = 'http_5xx' AND created_at > datetime('now', '-24 hours')) AS http_5xx_24h,
+       (SELECT COUNT(*) FROM monitoring_events WHERE kind = 'email_failure' AND created_at > datetime('now', '-24 hours')) AS email_failures_24h,
+       (SELECT COUNT(*) FROM transactions WHERE created_at > datetime('now', '-24 hours')) AS total_orders_24h,
+       (SELECT COUNT(*) FROM transactions WHERE status IN ('expired', 'partially_paid') AND created_at > datetime('now', '-24 hours')) AS problem_orders_24h,
+       (SELECT COUNT(*) FROM withdrawals WHERE status IN ('creating', 'pending_verification')) AS stuck_withdrawals`
+  )
+    .first()
+    .catch(() => null);
+
+  const recentEventsRes = await env.DB.prepare(
+    'SELECT * FROM monitoring_events ORDER BY created_at DESC LIMIT 30'
+  )
+    .all()
+    .catch(() => ({ results: [] }));
+
+  const recentAuditRes = await env.DB.prepare(
+    'SELECT * FROM admin_audit_logs ORDER BY created_at DESC LIMIT 30'
+  )
+    .all()
+    .catch(() => ({ results: [] }));
+
+  const totalOrders24h = Number(countsRow?.total_orders_24h || 0);
+  const problemOrders24h = Number(countsRow?.problem_orders_24h || 0);
+  const expiredOrPartialPct24h =
+    totalOrders24h > 0 ? Math.round((problemOrders24h / totalOrders24h) * 1000) / 10 : 0;
+
+  return {
+    summary: {
+      http5xx24h: Number(countsRow?.http_5xx_24h || 0),
+      emailFailures24h: Number(countsRow?.email_failures_24h || 0),
+      totalOrders24h,
+      problemOrders24h,
+      expiredOrPartialPct24h,
+      stuckWithdrawals: Number(countsRow?.stuck_withdrawals || 0),
+    },
+    recentEvents: (recentEventsRes.results || []).map((ev) => ({
+      id: ev.id,
+      kind: ev.kind,
+      severity: ev.severity,
+      route: ev.route,
+      message: ev.message,
+      meta: ev.meta_json ? safeParseJsonObject(ev.meta_json, null) : null,
+      createdAt: ev.created_at,
+    })),
+    auditLogs: (recentAuditRes.results || []).map((a) => ({
+      id: a.id,
+      adminId: a.admin_id,
+      action: a.action,
+      targetType: a.target_type,
+      targetId: a.target_id,
+      details: a.details_json ? safeParseJsonObject(a.details_json, null) : null,
+      createdAt: a.created_at,
+    })),
+  };
+}
+
+async function handleAdminMonitoring(request, env, cors) {
+  const { error } = await requireAdmin(request, env, cors);
+  if (error) return error;
+  const snapshot = await getAdminMonitoringSnapshot(env);
+  return jsonResponse(snapshot, 200, cors);
+}
+
 async function handleAdminOverview(request, env, cors) {
   const { error } = await requireAdmin(request, env, cors);
   if (error) return error;
@@ -3398,11 +4698,11 @@ async function handleAdminOverview(request, env, cors) {
   ).all();
 
   const disputedOrdersRes = await env.DB.prepare(
-    `SELECT t.order_id, t.product_id, t.buyer_email, t.total_cents, t.status, t.pay_currency, t.created_at, p.title AS product_title
+    `SELECT t.order_id, t.product_id, t.buyer_email, t.total_cents, t.status, t.pay_currency, t.payment_mode, t.created_at, p.title AS product_title
      FROM transactions t
      LEFT JOIN products p ON t.product_id = p.id
-     WHERE t.status IN ('partially_paid', 'failed', 'expired', 'confirming', 'sending', 'finished')
-     ORDER BY CASE t.status WHEN 'partially_paid' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END, t.created_at DESC
+     WHERE t.status IN ('partially_paid', 'failed', 'expired', 'waiting', 'confirming', 'sending', 'finished')
+     ORDER BY CASE t.status WHEN 'partially_paid' THEN 0 WHEN 'failed' THEN 1 WHEN 'expired' THEN 2 ELSE 3 END, t.created_at DESC
      LIMIT 30`
   ).all();
 
@@ -3410,7 +4710,7 @@ async function handleAdminOverview(request, env, cors) {
     `SELECT w.*, s.display_name AS seller_name
      FROM withdrawals w
      LEFT JOIN sellers s ON w.seller_id = s.id
-     WHERE w.status IN ('creating', 'pending_verification')
+     WHERE w.status IN ('creating', 'pending_verification', 'processing')
      ORDER BY w.created_at DESC`
   ).all();
 
@@ -3421,6 +4721,8 @@ async function handleAdminOverview(request, env, cors) {
      ORDER BY CASE r.status WHEN 'open' THEN 0 ELSE 1 END, r.created_at DESC
      LIMIT 50`
   ).all();
+
+  const monitoring = await getAdminMonitoringSnapshot(env);
 
   return jsonResponse(
     {
@@ -3452,6 +4754,7 @@ async function handleAdminOverview(request, env, cors) {
         totalUSD: centsToUsd(o.total_cents),
         status: o.status,
         payCurrency: o.pay_currency,
+        paymentMode: o.payment_mode || 'platform_escrow',
         createdAt: o.created_at,
       })),
       pendingWithdrawals: (pendingWithdrawalsRes.results || []).map((w) => ({
@@ -3468,12 +4771,17 @@ async function handleAdminOverview(request, env, cors) {
         id: r.id,
         productId: r.product_id,
         productTitle: r.product_title || r.product_id,
+        orderId: r.order_id || undefined,
         reporterEmailMasked: maskEmail(r.reporter_email),
         reason: r.reason,
         details: r.details,
         status: r.status,
+        resolutionNotes: r.resolution_notes || undefined,
         createdAt: r.created_at,
       })),
+      monitoring: monitoring.summary,
+      recentMonitoringEvents: monitoring.recentEvents,
+      auditLogs: monitoring.auditLogs,
     },
     200,
     cors
@@ -3481,7 +4789,7 @@ async function handleAdminOverview(request, env, cors) {
 }
 
 async function handleAdminModerateProduct(productId, request, env, cors) {
-  const { error } = await requireAdmin(request, env, cors);
+  const { auth, error } = await requireAdmin(request, env, cors);
   if (error) return error;
 
   const body = await request.json().catch(() => ({}));
@@ -3492,24 +4800,61 @@ async function handleAdminModerateProduct(productId, request, env, cors) {
     return jsonResponse({ error: 'action must be "approve" or "reject"' }, 400, cors);
   }
 
+  const existingProd = await env.DB.prepare("SELECT * FROM products WHERE id = ? AND status != 'archived'")
+    .bind(productId)
+    .first();
+  if (!existingProd) {
+    return jsonResponse({ error: 'Product not found' }, 404, cors);
+  }
+
   const nextStatus = action === 'approve' ? 'published' : 'rejected';
   const rejectionReason = action === 'reject' ? reason || 'Does not meet marketplace guidelines' : null;
+  let confirmedSize = existingProd.file_size;
+  let confirmedSizeBytes = Number(existingProd.file_size_bytes || 0);
+
+  if (
+    action === 'approve' &&
+    !isDevSandboxEnabled(env) &&
+    existingProd.delivery_type !== 'license_key' &&
+    confirmedSizeBytes <= 0
+  ) {
+    const b2Check = await verifyB2ObjectAndSize(existingProd.b2_file_key, env);
+    if (!b2Check.ok || Number(b2Check.sizeBytes || 0) <= 0) {
+      return jsonResponse(
+        {
+          error:
+            b2Check.error ||
+            'Cannot publish product without confirmed file size in cloud storage (B2).',
+          code: 'B2_SIZE_UNCONFIRMED',
+        },
+        400,
+        cors
+      );
+    }
+    confirmedSize = b2Check.formattedSize || existingProd.file_size;
+    confirmedSizeBytes = Number(b2Check.sizeBytes);
+  }
 
   const res = await env.DB.prepare(
-    "UPDATE products SET status = ?, rejection_reason = ? WHERE id = ? AND status != 'archived'"
+    "UPDATE products SET status = ?, rejection_reason = ?, file_size = ?, file_size_bytes = ? WHERE id = ? AND status != 'archived'"
   )
-    .bind(nextStatus, rejectionReason, productId)
+    .bind(nextStatus, rejectionReason, confirmedSize, confirmedSizeBytes, productId)
     .run();
 
   if (!res.meta || res.meta.changes === 0) {
     return jsonResponse({ error: 'Product not found' }, 404, cors);
   }
 
+  await recordAdminAuditLog(env, auth.user, `product.${action}`, 'product', productId, {
+    status: nextStatus,
+    rejectionReason,
+  });
+
   return jsonResponse({ success: true, id: productId, status: nextStatus, rejectionReason }, 200, cors);
 }
 
 async function handleAdminSetSellerTrust(sellerId, request, env, cors) {
-  const { error } = await requireAdmin(request, env, cors);
+  const { auth, error } = await requireAdmin(request, env, cors);
   if (error) return error;
 
   const body = await request.json().catch(() => ({}));
@@ -3523,28 +4868,168 @@ async function handleAdminSetSellerTrust(sellerId, request, env, cors) {
     return jsonResponse({ error: 'Seller not found' }, 404, cors);
   }
 
+  await recordAdminAuditLog(env, auth.user, 'seller.trust', 'seller', sellerId, {
+    isTrusted: Boolean(isTrusted),
+  });
+
   return jsonResponse({ success: true, sellerId, isTrusted: Boolean(isTrusted) }, 200, cors);
 }
 
 async function handleAdminResolveReport(reportId, request, env, cors) {
-  const { error } = await requireAdmin(request, env, cors);
+  const { auth, error } = await requireAdmin(request, env, cors);
   if (error) return error;
 
   const body = await request.json().catch(() => ({}));
   const status = String(body.status || '').trim().toLowerCase();
+  const resolutionNotes =
+    typeof body.resolutionNotes === 'string'
+      ? body.resolutionNotes.trim().slice(0, 1000)
+      : typeof body.resolution_notes === 'string'
+      ? body.resolution_notes.trim().slice(0, 1000)
+      : null;
   if (status !== 'resolved' && status !== 'dismissed') {
     return jsonResponse({ error: 'status must be "resolved" or "dismissed"' }, 400, cors);
   }
 
-  const res = await env.DB.prepare('UPDATE reports SET status = ? WHERE id = ?')
-    .bind(status, reportId)
+  const res = await env.DB.prepare('UPDATE reports SET status = ?, resolution_notes = ? WHERE id = ?')
+    .bind(status, resolutionNotes, reportId)
     .run();
 
   if (!res.meta || res.meta.changes === 0) {
     return jsonResponse({ error: 'Report not found' }, 404, cors);
   }
 
-  return jsonResponse({ success: true, id: reportId, status }, 200, cors);
+  await recordAdminAuditLog(env, auth.user, `report.${status}`, 'report', reportId, {
+    status,
+    resolutionNotes,
+  });
+
+  return jsonResponse({ success: true, id: reportId, status, resolutionNotes }, 200, cors);
+}
+
+async function handleAdminResolveOrder(orderId, request, env, cors) {
+  const { auth, error } = await requireAdmin(request, env, cors);
+  if (error) return error;
+
+  const body = await request.json().catch(() => ({}));
+  const action = String(body.action || '').trim().toLowerCase();
+  const note = typeof body.note === 'string' ? body.note.trim().slice(0, 500) : '';
+  if (!['mark_finished', 'mark_failed', 'refund'].includes(action)) {
+    return jsonResponse(
+      { error: 'action must be "mark_finished", "mark_failed", or "refund"' },
+      400,
+      cors
+    );
+  }
+
+  const tx = await env.DB.prepare('SELECT * FROM transactions WHERE order_id = ?')
+    .bind(orderId)
+    .first();
+  if (!tx) {
+    return jsonResponse({ error: 'Order not found' }, 404, cors);
+  }
+
+  let nextStatus = tx.status;
+  if (action === 'mark_finished') {
+    if (tx.status !== 'finished') {
+      await settleOrderTransactionD1(env, tx, 'finished', tx.pay_currency || 'manual');
+    }
+    nextStatus = 'finished';
+  } else {
+    nextStatus = 'failed';
+    const wasFinishedEscrow =
+      tx.status === 'finished' &&
+      tx.payment_mode !== 'merchant_direct' &&
+      Number(tx.seller_share_cents || 0) > 0;
+
+    if (wasFinishedEscrow) {
+      await env.DB.batch([
+        env.DB.prepare("UPDATE transactions SET status = 'failed' WHERE order_id = ?").bind(orderId),
+        env.DB.prepare(
+          'UPDATE sellers SET balance_cents = MAX(0, balance_cents - ?) WHERE id = ?'
+        ).bind(Number(tx.seller_share_cents), tx.seller_id),
+      ]);
+    } else {
+      await env.DB.prepare("UPDATE transactions SET status = 'failed' WHERE order_id = ?")
+        .bind(orderId)
+        .run();
+    }
+  }
+
+  await recordAdminAuditLog(env, auth.user, `order.${action}`, 'order', orderId, {
+    previousStatus: tx.status,
+    nextStatus,
+    note: note || null,
+  });
+
+  return jsonResponse({ success: true, orderId, status: nextStatus }, 200, cors);
+}
+
+async function handleAdminResolveWithdrawal(withdrawalId, request, env, cors) {
+  const { auth, error } = await requireAdmin(request, env, cors);
+  if (error) return error;
+
+  const body = await request.json().catch(() => ({}));
+  const action = String(body.action || '').trim().toLowerCase();
+  const note = typeof body.note === 'string' ? body.note.trim().slice(0, 500) : '';
+  const batchIdOverride = typeof body.batchId === 'string' ? body.batchId.trim().slice(0, 128) : '';
+  if (!['complete', 'mark_processing', 'fail_refund'].includes(action)) {
+    return jsonResponse(
+      { error: 'action must be "complete", "mark_processing", or "fail_refund"' },
+      400,
+      cors
+    );
+  }
+
+  const w = await env.DB.prepare('SELECT * FROM withdrawals WHERE id = ?')
+    .bind(withdrawalId)
+    .first();
+  if (!w) {
+    return jsonResponse({ error: 'Withdrawal not found' }, 404, cors);
+  }
+
+  let nextStatus = w.status;
+  if (action === 'complete') {
+    nextStatus = 'completed';
+    await env.DB.prepare('UPDATE withdrawals SET status = ?, batch_id = COALESCE(?, batch_id) WHERE id = ?')
+      .bind('completed', batchIdOverride || null, withdrawalId)
+      .run();
+  } else if (action === 'mark_processing') {
+    nextStatus = 'processing';
+    await env.DB.prepare('UPDATE withdrawals SET status = ?, batch_id = COALESCE(?, batch_id) WHERE id = ?')
+      .bind('processing', batchIdOverride || null, withdrawalId)
+      .run();
+  } else if (action === 'fail_refund') {
+    if (w.status === 'failed' || w.status === 'completed') {
+      return jsonResponse({ error: `Cannot refund withdrawal already in status "${w.status}"` }, 409, cors);
+    }
+    nextStatus = 'failed';
+    const [upd] = await env.DB.batch([
+      env.DB.prepare(
+        "UPDATE withdrawals SET status = 'failed' WHERE id = ? AND status IN ('creating', 'pending_verification', 'processing')"
+      ).bind(withdrawalId),
+      env.DB.prepare('UPDATE sellers SET balance_cents = balance_cents + ? WHERE id = ?').bind(
+        Number(w.amount_cents || 0),
+        w.seller_id
+      ),
+    ]);
+    if (!upd?.meta?.changes) {
+      return jsonResponse({ error: 'Withdrawal status changed concurrently' }, 409, cors);
+    }
+  }
+
+  await recordAdminAuditLog(env, auth.user, `withdrawal.${action}`, 'withdrawal', withdrawalId, {
+    previousStatus: w.status,
+    nextStatus,
+    amountCents: Number(w.amount_cents || 0),
+    note: note || null,
+  });
+
+  return jsonResponse(
+    { success: true, id: withdrawalId, status: nextStatus, batchId: batchIdOverride || w.batch_id },
+    200,
+    cors
+  );
 }
 
 // ==========================================
@@ -3620,21 +5105,38 @@ function awsEncode(str) {
 // WEBCRYPTO HELPERS (JWT, HASH, EMAIL, TOTP)
 // ==========================================
 async function sendResendEmail(env, { to, subject, html }) {
-  const from = env.EMAIL_FROM || 'NexusByte <onboarding@resend.dev>';
-  const res = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${env.RESEND_API_KEY}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ from, to: [to], subject, html }),
-    signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Resend API error (${res.status}): ${text}`);
+  const from = env.EMAIL_FROM || 'ZenxusBay <onboarding@resend.dev>';
+  try {
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.RESEND_API_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ from, to: [to], subject, html }),
+      signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      const errMsg = `Resend API error (${res.status}): ${text}`;
+      await recordMonitoringEvent(env, 'email_failure', 'error', 'resend', errMsg, {
+        status: res.status,
+        toMasked: maskEmail(to),
+        subject,
+      });
+      throw new Error(errMsg);
+    }
+    return await res.json();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!msg.startsWith('Resend API error (')) {
+      await recordMonitoringEvent(env, 'email_failure', 'error', 'resend', msg, {
+        toMasked: maskEmail(to),
+        subject,
+      });
+    }
+    throw err;
   }
-  return await res.json();
 }
 
 function escapeHtml(str) {
@@ -4311,18 +5813,6 @@ function isValidWorkerCustomDomain(domain, env) {
   return STORE_DOMAIN_RE.test(d);
 }
 
-function isValidWorkerWallet(raw) {
-  const w = String(raw || '').trim();
-  if (!w) return false;
-  if (w.toLowerCase() === '0xadmin') return true;
-  return (
-    EVM_ADDRESS_RE.test(w) ||
-    /^(EQ|UQ)[A-Za-z0-9_-]{46}$/.test(w) ||
-    /^(bc1|[13])[a-zA-HJ-NP-Z0-9]{25,62}$/.test(w) ||
-    /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(w)
-  );
-}
-
 function formatStoreRow(row, env) {
   const appDomain = getAppDomain(env);
   const parsedTheme = safeParseJsonObject(row.theme_config, {}) || {};
@@ -4335,6 +5825,7 @@ function formatStoreRow(row, env) {
     name: row.name,
     slug: row.slug,
     customDomain: row.custom_domain || null,
+    cfHostnameId: row.cf_hostname_id || null,
     dnsVerified: Boolean(row.dns_verified),
     sslStatus: row.ssl_status || 'none',
     isPublicInFeed: row.is_public_in_feed !== 0,
@@ -4376,30 +5867,7 @@ function resolveStoreLookupFromHost(hostnameRaw, env) {
 }
 
 function sanitizeStorefrontHtmlWorker(html) {
-  if (!html || typeof html !== 'string') return '';
-  let clean = html;
-  clean = clean.replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (_m, attrs, body) => {
-    if (/type\s*=\s*["']application\/ld\+json["']/i.test(attrs)) {
-      try {
-        const parsed = JSON.parse(body);
-        return `<script type="application/ld+json">${JSON.stringify(parsed).replace(/</g, '\\u003c')}</script>`;
-      } catch {
-        return '';
-      }
-    }
-    return '';
-  });
-  clean = clean.replace(/<(iframe|object|embed|applet|base)\b[\s\S]*?<\/\1>/gi, '');
-  clean = clean.replace(/<(iframe|object|embed|applet|base)\b[^>]*\/?>/gi, '');
-  clean = clean.replace(/<meta\b[^>]*http-equiv\s*=[^>]*>/gi, '');
-  clean = clean.replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-  clean = clean.replace(
-    /\s(href|src|action|formaction)\s*=\s*(["'])\s*(javascript:|vbscript:|data:text\/html)[^"']*\2/gi,
-    ' $1="#"'
-  );
-  clean = clean.replace(/expression\s*\([^)]*\)/gi, 'none');
-  clean = clean.replace(/url\s*\(\s*['"]?\s*javascript:[^)]*\)/gi, 'none');
-  return clean;
+  return sanitizeSharedStorefrontHtml(html);
 }
 
 function escapeHtmlWorker(str) {
@@ -4412,144 +5880,17 @@ function escapeHtmlWorker(str) {
 }
 
 function buildWorkerInitialStorefrontBuild(storeRow, templateId, productsRows) {
-  const isBlank = templateId === 'blank';
-  const tpl = DIGITAL_TEMPLATE_META[templateId] || DIGITAL_TEMPLATE_META['dev-saas'];
-  const brandName = String(storeRow.name || storeRow.slug).toUpperCase();
-  const isDark = !isBlank && tpl.defaultTheme === 'dark';
-  const bg = isDark ? '#0B0F17' : '#FAFAFA';
-  const cardBg = isDark ? '#141923' : '#FFFFFF';
-  const textColor = isDark ? '#F4F4F5' : '#09090B';
-  const mutedColor = isDark ? '#A1A1AA' : '#52525B';
-  const accent = isBlank ? '#18181B' : tpl.accentColor;
-
-  const pageOrder = ['page-hero', 'page-trust-badges', 'page-featured-collection', 'page-catalog'];
-  const nodes = {
-    'root-store': { id: 'root-store', name: storeRow.name, kind: 'root', scope: 'global', visible: true, locked: false, parentId: null, childrenIds: [] },
-    'global-promo-ticker': { id: 'global-promo-ticker', name: 'Promo Ticker', kind: 'promo-ticker', scope: 'global', visible: !isBlank && tpl.showPromoTicker, locked: false, parentId: 'root-store', childrenIds: [] },
-    'global-header': { id: 'global-header', name: 'Header', kind: 'header', scope: 'global', visible: true, locked: false, parentId: 'root-store', childrenIds: [] },
-    'page-hero': { id: 'page-hero', name: 'Hero Banner', kind: 'hero', scope: 'page', visible: !isBlank, locked: false, parentId: 'root-store', childrenIds: [] },
-    'page-trust-badges': { id: 'page-trust-badges', name: 'Trust Badges', kind: 'trust-badges', scope: 'page', visible: !isBlank && tpl.showTrustBadges, locked: false, parentId: 'root-store', childrenIds: [] },
-    'page-featured-collection': { id: 'page-featured-collection', name: 'Featured Collection', kind: 'featured-collection', scope: 'page', visible: !isBlank && tpl.showFeaturedCollection, locked: false, parentId: 'root-store', childrenIds: [] },
-    'page-catalog': { id: 'page-catalog', name: 'Product Catalog', kind: 'catalog', scope: 'page', visible: true, locked: false, parentId: 'root-store', childrenIds: ['page-grid'] },
-    'page-grid': { id: 'page-grid', name: 'Item Grid', kind: 'grid', scope: 'page', visible: true, locked: false, parentId: 'page-catalog', childrenIds: [] },
-    'global-footer': { id: 'global-footer', name: 'Footer', kind: 'footer', scope: 'global', visible: true, locked: false, parentId: 'root-store', childrenIds: [] },
-  };
-
-  const cards = {};
-  const mappedItems = (productsRows || []).map((row, idx) => {
-    const cid = `card-${idx + 1}`;
-    nodes['page-grid'].childrenIds.push(cid);
-    nodes[cid] = {
-      id: cid,
-      name: row.title,
-      kind: 'card',
-      scope: 'page',
-      visible: true,
-      locked: false,
-      parentId: 'page-grid',
-      childrenIds: [],
-      pluginId: 'sys-product-card',
-    };
-    cards[cid] = {
-      id: cid,
-      skuId: row.id,
-      preset: tpl.cardPreset || 'marketplace',
-      useGlobalTokens: true,
-      buttonLabel: 'Buy Now',
-    };
-    return {
-      id: row.id,
-      title: row.title,
-      category: row.category || 'Digital',
-      price: centsToUsd(row.price_cents),
-      version: row.version || 'v1.0.0',
-    };
-  });
-
-  const doc = {
-    storeName: storeRow.name,
-    ogTitle: `${storeRow.name} — Digital Storefront`,
-    ogDescription: isBlank ? `${storeRow.name} digital catalog` : tpl.heroSubtitle,
-    pageOrder,
-    pages: {
-      home: {
-        id: 'home',
-        slug: '',
-        title: 'Home',
-        seoMeta: {
-          title: `${storeRow.name} — Digital Storefront`,
-          description: isBlank ? `${storeRow.name} digital catalog` : tpl.heroSubtitle,
-        },
-        pageOrder: [...pageOrder],
-        isSystemTemplate: true,
-      },
+  const catalog = (productsRows || []).map((row, idx) => mapDigitalProductRowToSku(row, idx));
+  const doc = buildCanonicalStoreDoc(
+    templateId,
+    {
+      name: storeRow.name || storeRow.slug,
+      slug: storeRow.slug,
+      customDomain: storeRow.custom_domain || null,
     },
-    themeTokens: {
-      surfaceBg: bg,
-      cardSurface: cardBg,
-      textPrimary: textColor,
-      textMuted: mutedColor,
-      primaryAction: accent,
-      primaryActionText: '#FFFFFF',
-    },
-    nodes,
-    promoTicker: { text: isBlank ? '' : tpl.promoText },
-    header: { brandName, navLinks: isBlank ? ['Home', 'Catalog'] : tpl.navLinks },
-    hero: {
-      headline: isBlank ? storeRow.name : tpl.heroHeadline,
-      subtitle: isBlank ? 'Instant digital catalog with crypto checkout.' : tpl.heroSubtitle,
-      ctaLabel: isBlank ? 'Browse Catalog' : tpl.ctaLabel,
-    },
-    cards,
-    footer: { copyright: `© ${new Date().getUTCFullYear()} ${storeRow.name}. Powered by ZenxusBay.` },
-  };
-
-  const cardsHtml = mappedItems
-    .map(
-      (item) => `
-      <article style="background:${cardBg};border:1px solid rgba(148,163,184,.2);border-radius:12px;padding:20px;display:flex;flex-direction:column;justify-content:space-between;gap:12px;">
-        <div>
-          <div style="font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:${mutedColor};margin-bottom:6px;">${escapeHtmlWorker(item.category)} · ${escapeHtmlWorker(item.version)}</div>
-          <h3 style="margin:0 0 8px;font-size:16px;font-weight:700;color:${textColor};">${escapeHtmlWorker(item.title)}</h3>
-        </div>
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:10px;border-top:1px solid rgba(148,163,184,.15);">
-          <strong style="font-size:16px;color:${textColor};">$${item.price.toFixed(2)}</strong>
-          <a href="/product/${encodeURIComponent(item.id)}?buy=1" style="background:${accent};color:#fff;text-decoration:none;padding:8px 14px;border-radius:8px;font-size:13px;font-weight:600;">Buy Instant</a>
-        </div>
-      </article>`
-    )
-    .join('');
-
-  const heroHtml = isBlank
-    ? ''
-    : `<section style="padding:56px 24px 36px;max-width:1120px;margin:0 auto;">
-        <h1 style="font-size:clamp(28px,4vw,44px);line-height:1.1;margin:0 0 12px;font-weight:800;">${escapeHtmlWorker(tpl.heroHeadline)}</h1>
-        <p style="font-size:16px;color:${mutedColor};max-width:680px;margin:0 0 20px;">${escapeHtmlWorker(tpl.heroSubtitle)}</p>
-        <a href="#catalog" style="display:inline-block;background:${accent};color:#fff;text-decoration:none;padding:11px 20px;border-radius:9px;font-size:14px;font-weight:600;">${escapeHtmlWorker(tpl.ctaLabel)}</a>
-      </section>`;
-
-  const rawHtml = `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>${escapeHtmlWorker(storeRow.name)} — ZenxusBay Storefront</title>
-</head>
-<body style="margin:0;font-family:system-ui,-apple-system,sans-serif;background:${bg};color:${textColor};">
-  <header style="border-bottom:1px solid rgba(148,163,184,.2);padding:16px 24px;display:flex;align-items:center;justify-content:space-between;max-width:1120px;margin:0 auto;">
-    <strong style="font-size:16px;letter-spacing:.04em;">${escapeHtmlWorker(brandName)}</strong>
-    <span style="font-size:12px;color:${mutedColor};">Instant Digital Delivery</span>
-  </header>
-  ${heroHtml}
-  <main id="catalog" style="max-width:1120px;margin:0 auto;padding:28px 24px 56px;display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:18px;">
-    ${cardsHtml || `<div style="grid-column:1/-1;padding:36px;text-align:center;border:1px dashed rgba(148,163,184,.3);border-radius:12px;color:${mutedColor};">No digital products published in this storefront yet.</div>`}
-  </main>
-  <footer style="border-top:1px solid rgba(148,163,184,.15);padding:20px 24px;text-align:center;font-size:12px;color:${mutedColor};">
-    ${escapeHtmlWorker(doc.footer.copyright)}
-  </footer>
-</body>
-</html>`;
-
+    catalog,
+  );
+  const rawHtml = generateCanonicalStorefrontHtml(doc, catalog);
   return {
     docJson: JSON.stringify(doc),
     publishedHtml: sanitizeStorefrontHtmlWorker(rawHtml),
@@ -4602,6 +5943,16 @@ async function handleCreateStore(request, env, cors) {
   const apiKey = String(body.apiKey || '').trim();
   const gateway =
     body.gateway === 'cryptomus' || body.gateway === 'walletconnect' ? body.gateway : 'nowpayments';
+  if (gateway === 'walletconnect' && !isWalletConnectEnabled(env)) {
+    return jsonResponse(
+      {
+        error:
+          'WalletConnect gateway is disabled in production until on-chain tx_hash verification is enabled.',
+      },
+      400,
+      cors
+    );
+  }
   const preferredCurrency = String(body.preferredCurrency || 'USDT')
     .trim()
     .toUpperCase();
@@ -4622,7 +5973,14 @@ async function handleCreateStore(request, env, cors) {
   if (!walletAddress && !apiKey) {
     return jsonResponse({ error: 'Provide a crypto payout wallet or gateway API key' }, 400, cors);
   }
-  if (walletAddress && !isValidWorkerWallet(walletAddress)) {
+  if (!walletAddress && !isDevSandboxEnabled(env)) {
+    return jsonResponse(
+      { error: 'A valid crypto payout wallet address is required in production' },
+      400,
+      cors
+    );
+  }
+  if (walletAddress && !isValidWorkerWallet(walletAddress, env)) {
     return jsonResponse({ error: 'Valid crypto payout wallet address is required' }, 400, cors);
   }
 
@@ -4706,6 +6064,7 @@ async function handleCreateStore(request, env, cors) {
       .run();
   }
 
+  let migratedBuild = null;
   if (owned) {
     await env.DB.prepare(
       `UPDATE stores SET
@@ -4727,9 +6086,36 @@ async function handleCreateStore(request, env, cors) {
       .run();
 
     if (owned.slug && owned.slug !== slug) {
-      await env.DB.prepare('DELETE FROM storefront_builds WHERE store_slug = ?')
+      const prevBuild = await env.DB.prepare(
+        'SELECT store_slug, owner_id, template_id, doc_json, published_html, published_at, updated_at FROM storefront_builds WHERE store_slug = ? LIMIT 1'
+      )
         .bind(owned.slug)
-        .run();
+        .first();
+      if (prevBuild) {
+        await env.DB.batch([
+          env.DB.prepare(
+            `INSERT INTO storefront_builds (store_slug, owner_id, template_id, doc_json, published_html, published_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(store_slug) DO UPDATE SET
+               owner_id = excluded.owner_id,
+               template_id = excluded.template_id,
+               doc_json = excluded.doc_json,
+               published_html = excluded.published_html,
+               published_at = excluded.published_at,
+               updated_at = excluded.updated_at`
+          ).bind(
+            slug,
+            prevBuild.owner_id || auth.user.id,
+            prevBuild.template_id || templateId,
+            prevBuild.doc_json,
+            prevBuild.published_html,
+            prevBuild.published_at,
+            now
+          ),
+          env.DB.prepare('DELETE FROM storefront_builds WHERE store_slug = ?').bind(owned.slug),
+        ]);
+        migratedBuild = prevBuild;
+      }
     }
   } else {
     await env.DB.prepare(
@@ -4760,7 +6146,7 @@ async function handleCreateStore(request, env, cors) {
     .run();
 
   const { results: liveProducts } = await env.DB.prepare(
-    "SELECT id, title, category, price_cents, version FROM products WHERE (store_id = ? OR seller_id = ?) AND status != 'archived' ORDER BY created_at DESC"
+    "SELECT id, title, category, price_cents, preview_media_url, delivery_type, version, license_tiers_json FROM products WHERE (store_id = ? OR seller_id = ?) AND status != 'archived' ORDER BY created_at DESC"
   )
     .bind(storeId, auth.user.id)
     .all();
@@ -4777,20 +6163,28 @@ async function handleCreateStore(request, env, cors) {
   const storageUsedBytes = updatedSeller
     ? await getSellerStorageUsageBytesD1(env, updatedSeller.id)
     : 0;
-  const build = buildWorkerInitialStorefrontBuild(storeRow, templateId, liveProducts || []);
 
-  await env.DB.prepare(
-    `INSERT INTO storefront_builds (store_slug, owner_id, template_id, doc_json, published_html, published_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(store_slug) DO UPDATE SET
-       template_id = excluded.template_id,
-       doc_json = excluded.doc_json,
-       published_html = excluded.published_html,
-       published_at = excluded.published_at,
-       updated_at = excluded.updated_at`
-  )
-    .bind(slug, auth.user.id, templateId, build.docJson, build.publishedHtml, now, now)
-    .run();
+  const existingTargetBuild = migratedBuild
+    ? migratedBuild
+    : await env.DB.prepare('SELECT store_slug FROM storefront_builds WHERE store_slug = ? LIMIT 1')
+        .bind(slug)
+        .first();
+
+  if (!existingTargetBuild) {
+    const build = buildWorkerInitialStorefrontBuild(storeRow, templateId, liveProducts || []);
+    await env.DB.prepare(
+      `INSERT INTO storefront_builds (store_slug, owner_id, template_id, doc_json, published_html, published_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(store_slug) DO UPDATE SET
+         template_id = excluded.template_id,
+         doc_json = excluded.doc_json,
+         published_html = excluded.published_html,
+         published_at = excluded.published_at,
+         updated_at = excluded.updated_at`
+    )
+      .bind(slug, auth.user.id, templateId, build.docJson, build.publishedHtml, now, now)
+      .run();
+  }
 
   return jsonResponse(
     {
@@ -4969,6 +6363,8 @@ async function handlePatchVendorStore(request, env, cors) {
   let nextDomain = existing.custom_domain;
   let nextDnsVerified = existing.dns_verified;
   let nextSslStatus = existing.ssl_status;
+  let nextCfHostnameId = existing.cf_hostname_id || null;
+  let hostnameToDelete = null;
   let nextThemeConfig = existing.theme_config;
   let nextGateway = existing.gateway;
   let nextWallet = existing.wallet_address;
@@ -4983,9 +6379,13 @@ async function handlePatchVendorStore(request, env, cors) {
   }
   if (patch.customDomain !== undefined) {
     if (!patch.customDomain || String(patch.customDomain).trim() === '') {
+      if (existing.cf_hostname_id) {
+        hostnameToDelete = existing.cf_hostname_id;
+      }
       nextDomain = null;
       nextDnsVerified = 0;
       nextSslStatus = 'none';
+      nextCfHostnameId = null;
     } else {
       const clean = sanitizeWorkerDomain(patch.customDomain);
       if (!isValidWorkerCustomDomain(clean, env)) {
@@ -5004,9 +6404,13 @@ async function handlePatchVendorStore(request, env, cors) {
         return jsonResponse({ error: 'This custom domain is already bound to another store' }, 409, cors);
       }
       if (clean !== existing.custom_domain) {
+        if (existing.cf_hostname_id) {
+          hostnameToDelete = existing.cf_hostname_id;
+        }
         nextDomain = clean;
         nextDnsVerified = 0;
         nextSslStatus = 'pending';
+        nextCfHostnameId = null;
       }
     }
   }
@@ -5034,12 +6438,22 @@ async function handlePatchVendorStore(request, env, cors) {
 
   nextThemeConfig = JSON.stringify(mergedTheme);
 
+  if (patch.gateway === 'walletconnect' && !isWalletConnectEnabled(env)) {
+    return jsonResponse(
+      {
+        error:
+          'WalletConnect gateway is disabled in production until on-chain tx_hash verification is enabled.',
+      },
+      400,
+      cors
+    );
+  }
   if (patch.gateway === 'nowpayments' || patch.gateway === 'cryptomus' || patch.gateway === 'walletconnect') {
     nextGateway = patch.gateway;
   }
   if (patch.walletAddress !== undefined && String(patch.walletAddress).trim()) {
     const w = String(patch.walletAddress).trim();
-    if (!isValidWorkerWallet(w)) {
+    if (!isValidWorkerWallet(w, env)) {
       return jsonResponse({ error: 'Invalid wallet address format' }, 400, cors);
     }
     nextWallet = w;
@@ -5048,10 +6462,14 @@ async function handlePatchVendorStore(request, env, cors) {
     nextCurrency = patch.preferredCurrency.trim().toUpperCase();
   }
 
+  if (hostnameToDelete) {
+    await deleteCloudflareCustomHostname(hostnameToDelete, env);
+  }
+
   const now = new Date().toISOString();
   await env.DB.prepare(
     `UPDATE stores SET
-       name = ?, is_public_in_feed = ?, custom_domain = ?, dns_verified = ?, ssl_status = ?,
+       name = ?, is_public_in_feed = ?, custom_domain = ?, dns_verified = ?, ssl_status = ?, cf_hostname_id = ?,
        theme_config = ?, gateway = ?, wallet_address = ?, gateway_api_key_enc = ?,
        preferred_currency = ?, updated_at = ?
      WHERE id = ?`
@@ -5062,6 +6480,7 @@ async function handlePatchVendorStore(request, env, cors) {
       nextDomain,
       nextDnsVerified,
       nextSslStatus,
+      nextCfHostnameId,
       nextThemeConfig,
       nextGateway,
       nextWallet,
@@ -5134,13 +6553,35 @@ async function handleVerifyVendorStoreDns(request, env, cors) {
       }
     : await verifyDomainDnsRecords(domainToVerify, existing.slug, appDomain);
 
+  if (existing.custom_domain && existing.custom_domain !== domainToVerify && existing.cf_hostname_id) {
+    await deleteCloudflareCustomHostname(existing.cf_hostname_id, env);
+  }
+
+  let nextSslStatus = 'pending';
+  let nextCfHostnameId = existing.custom_domain === domainToVerify ? existing.cf_hostname_id || null : null;
+  let statusMessage = dnsCheck.message;
+
+  if (dnsCheck.verified) {
+    const cfHostnameRes = await ensureCloudflareCustomHostname(domainToVerify, env);
+    if (cfHostnameRes.hostnameId) {
+      nextCfHostnameId = cfHostnameRes.hostnameId;
+    }
+    nextSslStatus = cfHostnameRes.sslStatus === 'active' ? 'active' : 'pending';
+    statusMessage = cfHostnameRes.error
+      ? `${dnsCheck.message} (${cfHostnameRes.error})`
+      : cfHostnameRes.message || dnsCheck.message;
+  }
+
+  const sslIsActive = nextSslStatus === 'active';
+
   await env.DB.prepare(
-    'UPDATE stores SET custom_domain = ?, dns_verified = ?, ssl_status = ?, updated_at = ? WHERE id = ?'
+    'UPDATE stores SET custom_domain = ?, dns_verified = ?, ssl_status = ?, cf_hostname_id = ?, updated_at = ? WHERE id = ?'
   )
     .bind(
       domainToVerify,
       dnsCheck.verified ? 1 : 0,
-      dnsCheck.verified ? 'active' : 'pending',
+      nextSslStatus,
+      nextCfHostnameId,
       now,
       existing.id
     )
@@ -5154,12 +6595,16 @@ async function handleVerifyVendorStoreDns(request, env, cors) {
       domain: domainToVerify,
       checkedAt: now,
       dnsVerified: Boolean(dnsCheck.verified),
-      sslStatus: dnsCheck.verified ? 'active' : 'pending',
+      sslStatus: nextSslStatus,
+      cfHostnameId: nextCfHostnameId,
       recordType: dnsCheck.recordType,
       matchedTarget: dnsCheck.matchedTarget,
       cnameTarget: dnsCheck.cnameTarget,
-      canonicalUrl: dnsCheck.verified ? `https://${domainToVerify}` : `https://${existing.slug}.${appDomain}`,
-      message: dnsCheck.message,
+      canonicalUrl:
+        dnsCheck.verified && sslIsActive
+          ? `https://${domainToVerify}`
+          : `https://${existing.slug}.${appDomain}`,
+      message: statusMessage,
       store: formatStoreRow(updated, env),
     },
     200,
@@ -5167,19 +6612,128 @@ async function handleVerifyVendorStoreDns(request, env, cors) {
   );
 }
 
-async function handleServePublishedStorefront(slugOrHost, env) {
+async function handleGetVendorDraftPreview(request, env, cors) {
+  const auth = await requireAuth(request, env);
+  if (!auth) {
+    return jsonResponse({ error: 'Unauthorized' }, 401, cors);
+  }
+  const storeRow = await env.DB.prepare('SELECT id, slug, owner_id FROM stores WHERE owner_id = ? LIMIT 1')
+    .bind(auth.user.id)
+    .first()
+    .catch(() => null);
+  if (!storeRow) {
+    return jsonResponse({ error: 'Create your storefront first' }, 404, cors);
+  }
+  if (!env.JWT_SECRET) {
+    return jsonResponse({ error: 'JWT_SECRET is not configured' }, 503, cors);
+  }
+  const expiresInSec = 900;
+  const token = await createJwt(
+    {
+      sub: storeRow.owner_id,
+      role: auth.user.role,
+      slug: storeRow.slug,
+      purpose: 'storefront_draft_preview',
+    },
+    env.JWT_SECRET,
+    expiresInSec
+  );
+  return jsonResponse(
+    {
+      success: true,
+      slug: storeRow.slug,
+      token,
+      expiresInSec,
+      previewUrl: `/s/${encodeURIComponent(storeRow.slug)}?preview=draft&token=${encodeURIComponent(token)}`,
+    },
+    200,
+    cors
+  );
+}
+
+async function handleServePublishedStorefront(slugOrHost, env, previewOptions = null) {
   const needle = String(slugOrHost || '').trim().toLowerCase();
   if (!needle) return null;
 
   await sweepExpiredProPlansD1(env);
 
   const storeRow = await env.DB.prepare(
-    'SELECT id, slug, name, owner_id, theme_config FROM stores WHERE LOWER(slug) = ? OR LOWER(custom_domain) = ? LIMIT 1'
+    'SELECT id, slug, name, owner_id, theme_config, custom_domain, dns_verified, ssl_status FROM stores WHERE LOWER(slug) = ? OR LOWER(custom_domain) = ? LIMIT 1'
   )
     .bind(needle, needle)
     .first()
     .catch(() => null);
   if (!storeRow) return null;
+
+  if (previewOptions?.isDraftPreview) {
+    const tokenPayload =
+      previewOptions.token && env.JWT_SECRET
+        ? await verifyJwt(String(previewOptions.token), env.JWT_SECRET)
+        : null;
+    const isAuthorized = Boolean(
+      tokenPayload &&
+        tokenPayload.purpose === 'storefront_draft_preview' &&
+        tokenPayload.slug === storeRow.slug &&
+        (tokenPayload.sub === storeRow.owner_id || tokenPayload.role === 'admin')
+    );
+    if (!isAuthorized) {
+      return new Response('Forbidden: invalid or expired draft preview token', {
+        status: 403,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+
+    const draftBuild = await env.DB.prepare(
+      'SELECT template_id, doc_json FROM storefront_builds WHERE store_slug = ? LIMIT 1'
+    )
+      .bind(storeRow.slug)
+      .first()
+      .catch(() => null);
+
+    const { results: liveProducts } = await env.DB.prepare(
+      "SELECT id, title, category, price_cents, preview_media_url, delivery_type, version, license_tiers_json FROM products WHERE (store_id = ? OR seller_id = ?) AND status != 'archived' ORDER BY created_at DESC"
+    )
+      .bind(storeRow.id, storeRow.owner_id)
+      .all()
+      .catch(() => ({ results: [] }));
+    const catalog = (liveProducts || []).map((row, idx) => mapDigitalProductRowToSku(row, idx));
+    const parsedDoc = draftBuild?.doc_json ? safeParseJsonObject(draftBuild.doc_json, null) : null;
+    const parsedTheme = safeParseJsonObject(storeRow.theme_config, {}) || {};
+    const templateId =
+      draftBuild?.template_id ||
+      (typeof parsedTheme.templateId === 'string' ? parsedTheme.templateId : 'dev-saas');
+    const docToRender =
+      parsedDoc && parsedDoc.nodes
+        ? parsedDoc
+        : buildCanonicalStoreDoc(
+            templateId,
+            {
+              name: storeRow.name || storeRow.slug,
+              slug: storeRow.slug,
+              customDomain: storeRow.custom_domain || null,
+            },
+            catalog
+          );
+    const cleanDraftHtml = sanitizeStorefrontHtmlWorker(generateCanonicalStorefrontHtml(docToRender, catalog));
+    return new Response(cleanDraftHtml, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': STOREFRONT_CSP,
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'strict-origin-when-cross-origin',
+        'Cache-Control': 'no-store',
+      },
+    });
+  }
+
+  const isCustomHostRequest = needle !== String(storeRow.slug || '').toLowerCase();
+  if (isCustomHostRequest && (!storeRow.dns_verified || storeRow.ssl_status !== 'active')) {
+    return null;
+  }
 
   const buildRow = await env.DB.prepare(
     'SELECT published_html FROM storefront_builds WHERE store_slug = ? LIMIT 1'
@@ -5197,7 +6751,7 @@ async function handleServePublishedStorefront(slugOrHost, env) {
         ? parsedTheme.templateId
         : 'dev-saas';
     const { results: liveProducts } = await env.DB.prepare(
-      "SELECT id, title, category, price_cents, version FROM products WHERE (store_id = ? OR seller_id = ?) AND status != 'archived' ORDER BY created_at DESC"
+      "SELECT id, title, category, price_cents, preview_media_url, delivery_type, version, license_tiers_json FROM products WHERE (store_id = ? OR seller_id = ?) AND status != 'archived' ORDER BY created_at DESC"
     )
       .bind(storeRow.id, storeRow.owner_id)
       .all()
@@ -5246,8 +6800,19 @@ async function enforceSellerPlanLifecycleD1(env, sellerRow, nowMs = Date.now()) 
 
   if (transition.expiredFromGrace) {
     const nowIso = new Date(nowMs).toISOString();
+    const { results: ownedStores } = await env.DB.prepare(
+      'SELECT id, cf_hostname_id FROM stores WHERE owner_id = ? AND cf_hostname_id IS NOT NULL'
+    )
+      .bind(sellerRow.id)
+      .all()
+      .catch(() => ({ results: [] }));
+    for (const s of ownedStores || []) {
+      if (s.cf_hostname_id) {
+        await deleteCloudflareCustomHostname(s.cf_hostname_id, env);
+      }
+    }
     await env.DB.prepare(
-      "UPDATE stores SET is_public_in_feed = 1, custom_domain = NULL, dns_verified = 0, ssl_status = 'none', updated_at = ? WHERE owner_id = ?"
+      "UPDATE stores SET is_public_in_feed = 1, custom_domain = NULL, dns_verified = 0, ssl_status = 'none', cf_hostname_id = NULL, updated_at = ? WHERE owner_id = ?"
     )
       .bind(nowIso, sellerRow.id)
       .run();
@@ -5273,13 +6838,22 @@ async function sweepExpiredProPlansD1(env, nowMs = Date.now()) {
 }
 
 async function getSellerStorageUsageBytesD1(env, sellerId) {
-  const row = await env.DB.prepare(
+  const prodRow = await env.DB.prepare(
     'SELECT COALESCE(SUM(file_size_bytes), 0) AS used_bytes FROM products WHERE seller_id = ?'
   )
     .bind(sellerId)
     .first()
     .catch(() => null);
-  return Number(row?.used_bytes || 0);
+  const verRow = await env.DB.prepare(
+    `SELECT COALESCE(SUM(pv.file_size_bytes), 0) AS archived_bytes
+     FROM product_versions pv
+     JOIN products p ON pv.product_id = p.id
+     WHERE p.seller_id = ?`
+  )
+    .bind(sellerId)
+    .first()
+    .catch(() => null);
+  return Number(prodRow?.used_bytes || 0) + Number(verRow?.archived_bytes || 0);
 }
 
 async function syncSellerCreditBatchesD1(env, sellerId, nowMs = Date.now()) {

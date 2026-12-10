@@ -288,10 +288,41 @@ export interface ReportRecord {
   id: string;
   productId: string;
   productTitle: string;
+  orderId?: string;
   reporterEmailMasked: string;
   reason: string;
   details: string;
   status: 'open' | 'resolved' | 'dismissed';
+  resolutionNotes?: string;
+  createdAt: string;
+}
+
+export interface AdminMonitoringSummary {
+  http5xx24h: number;
+  emailFailures24h: number;
+  totalOrders24h: number;
+  problemOrders24h: number;
+  expiredOrPartialPct24h: number;
+  stuckWithdrawals: number;
+}
+
+export interface MonitoringEventRecord {
+  id: string;
+  kind: string;
+  severity: string;
+  route: string | null;
+  message: string;
+  meta: Record<string, unknown> | null;
+  createdAt: string;
+}
+
+export interface AdminAuditLogRecord {
+  id: string;
+  adminId: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  details: Record<string, unknown> | null;
   createdAt: string;
 }
 
@@ -324,6 +355,7 @@ export interface AdminOverviewData {
     totalUSD: number;
     status: string;
     payCurrency?: string | null;
+    paymentMode?: 'platform_escrow' | 'merchant_direct';
     createdAt: string;
   }>;
   pendingWithdrawals: Array<{
@@ -337,6 +369,9 @@ export interface AdminOverviewData {
     createdAt: string;
   }>;
   reports: ReportRecord[];
+  monitoring?: AdminMonitoringSummary;
+  recentMonitoringEvents?: MonitoringEventRecord[];
+  auditLogs?: AdminAuditLogRecord[];
 }
 
 export type CryptoCurrency = 'USDT' | 'BTC' | 'ETH' | 'LTC' | 'SOL';
@@ -350,6 +385,59 @@ export type OrderStatus =
   | 'expired'
   | 'failed';
 
+export interface ProductVersionRecord {
+  id: string;
+  productId?: string;
+  version: string;
+  fileName: string;
+  fileSize: string;
+  fileSizeBytes?: number;
+  changelogNote?: string;
+  downloadUrl?: string;
+  createdAt: string;
+}
+
+export interface LicenseKeyPoolItem {
+  id: string;
+  licenseKey: string;
+  status: 'available' | 'assigned' | 'revoked';
+  assignedOrderId: string | null;
+  maxActivations: number;
+  createdAt: string;
+  assignedAt: string | null;
+}
+
+export interface IssuedLicenseKeyItem {
+  id: string;
+  licenseKey: string;
+  orderId: string;
+  buyerEmailMasked: string;
+  status: 'active' | 'revoked';
+  activationsCount: number;
+  maxActivations: number;
+  createdAt: string;
+}
+
+export interface PromoCodeRecord {
+  id: string;
+  sellerId: string;
+  code: string;
+  discountPct: number;
+  productId: string | null;
+  productTitle?: string | null;
+  maxUses: number | null;
+  usesCount: number;
+  expiresAt: string | null;
+  isActive: boolean;
+  createdAt: string;
+}
+
+export interface OrderDisputeInfo {
+  status: 'open' | 'resolved' | 'dismissed';
+  reason: string;
+  resolutionNotes?: string;
+}
+
 export interface Order {
   id: string;
   buyerEmail: string;
@@ -360,9 +448,15 @@ export interface Order {
   productVersion: string;
   deliveryType: DeliveryType;
   priceUSD: number;
+  tierName?: string;
+  promoCode?: string;
+  discountUSD?: number;
   status: OrderStatus;
+  accessToken?: string;
   hasReviewed?: boolean;
   reviewRating?: number;
+  dispute?: OrderDisputeInfo;
+  versions?: ProductVersionRecord[];
   paymentMeta?: {
     trackId: string;
     cryptoCurrency: string;

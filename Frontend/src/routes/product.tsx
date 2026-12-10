@@ -133,19 +133,28 @@ export default function ProductRoute() {
 
   const product = liveProduct || contextProduct;
   const buyParam = searchParams.get('buy');
+  const tierIdParam = searchParams.get('tier_id') || '';
+
+  useEffect(() => {
+    if (!product?.licenseTiers || !tierIdParam) return;
+    if (product.licenseTiers.some((t) => t.id === tierIdParam)) {
+      setSelectedTierId(tierIdParam);
+    }
+  }, [product, tierIdParam]);
 
   useEffect(() => {
     if (!product || !buyParam || autoBuyHandledRef.current) return;
     autoBuyHandledRef.current = true;
+    const preferredTierId = tierIdParam || selectedTierId;
     const defaultTier =
       product.licenseTiers && product.licenseTiers.length > 0
-        ? product.licenseTiers.find((t) => t.id === selectedTierId) || product.licenseTiers[0]
+        ? product.licenseTiers.find((t) => t.id === preferredTierId) || product.licenseTiers[0]
         : undefined;
     initiateBuy(product, selectedCrypto, { selectedTier: defaultTier });
     const next = new URLSearchParams(searchParams);
     next.delete('buy');
     setSearchParams(next, { replace: true });
-  }, [product, buyParam, initiateBuy, selectedCrypto, selectedTierId, searchParams, setSearchParams]);
+  }, [product, buyParam, tierIdParam, initiateBuy, selectedCrypto, selectedTierId, searchParams, setSearchParams]);
 
   if (isLoadingDetail && !product) {
     return (

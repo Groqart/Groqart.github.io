@@ -28,12 +28,20 @@ import {
   HardDrive,
   Coins,
   ArrowRightLeft,
+  Key,
+  RotateCcw,
+  Ban,
+  Tag,
+  Download,
 } from 'lucide-react';
 import type {
   BillingInvoiceRecord,
   CreditLedgerEntry,
+  IssuedLicenseKeyItem,
+  LicenseKeyPoolItem,
   Product,
   ProductStatus,
+  PromoCodeRecord,
   SellerPlan,
   VendorStats,
 } from '../types/marketplace';
@@ -116,9 +124,18 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
   const [showPayoutModal, setShowPayoutModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Product | null>(null);
+  const [keysTarget, setKeysTarget] = useState<Product | null>(null);
+  const [poolKeys, setPoolKeys] = useState<LicenseKeyPoolItem[]>([]);
+  const [issuedKeys, setIssuedKeys] = useState<IssuedLicenseKeyItem[]>([]);
+  const [keysImportText, setKeysImportText] = useState('');
+  const [keysMaxActivations, setKeysMaxActivations] = useState(3);
+  const [keysLoading, setKeysLoading] = useState(false);
+  const [keysBusy, setKeysBusy] = useState(false);
+  const [keysError, setKeysError] = useState<string | null>(null);
   const payoutDismiss = useModalDismiss(showPayoutModal, () => setShowPayoutModal(false));
   const settingsDismiss = useModalDismiss(showSettingsModal, () => setShowSettingsModal(false));
   const deleteDismiss = useModalDismiss(Boolean(deleteTarget), () => setDeleteTarget(null));
+  const keysDismiss = useModalDismiss(Boolean(keysTarget), () => setKeysTarget(null));
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
   const [retryingWithdrawalId, setRetryingWithdrawalId] = useState<string | null>(null);
@@ -150,6 +167,15 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
   const [billingBusy, setBillingBusy] = useState(false);
   const [billingError, setBillingError] = useState<string | null>(null);
   const [transferAmountUsd, setTransferAmountUsd] = useState<number>(5);
+
+  const [promos, setPromos] = useState<PromoCodeRecord[]>([]);
+  const [promoCodeInput, setPromoCodeInput] = useState('');
+  const [promoDiscountPct, setPromoDiscountPct] = useState<number>(20);
+  const [promoProductId, setPromoProductId] = useState<string>('');
+  const [promoMaxUses, setPromoMaxUses] = useState<string>('');
+  const [promoBusy, setPromoBusy] = useState(false);
+  const [promoError, setPromoError] = useState<string | null>(null);
+  const [csvExporting, setCsvExporting] = useState(false);
 
   const [stats, setStats] = useState<VendorStats>({
     sellerId: '',
@@ -192,7 +218,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
   const fetchVendorData = useCallback(async () => {
     if (!authToken || !seller) return;
     try {
-      const [statsRes, prodsRes, billingRes] = await Promise.all([
+      const [statsRes, prodsRes, billingRes, promosRes] = await Promise.all([
         fetch(`${API_BASE}/api/vendor/stats`, {
           headers: { Authorization: `Bearer ${authToken}` },
         }),
@@ -200,6 +226,9 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
           headers: { Authorization: `Bearer ${authToken}` },
         }),
         fetch(`${API_BASE}/api/vendor/billing`, {
+          headers: { Authorization: `Bearer ${authToken}` },
+        }),
+        fetch(`${API_BASE}/api/vendor/promos`, {
           headers: { Authorization: `Bearer ${authToken}` },
         }),
       ]);
@@ -228,6 +257,12 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
           ledger: Array.isArray(bData.ledger) ? bData.ledger : [],
           invoices: Array.isArray(bData.invoices) ? bData.invoices : [],
         });
+      }
+      if (promosRes.ok) {
+        const prData = await promosRes.json();
+        if (Array.isArray(prData.promos)) {
+          setPromos(prData.promos);
+        }
       }
     } catch {
       // ignore offline
@@ -509,6 +544,185 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
       setDeleteError('Network error deleting product');
     } finally {
       setIsDeleting(false);
+    }
+  };
+
+  const loadProductKeys = async (prod: Product) => {
+    if (!authToken) return;
+    setKeysLoading(true);
+    setKeysError(null);
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/vendor/products/${encodeURIComponent(prod.id)}/keys`,
+        { headers: { Authorization: `Bearer ${authToken}` } }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        setKeysError(data.error || 'Failed to load license keys');
+      } else {
+        setPoolKeys(Array.isArray(data.pool) ? data.pool : []);
+        setIssuedKeys(Array.isArray(data.issued) ? data.issued : []);
+      }
+    } catch {
+      setKeysError('Network error loading license keys');
+    } finally {
+      setKeysLoading(false);
+    }
+  };
+
+  const openKeysManager = (prod: Product) => {
+    setKeysTarget(prod);
+    setKeysImportText('');
+    setKeysError(null);
+    loadProductKeys(prod);
+  };
+
+  const handleImportKeys = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!keysTarget || !authToken) return;
+    setKeysBusy(true);
+    setKeysError(null);
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/vendor/products/${encodeURIComponent(keysTarget.id)}/keys/import`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({
+            keys: keysImportText,
+            maxActivations: Number(keysMaxActivations) || 3,
+          }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        setKeysError(data.error || 'Failed to import keys');
+      } else {
+        setKeysImportText('');
+        showToast(`Imported ${data.importedCount} key(s) into pool`);
+        await loadProductKeys(keysTarget);
+        fetchVendorData();
+      }
+    } catch {
+      setKeysError('Network error importing keys');
+    } finally {
+      setKeysBusy(false);
+    }
+  };
+
+  const handleCreatePromo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!authToken) return;
+    setPromoBusy(true);
+    setPromoError(null);
+    try {
+      const res = await fetch(`${API_BASE}/api/vendor/promos`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          code: promoCodeInput.trim().toUpperCase(),
+          discountPct: Number(promoDiscountPct),
+          productId: promoProductId || null,
+          maxUses: promoMaxUses.trim() ? Number(promoMaxUses) : null,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setPromoError(data.error || 'Failed to create promo code');
+        return;
+      }
+      setPromoCodeInput('');
+      setPromoMaxUses('');
+      showToast(`Promo code ${data.promo?.code || ''} created`);
+      fetchVendorData();
+    } catch {
+      setPromoError('Network error creating promo code');
+    } finally {
+      setPromoBusy(false);
+    }
+  };
+
+  const handleDeletePromo = async (promoId: string) => {
+    if (!authToken) return;
+    setPromoBusy(true);
+    setPromoError(null);
+    try {
+      const res = await fetch(`${API_BASE}/api/vendor/promos/${encodeURIComponent(promoId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setPromoError(data.error || 'Failed to delete promo code');
+        return;
+      }
+      setPromos((prev) => prev.filter((p) => p.id !== promoId));
+      showToast('Promo code deleted');
+    } catch {
+      setPromoError('Network error deleting promo code');
+    } finally {
+      setPromoBusy(false);
+    }
+  };
+
+  const handleExportOrdersCsv = async () => {
+    if (!authToken) return;
+    setCsvExporting(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/vendor/export/orders.csv`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!res.ok) {
+        showToast('Failed to export orders CSV');
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'zenxusbay-orders.csv';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('Exported zenxusbay-orders.csv');
+    } catch {
+      showToast('Network error exporting orders CSV');
+    } finally {
+      setCsvExporting(false);
+    }
+  };
+
+  const handleKeyAction = async (keyId: string, action: 'revoke' | 'reset') => {
+    if (!keysTarget || !authToken) return;
+    setKeysBusy(true);
+    setKeysError(null);
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/vendor/keys/${encodeURIComponent(keyId)}/${action}`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${authToken}` },
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        setKeysError(data.error || `Failed to ${action} key`);
+      } else {
+        showToast(action === 'revoke' ? 'License key revoked' : 'Activations reset to 0');
+        await loadProductKeys(keysTarget);
+        fetchVendorData();
+      }
+    } catch {
+      setKeysError(`Network error during key ${action}`);
+    } finally {
+      setKeysBusy(false);
     }
   };
 
@@ -1121,6 +1335,18 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
                         </button>
                         <button
                           type="button"
+                          onClick={() => openKeysManager(prod)}
+                          aria-label={`Manage keys for ${prod.title}`}
+                          title="Manage license keys"
+                          className="inline-flex items-center gap-1 rounded p-1.5 text-slate-500 hover:text-amber-500 dark:text-slate-400 dark:hover:text-amber-300 transition cursor-pointer"
+                        >
+                          <Key className="h-4 w-4" />
+                          {typeof prod.licenseKeysAvailable === 'number' && prod.licenseKeysAvailable > 0 && (
+                            <span className="font-mono text-[10px] font-bold">{prod.licenseKeysAvailable}</span>
+                          )}
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => setEditTarget(prod)}
                           aria-label={`Edit ${prod.title}`}
                           className="rounded p-1.5 text-slate-500 hover:text-cyan-600 dark:text-slate-400 dark:hover:text-cyan-300 transition cursor-pointer"
@@ -1149,6 +1375,118 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
       </div>
       )}
 
+      {/* Vendor Promo Codes (Products tab) */}
+      {activeTab === 'products' && (
+      <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900/60 space-y-4">
+        <div className="flex items-center justify-between">
+          <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+            <Tag className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />
+            <span>Promo Codes ({promos.length})</span>
+          </h2>
+        </div>
+
+        <form onSubmit={handleCreatePromo} className="grid grid-cols-1 sm:grid-cols-5 gap-2 text-xs">
+          <input
+            type="text"
+            required
+            value={promoCodeInput}
+            onChange={(e) => setPromoCodeInput(e.target.value.toUpperCase())}
+            placeholder="Code (e.g. LAUNCH20)"
+            className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono uppercase text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+          />
+          <input
+            type="number"
+            min={1}
+            max={90}
+            required
+            value={promoDiscountPct}
+            onChange={(e) => setPromoDiscountPct(Number(e.target.value))}
+            placeholder="% Off"
+            aria-label="Discount percentage"
+            className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+          />
+          <select
+            value={promoProductId}
+            onChange={(e) => setPromoProductId(e.target.value)}
+            aria-label="Target product"
+            className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+          >
+            <option value="">All My Products</option>
+            {vendorProducts.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.title}
+              </option>
+            ))}
+          </select>
+          <input
+            type="number"
+            min={1}
+            value={promoMaxUses}
+            onChange={(e) => setPromoMaxUses(e.target.value)}
+            placeholder="Max uses (optional)"
+            aria-label="Max uses"
+            className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+          />
+          <button
+            type="submit"
+            disabled={promoBusy || !promoCodeInput.trim()}
+            className="rounded-lg bg-[#0EA5E9] px-4 py-2 font-bold text-white hover:bg-[#0284C7] disabled:opacity-50 cursor-pointer"
+          >
+            {promoBusy ? 'Saving...' : 'Create Promo'}
+          </button>
+        </form>
+
+        {promoError && (
+          <p className="text-xs text-rose-600 dark:text-rose-400">{promoError}</p>
+        )}
+
+        {promos.length > 0 && (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs tabular-nums">
+              <thead>
+                <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                  <th className="pb-2 font-semibold">Code</th>
+                  <th className="pb-2 font-semibold">Discount</th>
+                  <th className="pb-2 font-semibold">Scope</th>
+                  <th className="pb-2 font-semibold">Uses</th>
+                  <th className="pb-2 font-semibold text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800/60">
+                {promos.map((pr) => (
+                  <tr key={pr.id}>
+                    <td className="py-2 pr-3 font-mono font-bold text-cyan-700 dark:text-cyan-300">
+                      {pr.code}
+                    </td>
+                    <td className="py-2 pr-3 text-emerald-600 dark:text-emerald-400 font-semibold">
+                      -{pr.discountPct}%
+                    </td>
+                    <td className="py-2 pr-3 text-slate-600 dark:text-slate-300">
+                      {pr.productTitle || (pr.productId ? pr.productId : 'All Products')}
+                    </td>
+                    <td className="py-2 pr-3 text-slate-600 dark:text-slate-300">
+                      {pr.usesCount} / {pr.maxUses ?? '∞'}
+                    </td>
+                    <td className="py-2 text-right">
+                      <button
+                        type="button"
+                        disabled={promoBusy}
+                        onClick={() => handleDeletePromo(pr.id)}
+                        aria-label={`Delete promo ${pr.code}`}
+                        className="rounded p-1 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+      )}
+
       {/* Recent Sales (Products or Payouts tab) */}
       {(activeTab === 'products' || activeTab === 'payouts') && (
       <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900/60">
@@ -1157,6 +1495,15 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
             <Receipt className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
             <span>Recent Sales ({stats.recentOrders?.length || 0})</span>
           </h2>
+          <button
+            type="button"
+            disabled={csvExporting}
+            onClick={handleExportOrdersCsv}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>{csvExporting ? 'Exporting...' : 'Export CSV'}</span>
+          </button>
         </div>
 
         {!stats.recentOrders || stats.recentOrders.length === 0 ? (
@@ -1539,6 +1886,178 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
                 </button>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* License Key Pool Manager Modal */}
+      {keysTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="keys-modal-title"
+          onMouseDown={keysDismiss.onMouseDown}
+          onClick={keysDismiss.onClick}
+          className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-md overflow-y-auto"
+        >
+          <div className="relative w-full max-w-2xl rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl my-8 max-h-[90vh] overflow-y-auto text-xs">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-4">
+              <div>
+                <h3 id="keys-modal-title" className="text-base font-bold text-white flex items-center gap-2">
+                  <Key className="h-4 w-4 text-amber-400" />
+                  <span>License Keys Manager</span>
+                </h3>
+                <p className="text-slate-400 mt-0.5">{keysTarget.title}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setKeysTarget(null)}
+                aria-label="Close keys manager"
+                className="text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {keysError && (
+              <div className="mb-4 rounded-lg border border-rose-500/40 bg-rose-950/40 p-2.5 text-rose-300">
+                {keysError}
+              </div>
+            )}
+
+            <form onSubmit={handleImportKeys} className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-3 mb-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor="keys-import-area" className="font-semibold text-slate-200">
+                  Import Pre-Generated Keys (one per line or comma-separated)
+                </label>
+                <div className="flex items-center gap-2">
+                  <label htmlFor="keys-max-act" className="text-slate-400">
+                    Max Activations:
+                  </label>
+                  <input
+                    id="keys-max-act"
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={keysMaxActivations}
+                    onChange={(e) => setKeysMaxActivations(Number(e.target.value) || 3)}
+                    className="w-16 rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 font-mono text-white"
+                  />
+                </div>
+              </div>
+              <textarea
+                id="keys-import-area"
+                rows={3}
+                value={keysImportText}
+                onChange={(e) => setKeysImportText(e.target.value)}
+                placeholder="PRO-XXXX-1111&#10;PRO-XXXX-2222"
+                className="w-full rounded-lg border border-slate-800 bg-slate-900 p-2.5 font-mono text-cyan-200 placeholder-slate-500 focus:border-cyan-500 focus:outline-none"
+              />
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={keysBusy || !keysImportText.trim()}
+                  className="rounded-lg bg-amber-500 px-4 py-1.5 font-bold text-slate-950 hover:bg-amber-400 disabled:opacity-50 cursor-pointer"
+                >
+                  Import Keys into Pool
+                </button>
+              </div>
+            </form>
+
+            {keysLoading ? (
+              <div className="py-6 text-center text-slate-400">
+                <Loader2 className="h-5 w-5 animate-spin mx-auto mb-1" />
+                Loading keys...
+              </div>
+            ) : (
+              <div className="space-y-5">
+                <div>
+                  <h4 className="font-semibold text-slate-200 mb-2">
+                    Key Pool ({poolKeys.filter((k) => k.status === 'available').length} available / {poolKeys.length} total)
+                  </h4>
+                  {poolKeys.length === 0 ? (
+                    <p className="text-slate-500">No pooled keys uploaded yet (orders auto-generate KEY-... fallback).</p>
+                  ) : (
+                    <div className="max-h-44 overflow-y-auto space-y-1.5 pr-1">
+                      {poolKeys.map((pk) => (
+                        <div
+                          key={pk.id}
+                          className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2"
+                        >
+                          <div className="font-mono text-slate-200">{pk.licenseKey}</div>
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                                pk.status === 'available'
+                                  ? 'bg-emerald-500/15 text-emerald-300'
+                                  : pk.status === 'assigned'
+                                  ? 'bg-cyan-500/15 text-cyan-300'
+                                  : 'bg-rose-500/15 text-rose-300'
+                              }`}
+                            >
+                              {pk.status}
+                            </span>
+                            {pk.status !== 'revoked' && (
+                              <button
+                                type="button"
+                                disabled={keysBusy}
+                                onClick={() => handleKeyAction(pk.id, 'revoke')}
+                                className="inline-flex items-center gap-1 rounded border border-rose-500/40 px-2 py-0.5 text-[10px] font-semibold text-rose-300 hover:bg-rose-950/50 cursor-pointer"
+                              >
+                                <Ban className="h-3 w-3" /> Revoke
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <h4 className="font-semibold text-slate-200 mb-2">Issued Keys ({issuedKeys.length})</h4>
+                  {issuedKeys.length === 0 ? (
+                    <p className="text-slate-500">No license keys issued to buyers yet.</p>
+                  ) : (
+                    <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
+                      {issuedKeys.map((ik) => (
+                        <div
+                          key={ik.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2"
+                        >
+                          <div>
+                            <div className="font-mono font-bold text-amber-300">{ik.licenseKey}</div>
+                            <div className="text-[11px] text-slate-400">
+                              {ik.buyerEmailMasked} • {ik.orderId} • Activations: {ik.activationsCount}/{ik.maxActivations}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={keysBusy}
+                              onClick={() => handleKeyAction(ik.id, 'reset')}
+                              className="inline-flex items-center gap-1 rounded border border-slate-700 px-2 py-1 text-[10px] font-semibold text-slate-200 hover:text-white cursor-pointer"
+                            >
+                              <RotateCcw className="h-3 w-3" /> Reset
+                            </button>
+                            {ik.status !== 'revoked' && (
+                              <button
+                                type="button"
+                                disabled={keysBusy}
+                                onClick={() => handleKeyAction(ik.id, 'revoke')}
+                                className="inline-flex items-center gap-1 rounded border border-rose-500/40 px-2 py-1 text-[10px] font-semibold text-rose-300 hover:bg-rose-950/50 cursor-pointer"
+                              >
+                                <Ban className="h-3 w-3" /> Revoke
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

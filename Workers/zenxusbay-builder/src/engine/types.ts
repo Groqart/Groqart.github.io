@@ -263,6 +263,8 @@ export interface ProductSku {
   isPlaceholder?: boolean;
   deliveryType?: string;
   version?: string;
+  defaultTierId?: string;
+  licenseTiers?: Array<{ id: string; name: string; priceUSD: number; description?: string }>;
   analytics: {
     views: number;
     addToCartRate: number;

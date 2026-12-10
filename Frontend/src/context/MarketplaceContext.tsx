@@ -84,7 +84,8 @@ interface MarketplaceContextType {
   ) => void;
   createPaymentCheckout: (
     buyerEmail: string,
-    overrideCurrency?: CryptoCurrency
+    overrideCurrency?: CryptoCurrency,
+    promoCode?: string
   ) => Promise<{ ok: boolean; error?: string; invoiceUrl?: string }>;
   requestMagicLink: (
     email: string,
@@ -361,7 +362,8 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
 
   const createPaymentCheckout = async (
     buyerEmailInput: string,
-    overrideCurrency?: CryptoCurrency
+    overrideCurrency?: CryptoCurrency,
+    promoCode?: string
   ) => {
     if (!pendingCheckout) {
       return { ok: false, error: 'No product selected for checkout' };
@@ -377,6 +379,7 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
 
     const chosenCurrency = overrideCurrency || pendingCheckout.cryptoCurrency;
     const payCurrency = getPayCurrencyTicker(chosenCurrency);
+    const normalizedPromo = promoCode?.trim().toUpperCase();
 
     try {
       const res = await fetch(`${API_BASE}/api/create-payment`, {
@@ -387,6 +390,7 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
           buyer_email: email,
           pay_currency: payCurrency,
           tier_id: pendingCheckout.selectedTier?.id,
+          promo_code: normalizedPromo || undefined,
         }),
       });
       const data = await res.json();

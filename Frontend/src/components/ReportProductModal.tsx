@@ -7,6 +7,9 @@ import { useModalDismiss } from '../utils/useModalDismiss';
 interface ReportProductModalProps {
   productId: string;
   productTitle: string;
+  orderId?: string;
+  orderAccessToken?: string;
+  onSubmitted?: () => void;
   onClose: () => void;
 }
 
@@ -18,13 +21,25 @@ const REPORT_REASONS = [
   'Other issue',
 ];
 
+const DISPUTE_REASONS = [
+  'Payment or invoice confirmation issue',
+  'Broken or missing download / archive',
+  'License key invalid or already used',
+  'Product does not match description',
+  'Other order issue',
+];
+
 export const ReportProductModal: React.FC<ReportProductModalProps> = ({
   productId,
   productTitle,
+  orderId,
+  orderAccessToken,
+  onSubmitted,
   onClose,
 }) => {
   const { user, authToken, showToast } = useMarketplace();
-  const [reason, setReason] = useState(REPORT_REASONS[0]);
+  const reasonOptions = orderId ? DISPUTE_REASONS : REPORT_REASONS;
+  const [reason, setReason] = useState(reasonOptions[0]);
   const [details, setDetails] = useState('');
   const [reporterEmail, setReporterEmail] = useState(user?.email || '');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -39,22 +54,37 @@ export const ReportProductModal: React.FC<ReportProductModalProps> = ({
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (authToken) headers.Authorization = `Bearer ${authToken}`;
 
-      const res = await fetch(`${API_BASE}/api/reports`, {
+      const endpoint = orderId
+        ? `${API_BASE}/api/orders/${encodeURIComponent(orderId)}/dispute`
+        : `${API_BASE}/api/reports`;
+
+      const payload = orderId
+        ? {
+            reason,
+            details: details.trim(),
+            ...(orderAccessToken ? { token: orderAccessToken } : {}),
+          }
+        : {
+            product_id: productId,
+            reason,
+            details: details.trim(),
+            reporter_email: reporterEmail.trim(),
+          };
+
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers,
-        body: JSON.stringify({
-          product_id: productId,
-          reason,
-          details: details.trim(),
-          reporter_email: reporterEmail.trim(),
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) {
-        setErrorMsg(data.error || 'Could not submit report');
+        setErrorMsg(data.error || 'Could not submit request');
         return;
       }
-      showToast('Report submitted to Trust & Safety team');
+      showToast(
+        orderId ? 'Order dispute opened for admin review' : 'Report submitted to Trust & Safety team'
+      );
+      onSubmitted?.();
       onClose();
     } catch {
       setErrorMsg('Network error submitting report');
@@ -77,7 +107,7 @@ export const ReportProductModal: React.FC<ReportProductModalProps> = ({
           <div className="flex items-center gap-2">
             <Flag className="h-4 w-4 text-rose-400" />
             <h3 id="report-modal-title" className="text-base font-bold text-white">
-              Report Listing
+              {orderId ? 'Open Order Dispute' : 'Report Listing'}
             </h3>
           </div>
           <button
@@ -91,7 +121,16 @@ export const ReportProductModal: React.FC<ReportProductModalProps> = ({
         </div>
 
         <p className="text-xs text-slate-400 mb-4">
-          Reporting <strong className="text-slate-200">{productTitle}</strong> to NexusByte moderation.
+          {orderId ? (
+            <>
+              Opening dispute for order <strong className="font-mono text-slate-200">{orderId}</strong>{' '}
+              (<strong className="text-slate-200">{productTitle}</strong>) with ZenxusBay Trust &amp; Safety.
+            </>
+          ) : (
+            <>
+              Reporting <strong className="text-slate-200">{productTitle}</strong> to ZenxusBay moderation.
+            </>
+          )}
         </p>
 
         {errorMsg && (
@@ -112,7 +151,7 @@ export const ReportProductModal: React.FC<ReportProductModalProps> = ({
               onChange={(e) => setReason(e.target.value)}
               className="w-full rounded-xl border border-slate-800 bg-slate-950 px-3 py-2.5 text-white focus:border-cyan-500 focus:outline-none"
             >
-              {REPORT_REASONS.map((r) => (
+              {reasonOptions.map((r) => (
                 <option key={r} value={r}>
                   {r}
                 </option>
@@ -120,7 +159,7 @@ export const ReportProductModal: React.FC<ReportProductModalProps> = ({
             </select>
           </div>
 
-          {!user && (
+          {!orderId && !user && (
             <div>
               <label htmlFor="report-email" className="font-semibold text-slate-300 block mb-1.5">
                 Your Email *
@@ -146,7 +185,7 @@ export const ReportProductModal: React.FC<ReportProductModalProps> = ({
               rows={3}
               value={details}
               onChange={(e) => setDetails(e.target.value)}
-              placeholder="Provide context, order ID, or reproduction notes..."
+              placeholder="Provide context, transaction hash, or reproduction notes..."
               className="w-full rounded-xl border border-slate-800 bg-slate-950 px-3.5 py-2.5 text-white placeholder-slate-500 focus:border-cyan-500 focus:outline-none"
             />
           </div>
@@ -165,7 +204,7 @@ export const ReportProductModal: React.FC<ReportProductModalProps> = ({
               className="flex items-center gap-2 rounded-xl bg-rose-500 px-5 py-2 font-bold text-white hover:bg-rose-400 disabled:opacity-50 cursor-pointer"
             >
               {isSubmitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              <span>Submit Report</span>
+              <span>{orderId ? 'Submit Dispute' : 'Submit Report'}</span>
             </button>
           </div>
         </form>

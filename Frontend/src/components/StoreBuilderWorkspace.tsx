@@ -1,7 +1,8 @@
-import React from 'react';
-import { Store, Sparkles, Wand2, ExternalLink, Settings2 } from 'lucide-react';
+import React, { useState } from 'react';
+import { Store, Sparkles, Wand2, ExternalLink, Settings2, Eye, X, Loader2 } from 'lucide-react';
 import { useMarketplace } from '../context/MarketplaceContext';
 import type { Product } from '../types/marketplace';
+import { API_BASE } from '../utils/apiBase';
 import { MARKETPLACE_DOMAIN } from '../utils/storefrontLogic';
 
 interface StoreBuilderWorkspaceProps {
@@ -11,11 +12,33 @@ interface StoreBuilderWorkspaceProps {
 export const StoreBuilderWorkspace: React.FC<StoreBuilderWorkspaceProps> = ({
   vendorProducts,
 }) => {
-  const { vendorStore, setIsCreateStoreOpen } = useMarketplace();
+  const { vendorStore, authToken, setIsCreateStoreOpen, showToast } = useMarketplace();
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [draftPreviewUrl, setDraftPreviewUrl] = useState<string | null>(null);
 
   const builderHref = vendorStore
     ? `/builder/?slug=${encodeURIComponent(vendorStore.slug)}&autostart=1`
     : '';
+
+  const handleOpenDraftPreview = async () => {
+    if (!authToken) return;
+    setPreviewLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/vendor/store/draft-preview`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const data = await res.json();
+      if (!res.ok || !data.previewUrl) {
+        showToast(data.error || 'Could not generate draft preview link');
+        return;
+      }
+      setDraftPreviewUrl(`${API_BASE}${data.previewUrl}`);
+    } catch {
+      showToast('Network error preparing draft preview');
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
 
   if (!vendorStore) {
     return (
@@ -55,7 +78,7 @@ export const StoreBuilderWorkspace: React.FC<StoreBuilderWorkspaceProps> = ({
           {vendorStore.name} (@{vendorStore.slug})
         </h2>
         <p className="text-xs text-slate-600 dark:text-slate-400 max-w-md mx-auto">
-          Synced with {vendorProducts.length} digital catalog items. Open the full-screen Store Engine 2.0 workspace, inspect your live storefront, or switch tabs above.
+          Synced with {vendorProducts.length} digital catalog items. Open the full-screen Store Engine 2.0 workspace, inspect your live storefront, or preview unpublished draft changes.
         </p>
       </div>
       <div className="flex flex-wrap items-center justify-center gap-3">
@@ -67,6 +90,19 @@ export const StoreBuilderWorkspace: React.FC<StoreBuilderWorkspaceProps> = ({
           <Wand2 className="h-4 w-4" />
           <span>Open Store Engine 2.0</span>
         </a>
+        <button
+          type="button"
+          disabled={previewLoading}
+          onClick={handleOpenDraftPreview}
+          className="inline-flex items-center gap-2 rounded-xl border border-cyan-500/40 bg-cyan-50 px-4 py-2.5 text-xs font-semibold text-cyan-800 hover:bg-cyan-100 dark:bg-cyan-500/15 dark:text-cyan-300 dark:hover:bg-cyan-500/25 transition disabled:opacity-50 cursor-pointer"
+        >
+          {previewLoading ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Eye className="h-3.5 w-3.5" />
+          )}
+          <span>Preview Draft</span>
+        </button>
         <a
           href={`/s/${encodeURIComponent(vendorStore.slug)}`}
           className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800 transition"
@@ -83,6 +119,48 @@ export const StoreBuilderWorkspace: React.FC<StoreBuilderWorkspaceProps> = ({
           <span>Reconfigure Store</span>
         </button>
       </div>
+
+      {draftPreviewUrl && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Storefront draft preview"
+          className="fixed inset-0 z-[75] flex flex-col bg-slate-950/85 backdrop-blur-md p-4"
+        >
+          <div className="mx-auto flex w-full max-w-6xl items-center justify-between rounded-t-2xl border border-slate-800 bg-slate-900 px-4 py-3 text-xs text-white">
+            <div className="flex items-center gap-2 font-semibold">
+              <Eye className="h-4 w-4 text-cyan-400" />
+              <span>Draft Storefront Preview (@{vendorStore.slug}) — valid 15m</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <a
+                href={draftPreviewUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-3 py-1.5 font-semibold text-slate-200 hover:bg-slate-800"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>Open in New Tab</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => setDraftPreviewUrl(null)}
+                aria-label="Close draft preview"
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+          <div className="mx-auto w-full max-w-6xl flex-1 overflow-hidden rounded-b-2xl border-x border-b border-slate-800 bg-slate-950">
+            <iframe
+              title={`Draft preview for ${vendorStore.slug}`}
+              src={draftPreviewUrl}
+              className="h-full w-full border-0"
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

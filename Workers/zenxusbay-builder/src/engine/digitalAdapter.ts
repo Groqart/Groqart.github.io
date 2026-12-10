@@ -16,6 +16,10 @@ import type {
   StoreNode,
   ThemePresetId,
 } from './types.ts';
+import {
+  normalizeProductLicenseTiers,
+  sanitizeStorefrontHtml as sanitizeSharedStorefrontHtml,
+} from '../../../shared/storefrontRenderer.mjs';
 
 export interface DigitalProductRow {
   id: string;
@@ -29,6 +33,7 @@ export interface DigitalProductRow {
   rating?: number;
   reviewCount?: number;
   status?: string;
+  licenseTiers?: Array<{ id: string; name: string; priceUSD: number; description?: string }> | string;
 }
 
 export interface DigitalTemplateDefinition {
@@ -177,6 +182,9 @@ export function mapDigitalProductToSku(
   const addToCartRate = Number(
     Math.min(28, Math.max(8, (Number(product.rating || 4.8) * 3.1))).toFixed(1),
   );
+  const licenseTiers = normalizeProductLicenseTiers(product.licenseTiers);
+  const defaultTierId = licenseTiers.length > 0 ? licenseTiers[0].id : undefined;
+
   return {
     id: product.id,
     sku: product.id.toUpperCase(),
@@ -195,6 +203,7 @@ export function mapDigitalProductToSku(
     isPlaceholder: false,
     deliveryType: product.deliveryType || 'INSTANT_FILE',
     version: product.version || '1.0.0',
+    ...(licenseTiers.length > 0 ? { licenseTiers, defaultTierId } : {}),
     analytics: {
       views,
       addToCartRate,
@@ -438,42 +447,5 @@ export function applyStorefrontTemplate(
  * preserving structured application/ld+json blocks safely.
  */
 export function sanitizeStorefrontHtml(html: string): string {
-  if (!html || typeof html !== 'string') return '';
-  let clean = html;
-
-  // Replace non-JSON-LD scripts entirely, and neutralize </script inside JSON-LD
-  clean = clean.replace(
-    /<script\b([^>]*)>([\s\S]*?)<\/script>/gi,
-    (_match, attrs: string, body: string) => {
-      if (/type\s*=\s*["']application\/ld\+json["']/i.test(attrs)) {
-        try {
-          const parsed = JSON.parse(body);
-          return `<script type="application/ld+json">${JSON.stringify(parsed).replace(/</g, '\\u003c')}</script>`;
-        } catch {
-          return '';
-        }
-      }
-      return '';
-    },
-  );
-
-  // Remove dangerous tags (iframe, object, embed, base, meta http-equiv)
-  clean = clean.replace(/<(iframe|object|embed|applet|base)\b[\s\S]*?<\/\1>/gi, '');
-  clean = clean.replace(/<(iframe|object|embed|applet|base)\b[^>]*\/?>/gi, '');
-  clean = clean.replace(/<meta\b[^>]*http-equiv\s*=[^>]*>/gi, '');
-
-  // Remove inline event handlers (onclick=, onload=, onerror=, etc.)
-  clean = clean.replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-
-  // Neutralize javascript:/vbscript:/data:text/html URIs in href/src/action
-  clean = clean.replace(
-    /\s(href|src|action|formaction)\s*=\s*(["'])\s*(javascript:|vbscript:|data:text\/html)[^"']*\2/gi,
-    ' $1="#"',
-  );
-
-  // Neutralize CSS expressions or url(javascript:)
-  clean = clean.replace(/expression\s*\([^)]*\)/gi, 'none');
-  clean = clean.replace(/url\s*\(\s*['"]?\s*javascript:[^)]*\)/gi, 'none');
-
-  return clean;
+  return sanitizeSharedStorefrontHtml(html);
 }

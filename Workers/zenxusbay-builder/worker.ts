@@ -17,17 +17,22 @@ import type {
   StoreDocument,
 } from './src/engine/types.ts';
 import {
+  calculateAiCostCents,
+  checkBoundedRateLimit,
   getBuilderSecurityHeaders,
   maskWorkerError,
+  parseAiMarkupMultiplier,
   resolveBuilderCorsOrigin,
+  resolveOpenRouterPlatformModel,
   stripRuntimeConfigFromDoc,
+  validateSafeAiBaseUrl,
 } from './src/engine/workerSecurity.ts';
 
 interface D1PreparedStatement {
   bind(...values: unknown[]): D1PreparedStatement;
   first<T = Record<string, unknown>>(colName?: string): Promise<T | null>;
   all<T = Record<string, unknown>>(): Promise<{ results: T[] }>;
-  run(): Promise<{ success: boolean }>;
+  run(): Promise<{ success: boolean; meta?: { changes?: number } }>;
 }
 
 interface D1Database {
@@ -41,12 +46,46 @@ interface Fetcher {
 export interface BuilderEnv {
   ASSETS: Fetcher;
   DB: D1Database;
+  BACKEND?: Fetcher;
   JWT_SECRET?: string;
   APP_URL?: string;
   APP_DOMAIN?: string;
   ALLOWED_ORIGIN?: string;
   ALLOW_DEV_ORIGINS?: string;
   ENVIRONMENT?: string;
+  OPENROUTER_API_KEY?: string;
+  OPENROUTER_AI_MODEL?: string;
+  AI_MARKUP_MULTIPLIER?: string;
+  OPENROUTER_HTTP_REFERER?: string;
+  OPENROUTER_APP_TITLE?: string;
+}
+
+const BUILDER_RATE_LIMIT_MAP = new Map<string, number[]>();
+
+function applyBuilderRateLimit(
+  request: Request,
+  routeKey: string,
+  cors: Record<string, string>,
+  maxRequests = 30,
+  windowMs = 60_000,
+): Response | null {
+  const ip =
+    String(request.headers.get('CF-Connecting-IP') || '')
+      .split(',')[0]
+      .trim() || 'unknown';
+  const rate = checkBoundedRateLimit(BUILDER_RATE_LIMIT_MAP, `${routeKey}:${ip}`, {
+    maxRequests,
+    windowMs,
+    maxEntries: 5000,
+  });
+  if (!rate.allowed) {
+    return jsonRes(
+      { error: `Too many requests. Please retry in ${rate.retryAfterSec}s.` },
+      429,
+      { ...cors, 'Retry-After': String(rate.retryAfterSec) },
+    );
+  }
+  return null;
 }
 
 interface StoreRow {
@@ -172,13 +211,13 @@ async function loadStoreAndAuthorize(
 async function loadLiveCatalogForStore(db: D1Database, store: StoreRow): Promise<ProductSku[]> {
   const { results } = await db
     .prepare(
-      `SELECT id, title, category, price_cents, preview_media_url, delivery_type, version, status
+      `SELECT id, title, category, price_cents, preview_media_url, delivery_type, version, status, license_tiers_json
        FROM products
        WHERE (store_id = ? OR seller_id = ?) AND status != 'archived'
        ORDER BY created_at DESC`,
     )
     .bind(store.id, store.owner_id)
-    .all<ProductDbRow>();
+    .all<ProductDbRow & { license_tiers_json?: string | null }>();
 
   return (results || []).map((row, idx) => {
     const productRow: DigitalProductRow = {
@@ -192,6 +231,7 @@ async function loadLiveCatalogForStore(db: D1Database, store: StoreRow): Promise
         : 'INSTANT_FILE',
       version: row.version || '1.0.0',
       status: row.status || 'published',
+      licenseTiers: row.license_tiers_json || undefined,
     };
     return mapDigitalProductToSku(productRow, idx);
   });
@@ -288,6 +328,437 @@ async function ensureStorefrontBuild(
     publishedAt: now,
     updatedAt: now,
   };
+}
+
+async function syncSellerCreditBatchesBuilder(
+  db: D1Database,
+  sellerId: string,
+  nowMs = Date.now(),
+): Promise<number> {
+  const nowIso = new Date(nowMs).toISOString();
+  const { results: expiredRows } = await db
+    .prepare(
+      'SELECT id, remaining_cents, expires_at FROM credit_batches WHERE seller_id = ? AND remaining_cents > 0 AND expires_at <= ?',
+    )
+    .bind(sellerId, nowIso)
+    .all<{ id: string; remaining_cents: number; expires_at: string }>()
+    .catch(() => ({ results: [] }));
+
+  for (const batch of expiredRows || []) {
+    const expiredAmount = Number(batch.remaining_cents || 0);
+    if (expiredAmount <= 0) continue;
+    await db.prepare('UPDATE credit_batches SET remaining_cents = 0 WHERE id = ?').bind(batch.id).run();
+    await db
+      .prepare(
+        `INSERT INTO credit_ledger (id, seller_id, type, amount_cents, meta_json, created_at)
+         VALUES (?, ?, 'expiry', ?, ?, ?)`,
+      )
+      .bind(
+        `cleg_${crypto.randomUUID().slice(0, 12)}`,
+        sellerId,
+        -expiredAmount,
+        JSON.stringify({ batchId: batch.id, expiredAt: batch.expires_at }),
+        nowIso,
+      )
+      .run();
+  }
+
+  const sumRow = await db
+    .prepare(
+      'SELECT COALESCE(SUM(remaining_cents), 0) AS total FROM credit_batches WHERE seller_id = ? AND remaining_cents > 0 AND expires_at > ?',
+    )
+    .bind(sellerId, nowIso)
+    .first<{ total: number }>()
+    .catch(() => null);
+
+  const totalCents = Math.max(0, Number(sumRow?.total || 0));
+  await db.prepare('UPDATE sellers SET credits_cents = ? WHERE id = ?').bind(totalCents, sellerId).run();
+  return totalCents;
+}
+
+async function consumeCreditsFifoBuilder(
+  db: D1Database,
+  sellerId: string,
+  requestedCents: number,
+  meta: Record<string, unknown>,
+  nowMs = Date.now(),
+): Promise<{ chargedCents: number; remainingCreditsCents: number }> {
+  await syncSellerCreditBatchesBuilder(db, sellerId, nowMs);
+  const nowIso = new Date(nowMs).toISOString();
+  const target = Math.max(0, Math.round(Number(requestedCents || 0)));
+  if (target <= 0) {
+    const row = await db.prepare('SELECT credits_cents FROM sellers WHERE id = ?').bind(sellerId).first<{ credits_cents: number }>();
+    return { chargedCents: 0, remainingCreditsCents: Number(row?.credits_cents || 0) };
+  }
+
+  let remaining = target;
+  let chargedCents = 0;
+
+  for (let pass = 0; pass < 5 && remaining > 0; pass++) {
+    const { results: batches } = await db
+      .prepare(
+        'SELECT id, remaining_cents FROM credit_batches WHERE seller_id = ? AND remaining_cents > 0 AND expires_at > ? ORDER BY expires_at ASC, created_at ASC',
+      )
+      .bind(sellerId, nowIso)
+      .all<{ id: string; remaining_cents: number }>();
+
+    if (!batches || batches.length === 0) break;
+    let madeProgress = false;
+
+    for (const batch of batches) {
+      if (remaining <= 0) break;
+      const avail = Number(batch.remaining_cents || 0);
+      if (avail <= 0) continue;
+      const take = Math.min(avail, remaining);
+      const upd = await db
+        .prepare(
+          'UPDATE credit_batches SET remaining_cents = remaining_cents - ? WHERE id = ? AND remaining_cents >= ? AND expires_at > ?',
+        )
+        .bind(take, batch.id, take, nowIso)
+        .run();
+      if (Number(upd?.meta?.changes ?? (upd?.success ? 1 : 0)) === 1) {
+        remaining -= take;
+        chargedCents += take;
+        madeProgress = true;
+      }
+    }
+    if (!madeProgress) break;
+  }
+
+  if (chargedCents > 0) {
+    await db
+      .prepare(
+        `INSERT INTO credit_ledger (id, seller_id, type, amount_cents, meta_json, created_at)
+         VALUES (?, ?, 'ai_usage', ?, ?, ?)`,
+      )
+      .bind(
+        `cleg_${crypto.randomUUID().slice(0, 12)}`,
+        sellerId,
+        -chargedCents,
+        JSON.stringify(meta || {}),
+        nowIso,
+      )
+      .run();
+  }
+
+  const remainingCreditsCents = await syncSellerCreditBatchesBuilder(db, sellerId, nowMs);
+  return { chargedCents, remainingCreditsCents };
+}
+
+function buildOpenAiAiPayload(requestedModel: string, aiReq: Record<string, unknown>): Record<string, unknown> {
+  const rawMsgs = Array.isArray(aiReq?.messages) ? (aiReq.messages as Array<Record<string, unknown>>) : [];
+  const messages: Array<Record<string, unknown>> = [];
+  if (typeof aiReq?.systemPrompt === 'string' && aiReq.systemPrompt.trim()) {
+    messages.push({ role: 'system', content: aiReq.systemPrompt.trim() });
+  }
+  for (const m of rawMsgs) {
+    const role = m?.role === 'assistant' ? 'assistant' : m?.role === 'system' ? 'system' : 'user';
+    messages.push({ role, content: String(m?.content || '') });
+  }
+  const payload: Record<string, unknown> = {
+    model: requestedModel,
+    messages,
+    temperature: typeof aiReq?.temperature === 'number' ? aiReq.temperature : 0.25,
+    max_tokens: typeof aiReq?.maxTokens === 'number' ? aiReq.maxTokens : 4096,
+  };
+  if (aiReq?.jsonSchema) {
+    payload.response_format = { type: 'json_object' };
+  }
+  return payload;
+}
+
+async function handleBuilderAiCompleteDirect(
+  request: Request,
+  env: BuilderEnv,
+  cors: Record<string, string>,
+): Promise<Response> {
+  const auth = await authenticateRequest(request, env);
+  if (!auth.user) {
+    return jsonRes({ error: auth.errorMsg }, auth.errorStatus || 401, cors);
+  }
+  const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+  if (typeof body?.slug === 'string' && body.slug.trim()) {
+    const slug = normalizeSlug(body.slug);
+    const storeRow = await env.DB
+      .prepare('SELECT id, owner_id FROM stores WHERE LOWER(slug) = ? LIMIT 1')
+      .bind(slug)
+      .first<{ id: string; owner_id: string }>();
+    if (!storeRow) {
+      return jsonRes({ error: 'Storefront not found.' }, 404, cors);
+    }
+    if (storeRow.owner_id !== auth.user.sub && auth.user.role !== 'admin') {
+      return jsonRes({ error: 'Forbidden: you do not own this storefront.' }, 403, cors);
+    }
+  }
+
+  const apiKey = typeof body?.apiKey === 'string' ? body.apiKey.trim() : '';
+  const explicitMode =
+    body?.mode === 'byok' || (body?.mode !== 'platform_credits' && Boolean(apiKey))
+      ? 'byok'
+      : 'platform_credits';
+  const aiReq = (body?.request && typeof body.request === 'object' ? body.request : {}) as Record<string, unknown>;
+  const expectJson = Boolean(aiReq?.jsonSchema);
+
+  if (explicitMode === 'byok') {
+    if (!apiKey) {
+      return jsonRes({ error: 'Your own API key is required when using BYOK mode.' }, 400, cors);
+    }
+    const provider = String(body?.provider || 'gemini');
+    const requestedModel = String(body?.model || 'gemini-2.5-flash').trim();
+
+    if (provider === 'openai' || provider === 'openrouter') {
+      let endpoint = 'https://openrouter.ai/api/v1/chat/completions';
+      if (provider === 'openai') {
+        const safeBase = validateSafeAiBaseUrl(body?.baseUrl, 'https://api.openai.com/v1');
+        if (!safeBase.ok) {
+          return jsonRes({ error: safeBase.error }, 400, cors);
+        }
+        endpoint = `${safeBase.url}/chat/completions`;
+      }
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(buildOpenAiAiPayload(requestedModel, aiReq)),
+        signal: AbortSignal.timeout(15_000),
+      });
+      const raw = (await res.json().catch(() => ({}))) as {
+        error?: { message?: string };
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      if (!res.ok) {
+        return jsonRes({ error: raw?.error?.message || `AI upstream returned ${res.status}` }, 502, cors);
+      }
+      const text = String(raw?.choices?.[0]?.message?.content || '');
+      let jsonVal: unknown;
+      if (expectJson) {
+        try {
+          jsonVal = JSON.parse(text);
+        } catch {
+          // ignore
+        }
+      }
+      return jsonRes(
+        { text, json: jsonVal, toolCalls: [], provider, mode: 'byok', model: requestedModel, usedServerFallback: false },
+        200,
+        cors,
+      );
+    }
+
+    if (provider === 'anthropic') {
+      const jsonSchema = aiReq?.jsonSchema as Record<string, unknown> | undefined;
+      const systemText = [
+        typeof aiReq?.systemPrompt === 'string' ? aiReq.systemPrompt : '',
+        jsonSchema ? `Respond strictly with valid JSON matching this schema:\n${JSON.stringify(jsonSchema.schema)}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+      const rawMsgs = Array.isArray(aiReq?.messages) ? (aiReq.messages as Array<Record<string, unknown>>) : [];
+      const res = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model: requestedModel,
+          max_tokens: typeof aiReq?.maxTokens === 'number' ? aiReq.maxTokens : 4096,
+          ...(systemText ? { system: systemText } : {}),
+          messages: rawMsgs.map((m) => ({
+            role: m?.role === 'assistant' ? 'assistant' : 'user',
+            content: String(m?.content || ''),
+          })),
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      const raw = (await res.json().catch(() => ({}))) as {
+        error?: { message?: string };
+        content?: Array<{ type?: string; text?: string }>;
+      };
+      if (!res.ok) {
+        return jsonRes({ error: raw?.error?.message || `Anthropic returned ${res.status}` }, 502, cors);
+      }
+      const text = Array.isArray(raw?.content)
+        ? raw.content
+            .filter((b) => b?.type === 'text')
+            .map((b) => String(b.text || ''))
+            .join('\n')
+        : '';
+      return jsonRes(
+        { text, toolCalls: [], provider: 'anthropic', mode: 'byok', model: requestedModel, usedServerFallback: false },
+        200,
+        cors,
+      );
+    }
+
+    const geminiModel = requestedModel.startsWith('gemini-') ? requestedModel : 'gemini-2.5-flash';
+    const rawMsgs = Array.isArray(aiReq?.messages) ? (aiReq.messages as Array<Record<string, unknown>>) : [];
+    const contents = rawMsgs.map((m) => {
+      const parts: Array<Record<string, unknown>> = [];
+      const imgs = Array.isArray(m?.images) ? (m.images as Array<Record<string, unknown>>) : [];
+      for (const img of imgs) {
+        parts.push({ inlineData: { mimeType: img.mimeType, data: img.dataBase64 } });
+      }
+      parts.push({ text: String(m?.content || '') });
+      return { role: m?.role === 'assistant' ? 'model' : 'user', parts };
+    });
+    const payload: Record<string, unknown> = {
+      contents,
+      generationConfig: {
+        ...(typeof aiReq?.maxTokens === 'number' ? { maxOutputTokens: aiReq.maxTokens } : {}),
+        ...(expectJson ? { responseMimeType: 'application/json' } : {}),
+      },
+    };
+    if (typeof aiReq?.systemPrompt === 'string' && aiReq.systemPrompt) {
+      payload.systemInstruction = { parts: [{ text: aiReq.systemPrompt }] };
+    }
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    const raw = (await res.json().catch(() => ({}))) as {
+      error?: { message?: string };
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    if (!res.ok) {
+      return jsonRes({ error: raw?.error?.message || `Gemini API returned ${res.status}` }, 502, cors);
+    }
+    const text = String(raw?.candidates?.[0]?.content?.parts?.[0]?.text || '');
+    let jsonVal: unknown;
+    if (expectJson) {
+      try {
+        jsonVal = JSON.parse(text);
+      } catch {
+        // ignore
+      }
+    }
+    return jsonRes(
+      { text, json: jsonVal, toolCalls: [], provider: 'gemini', mode: 'byok', model: geminiModel, usedServerFallback: false },
+      200,
+      cors,
+    );
+  }
+
+  const sellerRow = await env.DB
+    .prepare('SELECT id FROM sellers WHERE id = ? LIMIT 1')
+    .bind(String(auth.user.sub))
+    .first<{ id: string }>();
+
+  if (!sellerRow) {
+    return jsonRes(
+      {
+        error: 'No prepaid credits available. Complete onboarding & top up credits, or provide your own BYOK API key.',
+        code: 'INSUFFICIENT_CREDITS',
+      },
+      402,
+      cors,
+    );
+  }
+
+  const currentCreditsCents = await syncSellerCreditBatchesBuilder(env.DB, sellerRow.id);
+  if (currentCreditsCents <= 0) {
+    return jsonRes(
+      {
+        error: 'Insufficient prepaid credits. Top up credits in Vendor Studio or switch to your own BYOK key.',
+        code: 'INSUFFICIENT_CREDITS',
+        creditsCents: currentCreditsCents,
+      },
+      402,
+      cors,
+    );
+  }
+
+  const openRouterKey = String(env.OPENROUTER_API_KEY || '').trim();
+  if (!openRouterKey) {
+    return jsonRes(
+      {
+        error: 'OPENROUTER_API_KEY is not configured on the server. Provide your own BYOK key in AI Settings to continue.',
+      },
+      503,
+      cors,
+    );
+  }
+
+  const requestedModel = resolveOpenRouterPlatformModel(body?.model, env.OPENROUTER_AI_MODEL);
+  const payload = {
+    ...buildOpenAiAiPayload(requestedModel, aiReq),
+    usage: { include: true },
+  };
+  const referer = String(env.OPENROUTER_HTTP_REFERER || env.APP_URL || `https://${env.APP_DOMAIN || 'nexusbyte.de5.net'}`);
+  const title = String(env.OPENROUTER_APP_TITLE || 'ZenxusBay Store Engine');
+
+  const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${openRouterKey}`,
+      'HTTP-Referer': referer,
+      'X-Title': title,
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(15_000),
+  });
+  const raw = (await res.json().catch(() => ({}))) as {
+    error?: { message?: string };
+    choices?: Array<{ message?: { content?: string } }>;
+    usage?: { prompt_tokens?: number; completion_tokens?: number; cost?: number };
+  };
+  if (!res.ok) {
+    return jsonRes({ error: raw?.error?.message || `OpenRouter returned ${res.status}` }, 502, cors);
+  }
+
+  const text = String(raw?.choices?.[0]?.message?.content || '');
+  let jsonVal: unknown;
+  if (expectJson) {
+    try {
+      jsonVal = JSON.parse(text);
+    } catch {
+      // ignore
+    }
+  }
+
+  const markupMultiplier = parseAiMarkupMultiplier(env.AI_MARKUP_MULTIPLIER);
+  const { costCents, costSource } = calculateAiCostCents({
+    costUsd: raw?.usage?.cost,
+    promptTokens: raw?.usage?.prompt_tokens,
+    completionTokens: raw?.usage?.completion_tokens,
+    markupMultiplier,
+  });
+
+  const billed = await consumeCreditsFifoBuilder(env.DB, sellerRow.id, costCents, {
+    provider: 'openrouter',
+    model: requestedModel,
+    promptTokens: raw?.usage?.prompt_tokens ?? null,
+    completionTokens: raw?.usage?.completion_tokens ?? null,
+    providerCostUsd: raw?.usage?.cost ?? null,
+    costSource,
+    markupMultiplier,
+    actualCostCents: costCents,
+  });
+
+  return jsonRes(
+    {
+      text,
+      json: jsonVal,
+      toolCalls: [],
+      provider: 'openrouter',
+      mode: 'platform_credits',
+      model: requestedModel,
+      chargedCents: billed.chargedCents,
+      remainingCreditsCents: billed.remainingCreditsCents,
+      costSource,
+    },
+    200,
+    cors,
+  );
 }
 
 
@@ -388,7 +859,26 @@ export default {
           );
         }
 
+        if (pathname === '/builder/api/ai/complete' && request.method === 'POST') {
+          const limited = applyBuilderRateLimit(request, 'builder:ai', cors, 20, 60_000);
+          if (limited) return limited;
+          if (env.BACKEND) {
+            const upstreamRes = await env.BACKEND.fetch(request);
+            const headers = new Headers(upstreamRes.headers);
+            for (const [k, v] of Object.entries(cors)) headers.set(k, v);
+            for (const [k, v] of Object.entries(getBuilderSecurityHeaders(true))) headers.set(k, v);
+            return new Response(upstreamRes.body, {
+              status: upstreamRes.status,
+              statusText: upstreamRes.statusText,
+              headers,
+            });
+          }
+          return handleBuilderAiCompleteDirect(request, env, cors);
+        }
+
         if (pathname === '/builder/api/apply-template' && request.method === 'POST') {
+          const limited = applyBuilderRateLimit(request, 'builder:apply-template', cors, 20, 60_000);
+          if (limited) return limited;
           const auth = await authenticateRequest(request, env);
           if (!auth.user) {
             return jsonRes({ error: auth.errorMsg }, auth.errorStatus || 401, cors);
@@ -467,6 +957,8 @@ export default {
         }
 
         if (pathname === '/builder/api/save-draft' && request.method === 'POST') {
+          const limited = applyBuilderRateLimit(request, 'builder:save-draft', cors, 45, 60_000);
+          if (limited) return limited;
           const auth = await authenticateRequest(request, env);
           if (!auth.user) {
             return jsonRes({ error: auth.errorMsg }, auth.errorStatus || 401, cors);
@@ -512,6 +1004,8 @@ export default {
         }
 
         if (pathname === '/builder/api/publish' && request.method === 'POST') {
+          const limited = applyBuilderRateLimit(request, 'builder:publish', cors, 20, 60_000);
+          if (limited) return limited;
           const auth = await authenticateRequest(request, env);
           if (!auth.user) {
             return jsonRes({ error: auth.errorMsg }, auth.errorStatus || 401, cors);

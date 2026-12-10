@@ -5,6 +5,26 @@ export function isDevSandboxEnabled(env) {
   );
 }
 
+export function isWalletConnectEnabled(env) {
+  return isDevSandboxEnabled(env);
+}
+
+const GUARD_EVM_ADDRESS_RE = /^0x[a-fA-F0-9]{40}$/;
+
+export function isValidWorkerWallet(raw, env = null) {
+  const w = String(raw || '').trim();
+  if (!w) return false;
+  if (w.toLowerCase() === '0xadmin') {
+    return isDevSandboxEnabled(env);
+  }
+  return (
+    GUARD_EVM_ADDRESS_RE.test(w) ||
+    /^(EQ|UQ)[A-Za-z0-9_-]{46}$/.test(w) ||
+    /^(bc1|[13])[a-zA-HJ-NP-Z0-9]{25,62}$/.test(w) ||
+    /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(w)
+  );
+}
+
 export function isDevOriginsEnabled(env) {
   return (
     String(env?.ALLOW_DEV_ORIGINS || '').trim().toLowerCase() === 'true' ||
@@ -225,6 +245,143 @@ export async function verifyDomainDnsRecords(
       cnameTarget,
       message: 'DNS resolver lookup timed out. Please retry in a few minutes.',
     };
+  }
+}
+
+export function hasCloudflareSaasConfig(env) {
+  return Boolean(String(env?.CF_ZONE_ID || '').trim() && String(env?.CF_API_TOKEN || '').trim());
+}
+
+export async function ensureCloudflareCustomHostname(hostnameRaw, env, fetchImpl = fetch) {
+  const hostname = String(hostnameRaw || '').trim().toLowerCase();
+  if (!hostname) {
+    return { ok: false, configured: false, hostnameId: null, sslStatus: 'none', status: 'none', error: 'Missing hostname' };
+  }
+  if (!hasCloudflareSaasConfig(env)) {
+    if (isDevSandboxEnabled(env)) {
+      return {
+        ok: true,
+        configured: false,
+        hostnameId: null,
+        sslStatus: 'active',
+        status: 'active',
+        message: 'Custom hostname simulated in sandbox mode.',
+      };
+    }
+    return {
+      ok: false,
+      configured: false,
+      hostnameId: null,
+      sslStatus: 'pending',
+      status: 'pending',
+      error: 'Cloudflare for SaaS (CF_ZONE_ID / CF_API_TOKEN) is not configured.',
+    };
+  }
+
+  const zoneId = String(env.CF_ZONE_ID).trim();
+  const apiToken = String(env.CF_API_TOKEN).trim();
+  const base = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/custom_hostnames`;
+  const headers = {
+    Authorization: `Bearer ${apiToken}`,
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    const lookupRes = await fetchImpl(`${base}?hostname=${encodeURIComponent(hostname)}`, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(10_000),
+    });
+    const lookupData = await lookupRes.json().catch(() => ({}));
+    if (lookupRes.ok && lookupData?.success && Array.isArray(lookupData.result) && lookupData.result.length > 0) {
+      const existing = lookupData.result[0];
+      const sslStatus = existing?.ssl?.status === 'active' && existing?.status === 'active' ? 'active' : 'pending';
+      return {
+        ok: true,
+        configured: true,
+        hostnameId: existing.id || null,
+        sslStatus,
+        status: existing.status || 'pending',
+        message:
+          sslStatus === 'active'
+            ? 'Custom hostname SSL certificate is active.'
+            : `Custom hostname SSL provisioning (${existing?.ssl?.status || 'pending_validation'}).`,
+      };
+    }
+
+    const createRes = await fetchImpl(base, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        hostname,
+        ssl: {
+          method: 'http',
+          type: 'dv',
+          settings: { min_tls_version: '1.2' },
+        },
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const createData = await createRes.json().catch(() => ({}));
+    if (!createRes.ok || !createData?.success || !createData?.result?.id) {
+      const errMsg = createData?.errors?.[0]?.message || `Cloudflare Custom Hostname API returned ${createRes.status}`;
+      return {
+        ok: false,
+        configured: true,
+        hostnameId: null,
+        sslStatus: 'pending',
+        status: 'pending',
+        error: errMsg,
+      };
+    }
+
+    const created = createData.result;
+    const sslStatus = created?.ssl?.status === 'active' && created?.status === 'active' ? 'active' : 'pending';
+    return {
+      ok: true,
+      configured: true,
+      hostnameId: created.id,
+      sslStatus,
+      status: created.status || 'pending',
+      message:
+        sslStatus === 'active'
+          ? 'Custom hostname provisioned and active.'
+          : 'Custom hostname created; SSL certificate provisioning is pending.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      configured: true,
+      hostnameId: null,
+      sslStatus: 'pending',
+      status: 'pending',
+      error: err instanceof Error ? err.message : 'Cloudflare Custom Hostname request failed',
+    };
+  }
+}
+
+export async function deleteCloudflareCustomHostname(hostnameIdRaw, env, fetchImpl = fetch) {
+  const hostnameId = String(hostnameIdRaw || '').trim();
+  if (!hostnameId || !hasCloudflareSaasConfig(env)) {
+    return { ok: true, skipped: true };
+  }
+  const zoneId = String(env.CF_ZONE_ID).trim();
+  const apiToken = String(env.CF_API_TOKEN).trim();
+  try {
+    const res = await fetchImpl(
+      `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/custom_hostnames/${encodeURIComponent(hostnameId)}`,
+      {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${apiToken}`,
+          'Content-Type': 'application/json',
+        },
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+    return { ok: res.ok || res.status === 404 };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Delete failed' };
   }
 }
 
@@ -807,12 +964,14 @@ export function validateGatewayWebhookAmount(gatewayRaw, parsedBody, expectedTot
   return { ok: false, error: 'Unsupported gateway for webhook amount validation' };
 }
 
-export function resolvePaymentRouting(seller, storeRow, decryptedApiKey, nowMs = Date.now()) {
-  const gateway =
+export function resolvePaymentRouting(seller, storeRow, decryptedApiKey, nowMs = Date.now(), env = null) {
+  const rawGateway =
     storeRow?.gateway === 'cryptomus' || storeRow?.gateway === 'walletconnect'
       ? storeRow.gateway
       : 'nowpayments';
-  const hasKey = Boolean(decryptedApiKey && String(decryptedApiKey).trim().length > 0);
+  const walletConnectDisabled = rawGateway === 'walletconnect' && env !== null && !isWalletConnectEnabled(env);
+  const gateway = walletConnectDisabled ? 'nowpayments' : rawGateway;
+  const hasKey = !walletConnectDisabled && Boolean(decryptedApiKey && String(decryptedApiKey).trim().length > 0);
   const supportsMerchantDirect = gateway === 'nowpayments' || gateway === 'cryptomus';
   const direct = Boolean(
     seller && isSellerProActive(seller, nowMs) && storeRow && hasKey && supportsMerchantDirect,

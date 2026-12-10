@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import { INITIAL_PRODUCTS } from '../data/initialProducts';
 import type {
+  AdminAuditLogRecord,
+  AdminMonitoringSummary,
   AdminOverviewData,
   AuthUser,
   BillingInvoiceRecord,
@@ -8,12 +10,17 @@ import type {
   CreditLedgerType,
   DeliveryType,
   DigitalTemplateMode,
+  IssuedLicenseKeyItem,
+  LicenseKeyPoolItem,
+  MonitoringEventRecord,
   Order,
   PaymentGatewayId,
   Product,
   ProductCategory,
   ProductLicenseTier,
   ProductStatus,
+  ProductVersionRecord,
+  PromoCodeRecord,
   PublicStoreSummary,
   ReportRecord,
   ReviewRecord,
@@ -95,12 +102,33 @@ export interface TransactionRecord {
   platformFeePct?: number;
   payCurrency?: string;
   tierName?: string;
+  promoCode?: string;
+  discountCents?: number;
   txHash?: string;
   status: TransactionStatus;
   licenseKey?: string;
   downloadToken?: string;
   createdAt: string;
   paidAt?: string;
+}
+
+export interface ProductVersionInternal extends ProductVersionRecord {
+  productId: string;
+  b2FileKey: string;
+  fileSizeBytes: number;
+}
+
+export interface PromoCodeInternal {
+  id: string;
+  sellerId: string;
+  code: string;
+  discountPct: number;
+  productId: string | null;
+  maxUses: number | null;
+  usesCount: number;
+  expiresAt: string | null;
+  isActive: boolean;
+  createdAt: string;
 }
 
 export interface LicenseKeyRecord {
@@ -113,6 +141,17 @@ export interface LicenseKeyRecord {
   activationsCount: number;
   maxActivations: number;
   createdAt: string;
+}
+
+export interface LicenseKeyPoolInternal {
+  id: string;
+  productId: string;
+  licenseKey: string;
+  status: 'available' | 'assigned' | 'revoked';
+  assignedOrderId: string | null;
+  maxActivations: number;
+  createdAt: string;
+  assignedAt: string | null;
 }
 
 export interface ReviewInternal {
@@ -128,10 +167,12 @@ export interface ReviewInternal {
 export interface ReportInternal {
   id: string;
   productId: string;
+  orderId?: string;
   reporterEmail: string;
   reason: string;
   details: string;
   status: 'open' | 'resolved' | 'dismissed';
+  resolutionNotes?: string;
   createdAt: string;
 }
 
@@ -231,8 +272,11 @@ export interface StoreState {
   storeBuilds: Map<string, StorefrontBuildInternal>;
   aiRateLimits: Map<string, number[]>;
   products: Product[];
+  productVersions: ProductVersionInternal[];
+  promoCodes: PromoCodeInternal[];
   transactions: Map<string, TransactionRecord>;
   licenseKeys: Map<string, LicenseKeyRecord>;
+  licenseKeyPool: LicenseKeyPoolInternal[];
   reviews: ReviewInternal[];
   reports: ReportInternal[];
   withdrawals: WithdrawalInternal[];
@@ -242,6 +286,8 @@ export interface StoreState {
   creditBatches: CreditBatchInternal[];
   creditLedger: CreditLedgerEntry[];
   billingInvoices: Map<string, BillingInvoiceInternal>;
+  adminAuditLogs: AdminAuditLogRecord[];
+  monitoringEvents: MonitoringEventRecord[];
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -518,8 +564,11 @@ export function createMarketplaceStore(): StoreState {
     storeBuilds: new Map(),
     aiRateLimits: new Map(),
     products,
+    productVersions: [],
+    promoCodes: [],
     transactions,
     licenseKeys,
+    licenseKeyPool: [],
     reviews,
     reports: [],
     withdrawals: [],
@@ -529,6 +578,8 @@ export function createMarketplaceStore(): StoreState {
     creditBatches: [],
     creditLedger: [],
     billingInvoices: new Map(),
+    adminAuditLogs: [],
+    monitoringEvents: [],
   };
 }
 
@@ -716,8 +767,10 @@ export function runPlanLifecycleSweep(store: StoreState, nowMs = Date.now()): vo
 
 export function getSellerStorageUsageBytes(store: StoreState, sellerId: string): number {
   let total = 0;
+  const sellerProductIds = new Set<string>();
   for (const prod of store.products) {
     if (prod.vendorId !== sellerId) continue;
+    sellerProductIds.add(prod.id);
     if (!prod.b2FileKey) continue;
     if (typeof prod.fileSizeBytes === 'number' && Number.isFinite(prod.fileSizeBytes)) {
       total += prod.fileSizeBytes;
@@ -729,6 +782,10 @@ export function getSellerStorageUsageBytes(store: StoreState, sellerId: string):
         total += parseHumanFileSizeToBytes(prod.fileInfo?.fileSize);
       }
     }
+  }
+  for (const ver of store.productVersions) {
+    if (!sellerProductIds.has(ver.productId)) continue;
+    total += Number(ver.fileSizeBytes || 0);
   }
   return total;
 }
@@ -793,12 +850,17 @@ export function hydrateProductStats(store: StoreState, product: Product, include
     (product.storeId ? store.stores.get(product.storeId) : undefined) ||
     findStoreByOwner(store, product.vendorId);
 
+  const licenseKeysAvailable = store.licenseKeyPool.filter(
+    (kp) => kp.productId === product.id && kp.status === 'available'
+  ).length;
+
   const hydrated: Product = {
     ...product,
     vendorName: seller?.displayName || product.vendorName,
     isTrustedVendor: Boolean(seller?.isTrusted),
     storeId: vendorStore?.id || product.storeId,
     storeSlug: vendorStore?.slug || product.storeSlug,
+    licenseKeysAvailable,
     salesCount,
     reviewsCount,
     rating,
@@ -1229,8 +1291,17 @@ export function createStoreInStore(
     updatedAt: now,
   };
 
-  if (existingOwned && existingOwned.slug !== slug) {
-    store.storeBuilds.delete(existingOwned.slug);
+  let migratedBuild: StorefrontBuildInternal | undefined;
+  if (existingOwned) {
+    migratedBuild = store.storeBuilds.get(existingOwned.slug);
+    if (existingOwned.slug !== slug && migratedBuild) {
+      store.storeBuilds.delete(existingOwned.slug);
+      store.storeBuilds.set(slug, {
+        ...migratedBuild,
+        storeSlug: slug,
+        updatedAt: now,
+      });
+    }
   }
   store.stores.set(storeId, newStore);
 
@@ -1242,26 +1313,28 @@ export function createStoreInStore(
     }
   }
 
-  // Initialize or update Store Engine 2.0 build record in storefront_builds
-  const catalog = loadLiveCatalogForStoreInStore(store, newStore);
-  const effectiveCatalog = catalog.length > 0 ? catalog : DIGITAL_PLACEHOLDER_CATALOG;
-  const doc = buildInitialStoreDoc(
-    builderTemplateId,
-    { name: newStore.name, slug: newStore.slug, customDomain: newStore.customDomain },
-    catalog
-  );
-  const cleanHtml = sanitizeStorefrontHtml(
-    generateStandaloneHtmlBundle(doc, effectiveCatalog, {})
-  );
-  store.storeBuilds.set(newStore.slug, {
-    storeSlug: newStore.slug,
-    ownerId: newStore.ownerId,
-    templateId: builderTemplateId,
-    docJson: JSON.stringify(doc),
-    publishedHtml: cleanHtml,
-    publishedAt: now,
-    updatedAt: now,
-  });
+  // Initialize Store Engine 2.0 build record only when none exists yet
+  if (!store.storeBuilds.has(newStore.slug)) {
+    const catalog = loadLiveCatalogForStoreInStore(store, newStore);
+    const effectiveCatalog = catalog.length > 0 ? catalog : DIGITAL_PLACEHOLDER_CATALOG;
+    const doc = buildInitialStoreDoc(
+      builderTemplateId,
+      { name: newStore.name, slug: newStore.slug, customDomain: newStore.customDomain },
+      catalog
+    );
+    const cleanHtml = sanitizeStorefrontHtml(
+      generateStandaloneHtmlBundle(doc, effectiveCatalog, {})
+    );
+    store.storeBuilds.set(newStore.slug, {
+      storeSlug: newStore.slug,
+      ownerId: newStore.ownerId,
+      templateId: builderTemplateId,
+      docJson: JSON.stringify(doc),
+      publishedHtml: cleanHtml,
+      publishedAt: now,
+      updatedAt: now,
+    });
+  }
 
   return {
     status: existingOwned ? 200 : 201,
@@ -1559,16 +1632,21 @@ export function createProductInStore(
   const b2Key = (input.b2_file_key || '').trim();
   const repoUrl = (input.repoUrl || '').trim();
 
-  if (!title || !Number.isFinite(priceCents) || priceCents <= 0 || (!b2Key && !repoUrl)) {
+  if (
+    !title ||
+    !Number.isFinite(priceCents) ||
+    priceCents <= 0 ||
+    (!b2Key && !repoUrl && input.deliveryType !== 'license_key')
+  ) {
     return {
       status: 400,
       body: { error: 'title, positive priceUSD, and uploaded file or private repoUrl are required' },
     };
   }
 
-  let realFileSize = 'GitHub Repo';
+  let realFileSize = repoUrl ? 'GitHub Repo' : 'License Key';
   let realFileSizeBytes = 0;
-  let resolvedFileName = input.fileName || 'repository-access.txt';
+  let resolvedFileName = input.fileName || (repoUrl ? 'repository-access.txt' : 'license-key.txt');
 
   if (b2Key) {
     if (!validateSellerB2Key(seller.id, b2Key)) {
@@ -1706,7 +1784,7 @@ export function checkSellerStorageQuotaInStore(
   store: StoreState,
   seller: SellerInternal,
   incomingBytes: number,
-  replacingProductId?: string
+  _replacingProductId?: string
 ): { ok: true; usedBytes: number; quotaBytes: number } | { ok: false; status: number; body: Record<string, unknown> } {
   enforceSellerPlanLifecycle(store, seller.id);
   if (!Number.isFinite(incomingBytes) || incomingBytes <= 0) {
@@ -1716,19 +1794,8 @@ export function checkSellerStorageQuotaInStore(
     return { status: 413, ok: false, body: { error: 'Uploaded file exceeds the 500 MB limit' } };
   }
 
-  let currentUsed = getSellerStorageUsageBytes(store, seller.id);
-  if (replacingProductId) {
-    const existing = store.products.find(
-      (p) => p.id === replacingProductId && p.vendorId === seller.id
-    );
-    if (existing?.b2FileKey) {
-      const oldBytes =
-        existing.fileSizeBytes ??
-        store.uploadedFiles.get(existing.b2FileKey)?.content.byteLength ??
-        parseHumanFileSizeToBytes(existing.fileInfo?.fileSize);
-      currentUsed = Math.max(0, currentUsed - oldBytes);
-    }
-  }
+  // Replacements archive the outgoing file into productVersions, so keep existing storage usage
+  const currentUsed = getSellerStorageUsageBytes(store, seller.id);
 
   const quotaBytes = getSellerStorageQuotaBytes(seller);
   if (currentUsed + incomingBytes > quotaBytes) {
@@ -1789,6 +1856,11 @@ export function updateProductInStore(
     return { status: 400, body: { error: 'title and positive priceUSD are required' } };
   }
 
+  const prevVersion = existing.version;
+  const nextVersion = input.version !== undefined ? input.version.trim() || prevVersion : prevVersion;
+  const versionChanged = nextVersion !== prevVersion;
+  const changelogNoteRaw = (input.changelogNote || '').trim();
+
   let fileUpdated = false;
   if (input.b2_file_key && input.b2_file_key.trim() !== existing.b2FileKey) {
     const candidateKey = input.b2_file_key.trim();
@@ -1812,7 +1884,26 @@ export function updateProductInStore(
       return { status: quotaCheck.status, body: quotaCheck.body };
     }
 
-    const oldFileKey = existing.b2FileKey;
+    if (existing.b2FileKey) {
+      const archivedBytes =
+        existing.fileSizeBytes ??
+        store.uploadedFiles.get(existing.b2FileKey)?.content.byteLength ??
+        parseHumanFileSizeToBytes(existing.fileInfo?.fileSize);
+      store.productVersions.unshift({
+        id: `ver_${crypto.randomBytes(6).toString('hex')}`,
+        productId: existing.id,
+        version: prevVersion || 'v1.0.0',
+        b2FileKey: existing.b2FileKey,
+        fileName: existing.fileInfo.fileName || 'archive.zip',
+        fileSize: existing.fileInfo.fileSize || formatFileSize(archivedBytes),
+        fileSizeBytes: archivedBytes,
+        changelogNote: changelogNoteRaw
+          ? `Archived before release ${nextVersion}: ${changelogNoteRaw}`
+          : `Replaced by ${nextVersion}`,
+        createdAt: new Date().toISOString(),
+      });
+    }
+
     existing.b2FileKey = candidateKey;
     existing.fileSizeBytes = uploaded.content.byteLength;
     existing.fileInfo = {
@@ -1822,20 +1913,7 @@ export function updateProductInStore(
     };
     existing.downloadContentSample = `Package: ${nextTitle}\nFile: ${existing.fileInfo.fileName}\nStorage Key: ${candidateKey}`;
     fileUpdated = true;
-
-    if (
-      oldFileKey &&
-      oldFileKey !== candidateKey &&
-      oldFileKey.startsWith(`products/${seller.id}/`) &&
-      !store.products.some((p) => p.id !== existing.id && p.b2FileKey === oldFileKey)
-    ) {
-      store.uploadedFiles.delete(oldFileKey);
-    }
   }
-
-  const prevVersion = existing.version;
-  const nextVersion = input.version !== undefined ? input.version.trim() || prevVersion : prevVersion;
-  const versionChanged = nextVersion !== prevVersion;
 
   existing.title = nextTitle;
   existing.priceUSD = centsToUsd(priceCents);
@@ -1941,8 +2019,176 @@ export function deleteProductInStore(
   if (target.b2FileKey && target.b2FileKey.startsWith(`products/${sellerId}/`)) {
     store.uploadedFiles.delete(target.b2FileKey);
   }
+  for (const ver of store.productVersions) {
+    if (ver.productId === id && ver.b2FileKey.startsWith(`products/${sellerId}/`)) {
+      store.uploadedFiles.delete(ver.b2FileKey);
+    }
+  }
+  store.productVersions = store.productVersions.filter((v) => v.productId !== id);
   store.products = store.products.filter((p) => p.id !== id);
   return { ok: true, deleted: true };
+}
+
+function resolvePromoDiscountInStore(
+  store: StoreState,
+  sellerId: string,
+  productId: string,
+  rawCode: string,
+  baseCents: number
+):
+  | { ok: true; promo: PromoCodeInternal; discountCents: number; finalCents: number }
+  | { ok: false; status: number; error: string } {
+  const normalized = String(rawCode || '').trim().toUpperCase();
+  if (!normalized) {
+    return { ok: false, status: 400, error: 'Promo code is required' };
+  }
+  const promo = store.promoCodes.find(
+    (p) => p.sellerId === sellerId && p.code.toUpperCase() === normalized && p.isActive
+  );
+  if (!promo) {
+    return { ok: false, status: 404, error: 'Promo code not found or inactive' };
+  }
+  if (promo.productId && promo.productId !== productId) {
+    return { ok: false, status: 400, error: 'Promo code is not valid for this product' };
+  }
+  if (promo.expiresAt && Date.parse(promo.expiresAt) <= Date.now()) {
+    return { ok: false, status: 400, error: 'Promo code has expired' };
+  }
+  if (promo.maxUses !== null && promo.usesCount >= promo.maxUses) {
+    return { ok: false, status: 409, error: 'Promo code usage limit reached' };
+  }
+  const pct = Math.min(90, Math.max(1, promo.discountPct));
+  const rawDiscount = Math.round((baseCents * pct) / 100);
+  const finalCents = Math.max(100, baseCents - rawDiscount);
+  const discountCents = Math.max(0, baseCents - finalCents);
+  return { ok: true, promo, discountCents, finalCents };
+}
+
+export function validatePromoEndpointInStore(
+  store: StoreState,
+  input: { product_id?: string; code?: string; tier_id?: string }
+): { status: number; body: Record<string, unknown> } {
+  const product = store.products.find(
+    (p) => (p.id === input.product_id || p.slug === input.product_id) && (p.status || 'published') === 'published'
+  );
+  if (!product) {
+    return { status: 404, body: { error: 'Product not found' } };
+  }
+  const selectedTier =
+    input.tier_id && Array.isArray(product.licenseTiers)
+      ? product.licenseTiers.find((t) => t.id === input.tier_id)
+      : undefined;
+  const baseCents = usdToCents(selectedTier ? selectedTier.priceUSD : product.priceUSD);
+  const check = resolvePromoDiscountInStore(
+    store,
+    product.vendorId,
+    product.id,
+    String(input.code || ''),
+    baseCents
+  );
+  if (!check.ok) {
+    return { status: check.status, body: { valid: false, error: check.error } };
+  }
+  return {
+    status: 200,
+    body: {
+      valid: true,
+      code: check.promo.code,
+      discountPct: check.promo.discountPct,
+      originalUSD: centsToUsd(baseCents),
+      discountUSD: centsToUsd(check.discountCents),
+      finalPriceUSD: centsToUsd(check.finalCents),
+    },
+  };
+}
+
+export function getVendorPromosInStore(store: StoreState, sellerId: string): PromoCodeRecord[] {
+  return store.promoCodes
+    .filter((p) => p.sellerId === sellerId)
+    .map((p) => ({
+      ...p,
+      productTitle: p.productId
+        ? store.products.find((pr) => pr.id === p.productId)?.title || null
+        : null,
+    }));
+}
+
+export function createVendorPromoInStore(
+  store: StoreState,
+  sellerId: string,
+  input: {
+    code?: string;
+    discountPct?: number;
+    productId?: string | null;
+    maxUses?: number | null;
+    expiresAt?: string | null;
+  }
+): { status: number; body: Record<string, unknown> } {
+  const code = String(input.code || '').trim().toUpperCase();
+  const discountPct = Number(input.discountPct);
+  const productId = input.productId ? String(input.productId).trim() : null;
+  const maxUses =
+    input.maxUses !== undefined && input.maxUses !== null && String(input.maxUses) !== ''
+      ? Number(input.maxUses)
+      : null;
+  const expiresAt = input.expiresAt ? String(input.expiresAt).trim() : null;
+
+  if (!/^[A-Z0-9_-]{3,24}$/.test(code)) {
+    return {
+      status: 400,
+      body: { error: 'Promo code must be 3-24 uppercase letters, numbers, _ or -' },
+    };
+  }
+  if (!Number.isInteger(discountPct) || discountPct < 1 || discountPct > 90) {
+    return { status: 400, body: { error: 'discountPct must be an integer between 1 and 90' } };
+  }
+  if (maxUses !== null && (!Number.isInteger(maxUses) || maxUses < 1)) {
+    return { status: 400, body: { error: 'maxUses must be a positive integer' } };
+  }
+  if (expiresAt && !Number.isFinite(Date.parse(expiresAt))) {
+    return { status: 400, body: { error: 'Invalid expiresAt timestamp' } };
+  }
+  let productTitle: string | null = null;
+  if (productId) {
+    const prod = store.products.find((p) => p.id === productId && p.vendorId === sellerId);
+    if (!prod) {
+      return { status: 404, body: { error: 'Selected product not found in your catalog' } };
+    }
+    productTitle = prod.title;
+  }
+  if (store.promoCodes.some((p) => p.sellerId === sellerId && p.code.toUpperCase() === code)) {
+    return { status: 409, body: { error: `Promo code "${code}" already exists` } };
+  }
+  const promo: PromoCodeInternal = {
+    id: `prm_${crypto.randomBytes(6).toString('hex')}`,
+    sellerId,
+    code,
+    discountPct,
+    productId,
+    maxUses,
+    usesCount: 0,
+    expiresAt,
+    isActive: true,
+    createdAt: new Date().toISOString(),
+  };
+  store.promoCodes.unshift(promo);
+  return {
+    status: 201,
+    body: { success: true, promo: { ...promo, productTitle } },
+  };
+}
+
+export function deleteVendorPromoInStore(
+  store: StoreState,
+  sellerId: string,
+  promoId: string
+): { status: number; body: Record<string, unknown> } {
+  const before = store.promoCodes.length;
+  store.promoCodes = store.promoCodes.filter((p) => !(p.id === promoId && p.sellerId === sellerId));
+  if (store.promoCodes.length === before) {
+    return { status: 404, body: { error: 'Promo code not found' } };
+  }
+  return { status: 200, body: { success: true, id: promoId } };
 }
 
 export function createPaymentInStore(
@@ -1952,6 +2198,7 @@ export function createPaymentInStore(
     buyer_email?: string;
     pay_currency?: string;
     tier_id?: string;
+    promo_code?: string;
   }
 ): { status: number; body: Record<string, unknown> } {
   runPlanLifecycleSweep(store);
@@ -1975,11 +2222,31 @@ export function createPaymentInStore(
       ? product.licenseTiers.find((t) => t.id === input.tier_id)
       : undefined;
 
-  const unitPriceUsd = selectedTier ? selectedTier.priceUSD : product.priceUSD;
+  const baseCents = usdToCents(selectedTier ? selectedTier.priceUSD : product.priceUSD);
+  let totalCents = baseCents;
+  let appliedPromo: PromoCodeInternal | null = null;
+  let discountCents = 0;
+
+  if (typeof input.promo_code === 'string' && input.promo_code.trim()) {
+    const promoCheck = resolvePromoDiscountInStore(
+      store,
+      product.vendorId,
+      product.id,
+      input.promo_code,
+      baseCents
+    );
+    if (!promoCheck.ok) {
+      return { status: promoCheck.status, body: { error: promoCheck.error } };
+    }
+    appliedPromo = promoCheck.promo;
+    discountCents = promoCheck.discountCents;
+    totalCents = promoCheck.finalCents;
+    appliedPromo.usesCount += 1;
+  }
+
   const orderId = `ORDER-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
   const invoiceId = `${Math.floor(5000000000 + Math.random() * 900000000)}`;
   const accessToken = crypto.randomUUID();
-  const totalCents = usdToCents(unitPriceUsd);
 
   const vendorStore =
     (product.storeId ? store.stores.get(product.storeId) : undefined) ||
@@ -2018,6 +2285,8 @@ export function createPaymentInStore(
     platformFeePct,
     payCurrency,
     tierName: selectedTier?.name,
+    promoCode: appliedPromo?.code,
+    discountCents,
     status: 'waiting',
     createdAt: new Date().toISOString(),
   };
@@ -2034,6 +2303,8 @@ export function createPaymentInStore(
       amount: centsToUsd(totalCents),
       pay_currency: payCurrency || null,
       tier_name: selectedTier?.name || null,
+      promo_code: appliedPromo?.code || null,
+      discount_usd: centsToUsd(discountCents),
       payment_mode: paymentMode,
       platform_fee_pct: platformFeePct,
       gateway: vendorStore?.gateway || 'nowpayments',
@@ -2097,7 +2368,27 @@ export function settleTransaction(
     tx.status = 'finished';
     tx.paidAt = new Date().toISOString();
     tx.txHash = `0x${crypto.randomBytes(16).toString('hex')}`;
-    tx.licenseKey = needsLicenseKey ? `KEY-${seg()}-${seg()}-${seg()}` : undefined;
+
+    let assignedMaxActivations = 3;
+    if (needsLicenseKey && product) {
+      const poolRow = store.licenseKeyPool.find(
+        (kp) => kp.productId === product.id && kp.status === 'available'
+      );
+      if (poolRow) {
+        poolRow.status = 'assigned';
+        poolRow.assignedOrderId = tx.orderId;
+        poolRow.assignedAt = tx.paidAt;
+        tx.licenseKey = poolRow.licenseKey;
+        assignedMaxActivations = poolRow.maxActivations;
+      } else {
+        tx.licenseKey = `KEY-${seg()}-${seg()}-${seg()}`;
+      }
+    } else if (needsLicenseKey) {
+      tx.licenseKey = `KEY-${seg()}-${seg()}-${seg()}`;
+    } else {
+      tx.licenseKey = undefined;
+    }
+
     tx.downloadToken =
       !product || product.deliveryType !== 'license_key'
         ? `dl_${crypto.randomBytes(8).toString('hex')}`
@@ -2112,7 +2403,7 @@ export function settleTransaction(
         buyerEmail: tx.buyerEmail,
         status: 'active',
         activationsCount: 0,
-        maxActivations: 3,
+        maxActivations: assignedMaxActivations,
         createdAt: tx.paidAt,
       });
     }
@@ -2292,11 +2583,292 @@ export function createReportInStore(
   return { status: 201, body: { success: true, id } };
 }
 
+export function recreateOrderInvoiceInStore(
+  store: StoreState,
+  orderId: string,
+  requester: { token?: string; email?: string; payCurrency?: string }
+): { status: number; body: Record<string, unknown> } {
+  const tx = findTransaction(store, orderId);
+  if (!tx) return { status: 404, body: { error: 'Order not found' } };
+
+  const hasValidToken = Boolean(requester.token && requester.token === tx.accessToken);
+  const hasBuyerAuth = Boolean(
+    requester.email && requester.email.toLowerCase() === tx.buyerEmail.toLowerCase()
+  );
+  if (!hasValidToken && !hasBuyerAuth) {
+    return { status: 403, body: { error: 'Forbidden: valid access token or buyer authentication required' } };
+  }
+
+  if (!['expired', 'partially_paid', 'failed', 'waiting'].includes(tx.status)) {
+    return { status: 409, body: { error: `Cannot recreate invoice for order in status "${tx.status}"` } };
+  }
+
+  const nextPay = String(requester.payCurrency || tx.payCurrency || '').trim().toLowerCase();
+  if (nextPay && ALLOWED_PAY_CURRENCIES.has(nextPay)) {
+    tx.payCurrency = nextPay;
+  }
+  tx.id = `${Math.floor(5000000000 + Math.random() * 900000000)}`;
+  tx.status = 'waiting';
+
+  return {
+    status: 200,
+    body: {
+      success: true,
+      order_id: tx.orderId,
+      invoice_id: tx.id,
+      invoice_url: `/purchases?order_id=${encodeURIComponent(tx.orderId)}&token=${encodeURIComponent(tx.accessToken)}&sandbox=1`,
+      status: 'waiting',
+      amount: centsToUsd(tx.totalCents),
+      pay_currency: tx.payCurrency || null,
+    },
+  };
+}
+
+export function createOrderDisputeInStore(
+  store: StoreState,
+  orderId: string,
+  requester: { token?: string; email?: string; reason?: string; details?: string }
+): { status: number; body: Record<string, unknown> } {
+  const tx = findTransaction(store, orderId);
+  if (!tx) return { status: 404, body: { error: 'Order not found' } };
+
+  const hasValidToken = Boolean(requester.token && requester.token === tx.accessToken);
+  const hasBuyerAuth = Boolean(
+    requester.email && requester.email.toLowerCase() === tx.buyerEmail.toLowerCase()
+  );
+  if (!hasValidToken && !hasBuyerAuth) {
+    return { status: 403, body: { error: 'Forbidden: valid access token or buyer authentication required' } };
+  }
+
+  const reason = String(requester.reason || '').trim();
+  const details = String(requester.details || '').trim();
+  if (reason.length < 3) {
+    return { status: 400, body: { error: 'Dispute reason is required (min 3 characters)' } };
+  }
+
+  const id = `rep_${crypto.randomBytes(5).toString('hex')}`;
+  store.reports.unshift({
+    id,
+    productId: tx.productId,
+    orderId: tx.orderId,
+    reporterEmail: tx.buyerEmail,
+    reason: reason.slice(0, 120),
+    details: details.slice(0, 1000),
+    status: 'open',
+    createdAt: new Date().toISOString(),
+  });
+  return { status: 201, body: { success: true, id, orderId: tx.orderId, status: 'open' } };
+}
+
+export function getVendorProductKeysInStore(
+  store: StoreState,
+  productId: string,
+  sellerId: string
+): { status: number; body: Record<string, unknown> } {
+  const prod = store.products.find((p) => p.id === productId && p.vendorId === sellerId);
+  if (!prod) return { status: 404, body: { error: 'Product not found' } };
+
+  const pool: LicenseKeyPoolItem[] = store.licenseKeyPool
+    .filter((k) => k.productId === productId)
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+    .slice(0, 200)
+    .map((k) => ({
+      id: k.id,
+      licenseKey: k.licenseKey,
+      status: k.status,
+      assignedOrderId: k.assignedOrderId,
+      maxActivations: k.maxActivations,
+      createdAt: k.createdAt,
+      assignedAt: k.assignedAt,
+    }));
+
+  const issued: IssuedLicenseKeyItem[] = [];
+  for (const k of store.licenseKeys.values()) {
+    if (k.productId !== productId) continue;
+    issued.push({
+      id: k.id,
+      licenseKey: k.licenseKey,
+      orderId: k.orderId,
+      buyerEmailMasked: maskEmail(k.buyerEmail),
+      status: k.status,
+      activationsCount: k.activationsCount,
+      maxActivations: k.maxActivations,
+      createdAt: k.createdAt,
+    });
+  }
+  issued.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+  return {
+    status: 200,
+    body: {
+      productId: prod.id,
+      productTitle: prod.title,
+      pool,
+      issued: issued.slice(0, 200),
+    },
+  };
+}
+
+export function importVendorProductKeysInStore(
+  store: StoreState,
+  productId: string,
+  sellerId: string,
+  input: { keys?: string[] | string; maxActivations?: number }
+): { status: number; body: Record<string, unknown> } {
+  const prod = store.products.find(
+    (p) => p.id === productId && p.vendorId === sellerId && p.status !== 'archived'
+  );
+  if (!prod) return { status: 404, body: { error: 'Product not found' } };
+
+  const maxActRaw = Number(input.maxActivations || 3);
+  const maxActivations = Number.isInteger(maxActRaw) && maxActRaw > 0 && maxActRaw <= 100 ? maxActRaw : 3;
+  const rawList = Array.isArray(input.keys)
+    ? input.keys
+    : String(input.keys || '').split(/[\r\n,]+/);
+  const uniqueKeys = [...new Set(rawList.map((k) => String(k || '').trim()).filter((k) => k.length >= 4 && k.length <= 128))];
+  if (uniqueKeys.length === 0) {
+    return { status: 400, body: { error: 'Provide at least one valid license key (4-128 chars)' } };
+  }
+  if (uniqueKeys.length > 500) {
+    return { status: 400, body: { error: 'Import at most 500 keys per request' } };
+  }
+
+  let importedCount = 0;
+  for (const keyStr of uniqueKeys) {
+    const exists = store.licenseKeyPool.some((kp) => kp.licenseKey === keyStr);
+    if (!exists) {
+      store.licenseKeyPool.push({
+        id: `kp_${crypto.randomBytes(6).toString('hex')}`,
+        productId,
+        licenseKey: keyStr,
+        status: 'available',
+        assignedOrderId: null,
+        maxActivations,
+        createdAt: new Date().toISOString(),
+        assignedAt: null,
+      });
+      importedCount += 1;
+    }
+  }
+
+  const totalAvailable = store.licenseKeyPool.filter(
+    (kp) => kp.productId === productId && kp.status === 'available'
+  ).length;
+
+  return {
+    status: 201,
+    body: {
+      success: true,
+      importedCount,
+      skippedDuplicates: uniqueKeys.length - importedCount,
+      totalAvailable,
+    },
+  };
+}
+
+export function revokeVendorKeyInStore(
+  store: StoreState,
+  keyId: string,
+  sellerId: string
+): { status: number; body: Record<string, unknown> } {
+  let licenseKey: string | null = null;
+  for (const kp of store.licenseKeyPool) {
+    if (kp.id === keyId) {
+      const prod = store.products.find((p) => p.id === kp.productId);
+      if (prod?.vendorId === sellerId) {
+        licenseKey = kp.licenseKey;
+        break;
+      }
+    }
+  }
+  if (!licenseKey) {
+    for (const lk of store.licenseKeys.values()) {
+      if (lk.id === keyId) {
+        const prod = store.products.find((p) => p.id === lk.productId);
+        if (prod?.vendorId === sellerId) {
+          licenseKey = lk.licenseKey;
+          break;
+        }
+      }
+    }
+  }
+  if (!licenseKey) return { status: 404, body: { error: 'License key not found' } };
+
+  for (const kp of store.licenseKeyPool) {
+    if (kp.licenseKey === licenseKey) kp.status = 'revoked';
+  }
+  for (const lk of store.licenseKeys.values()) {
+    if (lk.licenseKey === licenseKey) lk.status = 'revoked';
+  }
+  return { status: 200, body: { success: true, id: keyId, licenseKey, status: 'revoked' } };
+}
+
+export function resetVendorKeyActivationsInStore(
+  store: StoreState,
+  keyId: string,
+  sellerId: string
+): { status: number; body: Record<string, unknown> } {
+  for (const lk of store.licenseKeys.values()) {
+    if (lk.id === keyId) {
+      const prod = store.products.find((p) => p.id === lk.productId);
+      if (prod?.vendorId === sellerId) {
+        lk.activationsCount = 0;
+        return {
+          status: 200,
+          body: { success: true, id: lk.id, licenseKey: lk.licenseKey, activationsCount: 0 },
+        };
+      }
+    }
+  }
+  return { status: 404, body: { error: 'Issued license key not found' } };
+}
+
+function pushAdminAuditLog(
+  store: StoreState,
+  adminId: string,
+  action: string,
+  targetType: string,
+  targetId: string,
+  details: Record<string, unknown> | null = null
+) {
+  store.adminAuditLogs.unshift({
+    id: `aud_${crypto.randomUUID().slice(0, 12)}`,
+    adminId,
+    action,
+    targetType,
+    targetId,
+    details,
+    createdAt: new Date().toISOString(),
+  });
+  if (store.adminAuditLogs.length > 200) store.adminAuditLogs.length = 200;
+}
+
+export function recordMonitoringEventInStore(
+  store: StoreState,
+  kind: string,
+  severity: string,
+  route: string | null,
+  message: string,
+  meta: Record<string, unknown> | null = null
+) {
+  store.monitoringEvents.unshift({
+    id: `mon_${crypto.randomUUID().slice(0, 12)}`,
+    kind,
+    severity,
+    route,
+    message,
+    meta,
+    createdAt: new Date().toISOString(),
+  });
+  if (store.monitoringEvents.length > 200) store.monitoringEvents.length = 200;
+}
+
 export function moderateProductInStore(
   store: StoreState,
   productId: string,
   action: string,
-  reason?: string
+  reason?: string,
+  adminId = 'admin'
 ): { status: number; body: Record<string, unknown> } {
   const act = action.trim().toLowerCase();
   if (act !== 'approve' && act !== 'reject') {
@@ -2310,6 +2882,11 @@ export function moderateProductInStore(
   prod.status = act === 'approve' ? 'published' : 'rejected';
   prod.rejectionReason =
     act === 'reject' ? (reason || '').trim() || 'Does not meet marketplace guidelines' : undefined;
+
+  pushAdminAuditLog(store, adminId, `product.${act}`, 'product', productId, {
+    status: prod.status,
+    rejectionReason: prod.rejectionReason || null,
+  });
 
   return {
     status: 200,
@@ -2325,13 +2902,17 @@ export function moderateProductInStore(
 export function setSellerTrustInStore(
   store: StoreState,
   sellerId: string,
-  isTrusted: boolean
+  isTrusted: boolean,
+  adminId = 'admin'
 ): { status: number; body: Record<string, unknown> } {
   const seller = store.sellers.get(sellerId);
   if (!seller) {
     return { status: 404, body: { error: 'Seller not found' } };
   }
   seller.isTrusted = Boolean(isTrusted);
+  pushAdminAuditLog(store, adminId, 'seller.trust', 'seller', sellerId, {
+    isTrusted: seller.isTrusted,
+  });
   return {
     status: 200,
     body: { success: true, sellerId, isTrusted: seller.isTrusted },
@@ -2341,7 +2922,9 @@ export function setSellerTrustInStore(
 export function resolveReportInStore(
   store: StoreState,
   reportId: string,
-  status: string
+  status: string,
+  resolutionNotes?: string,
+  adminId = 'admin'
 ): { status: number; body: Record<string, unknown> } {
   if (status !== 'resolved' && status !== 'dismissed') {
     return { status: 400, body: { error: 'status must be "resolved" or "dismissed"' } };
@@ -2351,7 +2934,147 @@ export function resolveReportInStore(
     return { status: 404, body: { error: 'Report not found' } };
   }
   rep.status = status;
-  return { status: 200, body: { success: true, id: rep.id, status: rep.status } };
+  if (typeof resolutionNotes === 'string' && resolutionNotes.trim()) {
+    rep.resolutionNotes = resolutionNotes.trim().slice(0, 1000);
+  }
+  pushAdminAuditLog(store, adminId, `report.${status}`, 'report', reportId, {
+    status: rep.status,
+    resolutionNotes: rep.resolutionNotes || null,
+  });
+  return {
+    status: 200,
+    body: {
+      success: true,
+      id: rep.id,
+      status: rep.status,
+      resolutionNotes: rep.resolutionNotes || null,
+    },
+  };
+}
+
+export function resolveOrderInStore(
+  store: StoreState,
+  orderId: string,
+  action: string,
+  note?: string,
+  adminId = 'admin'
+): { status: number; body: Record<string, unknown> } {
+  const act = action.trim().toLowerCase();
+  if (!['mark_finished', 'mark_failed', 'refund'].includes(act)) {
+    return { status: 400, body: { error: 'action must be "mark_finished", "mark_failed", or "refund"' } };
+  }
+  const tx = [...store.transactions.values()].find((t) => t.orderId === orderId);
+  if (!tx) {
+    return { status: 404, body: { error: 'Order not found' } };
+  }
+  const prevStatus = tx.status;
+  if (act === 'mark_finished') {
+    if (tx.status !== 'finished') {
+      settleTransaction(store, tx, 'finished', tx.payCurrency || 'manual');
+    }
+  } else {
+    const wasFinishedEscrow =
+      tx.status === 'finished' && tx.paymentMode !== 'merchant_direct' && tx.sellerShareCents > 0;
+    tx.status = 'failed';
+    if (wasFinishedEscrow) {
+      const seller = store.sellers.get(tx.sellerId);
+      if (seller) {
+        seller.balanceCents = Math.max(0, seller.balanceCents - tx.sellerShareCents);
+      }
+    }
+  }
+  pushAdminAuditLog(store, adminId, `order.${act}`, 'order', orderId, {
+    previousStatus: prevStatus,
+    nextStatus: tx.status,
+    note: note || null,
+  });
+  return { status: 200, body: { success: true, orderId, status: tx.status } };
+}
+
+export function resolveWithdrawalInStore(
+  store: StoreState,
+  withdrawalId: string,
+  action: string,
+  options: { batchId?: string; note?: string; adminId?: string } = {}
+): { status: number; body: Record<string, unknown> } {
+  const act = action.trim().toLowerCase();
+  if (!['complete', 'mark_processing', 'fail_refund'].includes(act)) {
+    return {
+      status: 400,
+      body: { error: 'action must be "complete", "mark_processing", or "fail_refund"' },
+    };
+  }
+  const w = store.withdrawals.find((item) => item.id === withdrawalId);
+  if (!w) {
+    return { status: 404, body: { error: 'Withdrawal not found' } };
+  }
+  const prevStatus = w.status;
+  if (act === 'complete') {
+    w.status = 'completed';
+    if (options.batchId) w.batchId = options.batchId;
+  } else if (act === 'mark_processing') {
+    w.status = 'processing';
+    if (options.batchId) w.batchId = options.batchId;
+  } else {
+    if (w.status === 'failed' || w.status === 'completed') {
+      return { status: 409, body: { error: `Cannot refund withdrawal already in status "${w.status}"` } };
+    }
+    w.status = 'failed';
+    const seller = store.sellers.get(w.sellerId);
+    if (seller) {
+      seller.balanceCents += usdToCents(w.amountUSD);
+    }
+  }
+  pushAdminAuditLog(store, options.adminId || 'admin', `withdrawal.${act}`, 'withdrawal', withdrawalId, {
+    previousStatus: prevStatus,
+    nextStatus: w.status,
+    note: options.note || null,
+  });
+  return { status: 200, body: { success: true, id: w.id, status: w.status, batchId: w.batchId } };
+}
+
+export function getAdminMonitoringFromStore(store: StoreState): {
+  summary: AdminMonitoringSummary;
+  recentEvents: MonitoringEventRecord[];
+  auditLogs: AdminAuditLogRecord[];
+} {
+  const sinceMs = Date.now() - 24 * 3600_000;
+  let http5xx24h = 0;
+  let emailFailures24h = 0;
+  for (const ev of store.monitoringEvents) {
+    if (Date.parse(ev.createdAt) >= sinceMs) {
+      if (ev.kind === 'http_5xx') http5xx24h += 1;
+      if (ev.kind === 'email_failure') emailFailures24h += 1;
+    }
+  }
+  let totalOrders24h = 0;
+  let problemOrders24h = 0;
+  for (const tx of store.transactions.values()) {
+    if (Date.parse(tx.createdAt) >= sinceMs) {
+      totalOrders24h += 1;
+      if (tx.status === 'expired' || tx.status === 'partially_paid') {
+        problemOrders24h += 1;
+      }
+    }
+  }
+  const stuckWithdrawals = store.withdrawals.filter(
+    (w) => w.status === 'creating' || w.status === 'pending_verification'
+  ).length;
+  const expiredOrPartialPct24h =
+    totalOrders24h > 0 ? Math.round((problemOrders24h / totalOrders24h) * 1000) / 10 : 0;
+
+  return {
+    summary: {
+      http5xx24h,
+      emailFailures24h,
+      totalOrders24h,
+      problemOrders24h,
+      expiredOrPartialPct24h,
+      stuckWithdrawals,
+    },
+    recentEvents: store.monitoringEvents.slice(0, 30),
+    auditLogs: store.adminAuditLogs.slice(0, 30),
+  };
 }
 
 export function getAdminOverviewFromStore(store: StoreState): AdminOverviewData {
@@ -2400,12 +3123,13 @@ export function getAdminOverviewFromStore(store: StoreState): AdminOverviewData 
         totalUSD: centsToUsd(tx.totalCents),
         status: tx.status,
         payCurrency: tx.payCurrency || null,
+        paymentMode: tx.paymentMode || 'platform_escrow',
         createdAt: tx.createdAt,
       };
     });
 
   const pendingWithdrawals = store.withdrawals
-    .filter((w) => w.status === 'creating' || w.status === 'pending_verification')
+    .filter((w) => w.status === 'creating' || w.status === 'pending_verification' || w.status === 'processing')
     .map((w) => ({
       id: w.id,
       sellerId: w.sellerId,
@@ -2423,13 +3147,17 @@ export function getAdminOverviewFromStore(store: StoreState): AdminOverviewData 
       id: r.id,
       productId: r.productId,
       productTitle: prod?.title || r.productId,
+      orderId: r.orderId,
       reporterEmailMasked: maskEmail(r.reporterEmail),
       reason: r.reason,
       details: r.details,
       status: r.status,
+      resolutionNotes: r.resolutionNotes,
       createdAt: r.createdAt,
     };
   });
+
+  const monitoring = getAdminMonitoringFromStore(store);
 
   return {
     stats: {
@@ -2446,7 +3174,28 @@ export function getAdminOverviewFromStore(store: StoreState): AdminOverviewData 
     orders,
     pendingWithdrawals,
     reports,
+    monitoring: monitoring.summary,
+    recentMonitoringEvents: monitoring.recentEvents,
+    auditLogs: monitoring.auditLogs,
   };
+}
+
+export function getOrderVersionsInStore(
+  store: StoreState,
+  tx: TransactionRecord
+): ProductVersionRecord[] {
+  if (tx.status !== 'finished') return [];
+  return store.productVersions
+    .filter((v) => v.productId === tx.productId)
+    .map((v) => ({
+      id: v.id,
+      version: v.version,
+      fileName: v.fileName,
+      fileSize: v.fileSize,
+      changelogNote: v.changelogNote,
+      createdAt: v.createdAt,
+      downloadUrl: `/api/orders/${encodeURIComponent(tx.orderId)}/versions/${encodeURIComponent(v.id)}/download?token=${encodeURIComponent(tx.accessToken)}`,
+    }));
 }
 
 export function toClientOrder(store: StoreState, tx: TransactionRecord, product?: Product): Order {
@@ -2462,6 +3211,8 @@ export function toClientOrder(store: StoreState, tx: TransactionRecord, product?
   };
 
   const review = store.reviews.find((r) => r.orderId === tx.orderId);
+  const dispute = store.reports.find((r) => r.orderId === tx.orderId);
+  const versions = getOrderVersionsInStore(store, tx);
 
   return {
     id: tx.orderId,
@@ -2473,9 +3224,21 @@ export function toClientOrder(store: StoreState, tx: TransactionRecord, product?
     productVersion: product?.version || 'v1.0.0',
     deliveryType: product?.deliveryType || 'both',
     priceUSD: centsToUsd(tx.totalCents),
+    tierName: tx.tierName,
+    promoCode: tx.promoCode,
+    discountUSD: tx.discountCents ? centsToUsd(tx.discountCents) : undefined,
     status: statusMap[tx.status],
+    accessToken: tx.accessToken,
     hasReviewed: Boolean(review),
     reviewRating: review?.rating,
+    dispute: dispute
+      ? {
+          status: dispute.status,
+          reason: dispute.reason,
+          resolutionNotes: dispute.resolutionNotes,
+        }
+      : undefined,
+    versions: versions.length > 0 ? versions : undefined,
     paymentMeta: {
       trackId: tx.id,
       cryptoCurrency: (tx.payCurrency || 'CRYPTO').toUpperCase(),
@@ -2500,6 +3263,61 @@ export function toClientOrder(store: StoreState, tx: TransactionRecord, product?
     createdAt: tx.createdAt,
     paidAt: tx.paidAt,
   };
+}
+
+function formatCsvCell(val: unknown): string {
+  const raw = val === null || val === undefined ? '' : String(val);
+  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  if (/[",\n\r]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
+export function getVendorOrdersCsvInStore(store: StoreState, sellerId: string): string {
+  const sellerTxs = [...store.transactions.values()]
+    .filter((tx) => tx.sellerId === sellerId)
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+  const header = [
+    'order_id',
+    'created_at',
+    'paid_at',
+    'product_id',
+    'product_title',
+    'tier_name',
+    'promo_code',
+    'discount_usd',
+    'total_usd',
+    'seller_share_usd',
+    'payment_mode',
+    'status',
+    'pay_currency',
+    'buyer_email_masked',
+  ];
+  const rows = [header.join(',')];
+  for (const tx of sellerTxs) {
+    const prod = store.products.find((p) => p.id === tx.productId);
+    rows.push(
+      [
+        formatCsvCell(tx.orderId),
+        formatCsvCell(tx.createdAt),
+        formatCsvCell(tx.paidAt || ''),
+        formatCsvCell(tx.productId),
+        formatCsvCell(prod?.title || 'Digital Asset'),
+        formatCsvCell(tx.tierName || ''),
+        formatCsvCell(tx.promoCode || ''),
+        formatCsvCell(centsToUsd(tx.discountCents || 0).toFixed(2)),
+        formatCsvCell(centsToUsd(tx.totalCents).toFixed(2)),
+        formatCsvCell(centsToUsd(tx.sellerShareCents).toFixed(2)),
+        formatCsvCell(tx.paymentMode || 'platform_escrow'),
+        formatCsvCell(tx.status),
+        formatCsvCell(tx.payCurrency ? tx.payCurrency.toUpperCase() : ''),
+        formatCsvCell(maskEmail(tx.buyerEmail)),
+      ].join(',')
+    );
+  }
+  return rows.join('\r\n');
 }
 
 export function getVendorProductsFromStore(store: StoreState, sellerId: string): Product[] {
@@ -3479,6 +4297,50 @@ export function getPublishedStorefrontHtmlInStore(
     found: true,
     slug: matched.slug,
     html: sanitizeStorefrontHtml(build.publishedHtml),
+  };
+}
+
+export function getStorefrontDraftPreviewHtmlInStore(
+  store: StoreState,
+  slugOrHostRaw: string
+): { found: boolean; html?: string; slug?: string; ownerId?: string } {
+  const needle = String(slugOrHostRaw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^@/, '')
+    .replace(/:\d+$/, '');
+  if (!needle) return { found: false };
+
+  let matched: StoreInternal | undefined;
+  for (const s of store.stores.values()) {
+    if (
+      s.slug === needle ||
+      (s.customDomain && s.customDomain.toLowerCase() === needle)
+    ) {
+      matched = s;
+      break;
+    }
+  }
+  if (!matched) return { found: false };
+
+  const build = ensureStoreBuildInStore(store, matched);
+  const catalog = loadLiveCatalogForStoreInStore(store, matched);
+  let doc: StoreDocument;
+  try {
+    doc = JSON.parse(build.docJson) as StoreDocument;
+  } catch {
+    doc = buildInitialStoreDoc(
+      build.templateId,
+      { name: matched.name, slug: matched.slug, customDomain: matched.customDomain },
+      catalog
+    );
+  }
+  const html = sanitizeStorefrontHtml(generateStandaloneHtmlBundle(doc, catalog));
+  return {
+    found: true,
+    slug: matched.slug,
+    ownerId: matched.ownerId,
+    html,
   };
 }
 

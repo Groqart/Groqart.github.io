@@ -1,21 +1,28 @@
 import React, { useState } from 'react';
-import { Link } from 'react-router';
+import { Link, useNavigate } from 'react-router';
 import {
   Download,
+  Flag,
   Key,
   Copy,
   Check,
   Clock,
   ShieldCheck,
   Archive,
+  Receipt,
   RefreshCw,
   ShoppingBag,
   Star,
   ExternalLink,
   Mail,
+  AlertTriangle,
 } from 'lucide-react';
 import type { Order } from '../types/marketplace';
 import { ReviewModal } from './ReviewModal';
+import { ReportProductModal } from './ReportProductModal';
+import { useMarketplace } from '../context/MarketplaceContext';
+import { API_BASE } from '../utils/apiBase';
+import { downloadOrderReceiptHtml } from '../pages/PurchasesPage';
 
 interface PurchasesVaultProps {
   orders: Order[];
@@ -36,10 +43,14 @@ export const PurchasesVault: React.FC<PurchasesVaultProps> = ({
   onBrowseMarketplace,
   onRefreshOrders,
 }) => {
+  const navigate = useNavigate();
+  const { authToken, showToast } = useMarketplace();
   const [copiedKeyId, setCopiedKeyId] = useState<string | null>(null);
   const [revealedKeyIds, setRevealedKeyIds] = useState<Record<string, boolean>>({});
   const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
   const [reviewTarget, setReviewTarget] = useState<Order | null>(null);
+  const [disputeTarget, setDisputeTarget] = useState<Order | null>(null);
+  const [recreatingOrderId, setRecreatingOrderId] = useState<string | null>(null);
 
   const copyKey = (key: string, orderId: string) => {
     navigator.clipboard.writeText(key);
@@ -54,7 +65,41 @@ export const PurchasesVault: React.FC<PurchasesVaultProps> = ({
     }));
   };
 
+  const handleRecreateInvoice = async (order: Order) => {
+    setRecreatingOrderId(order.id);
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+      const res = await fetch(
+        `${API_BASE}/api/orders/${encodeURIComponent(order.id)}/recreate-invoice`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ ...(order.accessToken ? { token: order.accessToken } : {}) }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        setDownloadNotice(data.error || 'Could not recreate payment invoice');
+        return;
+      }
+      showToast('Fresh payment invoice created');
+      if (typeof data.invoice_url === 'string' && data.invoice_url.startsWith('/')) {
+        navigate(data.invoice_url);
+      } else {
+        onRefreshOrders();
+      }
+    } catch {
+      setDownloadNotice('Network error recreating payment invoice');
+    } finally {
+      setRecreatingOrderId(null);
+    }
+  };
+
   const paidOrders = orders.filter((o) => o.status === 'paid');
+  const attentionOrders = orders.filter(
+    (o) => o.status === 'partially_paid' || o.status === 'expired' || o.status === 'failed'
+  );
 
   const formatExpiresIn = (expiresAt?: number) => {
     if (!expiresAt) return '15-minute signed link';
@@ -148,7 +193,7 @@ export const PurchasesVault: React.FC<PurchasesVaultProps> = ({
       </div>
 
       {/* Orders List */}
-      {paidOrders.length === 0 ? (
+      {paidOrders.length === 0 && attentionOrders.length === 0 ? (
         <div className="flex flex-col items-center justify-center rounded-2xl border border-slate-200 bg-white p-12 text-center shadow-sm dark:border-slate-800/80 dark:bg-slate-900/40">
           <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400 mb-4">
             <Archive className="h-7 w-7" />
@@ -206,6 +251,11 @@ export const PurchasesVault: React.FC<PurchasesVaultProps> = ({
                       <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-mono text-slate-700 dark:bg-slate-800 dark:text-slate-300">
                         {order.productVersion}
                       </span>
+                      {order.tierName && (
+                        <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 border border-indigo-200 dark:bg-indigo-950 dark:text-indigo-300 dark:border-indigo-800/60">
+                          {order.tierName}
+                        </span>
+                      )}
                       {order.hasReviewed ? (
                         <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300 border border-amber-500/30 tabular-nums">
                           <Star className="h-3 w-3 fill-amber-400 text-amber-400" />
@@ -221,6 +271,20 @@ export const PurchasesVault: React.FC<PurchasesVaultProps> = ({
                           <span>Leave Review</span>
                         </button>
                       )}
+                      {order.dispute ? (
+                        <span className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[11px] font-semibold text-rose-700 dark:text-rose-300">
+                          Dispute: {order.dispute.status}
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setDisputeTarget(order)}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-600 hover:text-rose-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:text-rose-300 transition cursor-pointer"
+                        >
+                          <Flag className="h-3 w-3" />
+                          <span>Open Dispute</span>
+                        </button>
+                      )}
                     </div>
                     <div className="mt-1.5 flex items-center gap-2">
                       <h3 className="text-lg font-bold text-slate-900 dark:text-white">
@@ -234,15 +298,55 @@ export const PurchasesVault: React.FC<PurchasesVaultProps> = ({
                         <ExternalLink className="h-3.5 w-3.5" />
                       </Link>
                     </div>
+                    {order.dispute?.resolutionNotes && (
+                      <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                        Admin resolution: {order.dispute.resolutionNotes}
+                      </p>
+                    )}
                   </div>
 
-                  <div className="flex sm:flex-col items-start sm:items-end justify-between text-xs text-slate-500 dark:text-slate-400">
+                  <div className="flex sm:flex-col items-start sm:items-end justify-between gap-1 text-xs text-slate-500 dark:text-slate-400">
                     <span className="font-mono text-emerald-600 dark:text-emerald-400 font-semibold text-sm tabular-nums">
                       ${order.priceUSD} USD (Paid via {order.paymentMeta?.cryptoCurrency || 'NOWPayments'})
                     </span>
-                    <span className="text-[11px]">
-                      {new Date(order.createdAt).toLocaleDateString()} • Order: {order.id}
-                    </span>
+                    {order.promoCode && (
+                      <span className="rounded bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 text-[10px] font-mono font-semibold text-emerald-700 dark:text-emerald-300">
+                        Promo: {order.promoCode}
+                        {typeof order.discountUSD === 'number' && order.discountUSD > 0
+                          ? ` (-$${order.discountUSD.toFixed(2)})`
+                          : ''}
+                      </span>
+                    )}
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px]">
+                        {new Date(order.createdAt).toLocaleDateString()} • Order: {order.id}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          downloadOrderReceiptHtml({
+                            orderId: order.id,
+                            productTitle: order.productTitle,
+                            productVersion: order.productVersion,
+                            tierName: order.tierName,
+                            promoCode: order.promoCode,
+                            discountUSD: order.discountUSD,
+                            totalUSD: order.priceUSD,
+                            status: order.status,
+                            payCurrency: order.paymentMeta?.cryptoCurrency,
+                            paymentMode: order.paymentMeta?.paymentMode,
+                            buyerEmail: order.buyerEmail,
+                            licenseKey: order.secureDelivery?.licenseKey,
+                            createdAt: order.createdAt,
+                            paidAt: order.paidAt,
+                          })
+                        }
+                        className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        <Receipt className="h-3 w-3" />
+                        <span>Receipt</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -291,6 +395,42 @@ export const PurchasesVault: React.FC<PurchasesVaultProps> = ({
                           <RefreshCw className="h-4 w-4" />
                           <span>Regenerate 15m Link</span>
                         </button>
+                      )}
+                      {order.versions && order.versions.length > 0 && (
+                        <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+                          <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                            Archived Releases ({order.versions.length})
+                          </div>
+                          {order.versions.map((ver) => (
+                            <div
+                              key={ver.id}
+                              className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] dark:border-slate-800 dark:bg-slate-900"
+                            >
+                              <div className="min-w-0">
+                                <span className="font-mono font-bold text-cyan-700 dark:text-cyan-300">
+                                  {ver.version}
+                                </span>
+                                <span className="ml-1.5 text-slate-500 dark:text-slate-400">
+                                  · {ver.fileSize}
+                                </span>
+                                {ver.changelogNote && (
+                                  <div className="truncate text-[10px] text-slate-500 dark:text-slate-400">
+                                    {ver.changelogNote}
+                                  </div>
+                                )}
+                              </div>
+                              {ver.downloadUrl && (
+                                <a
+                                  href={`${API_BASE}${ver.downloadUrl}`}
+                                  download={ver.fileName}
+                                  className="shrink-0 rounded border border-cyan-500/40 bg-cyan-50 px-2 py-0.5 font-semibold text-cyan-700 hover:bg-cyan-100 dark:bg-cyan-500/15 dark:text-cyan-300 dark:hover:bg-cyan-500/25 transition"
+                                >
+                                  Download
+                                </a>
+                              )}
+                            </div>
+                          ))}
+                        </div>
                       )}
                     </div>
                   )}
@@ -345,6 +485,65 @@ export const PurchasesVault: React.FC<PurchasesVaultProps> = ({
               </div>
             );
           })}
+          {attentionOrders.length > 0 && (
+            <div className="rounded-2xl border border-amber-300 bg-amber-50/70 p-5 space-y-3 dark:border-amber-500/30 dark:bg-amber-950/20">
+              <div className="flex items-center gap-2 text-xs font-bold text-amber-900 dark:text-amber-200">
+                <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+                <span>Incomplete, Expired &amp; Problem Orders ({attentionOrders.length})</span>
+              </div>
+              <div className="space-y-2.5">
+                {attentionOrders.map((order) => (
+                  <div
+                    key={order.id}
+                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-amber-200 bg-white p-4 text-xs dark:border-slate-800 dark:bg-slate-900"
+                  >
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-slate-900 dark:text-white">{order.productTitle}</span>
+                        <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-800 dark:border-amber-500/30 dark:bg-amber-950/40 dark:text-amber-300">
+                          {order.status.replace('_', ' ')}
+                        </span>
+                        {order.dispute && (
+                          <span className="rounded-full border border-rose-300 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold uppercase text-rose-700 dark:border-rose-500/30 dark:bg-rose-950/40 dark:text-rose-300">
+                            Dispute: {order.dispute.status}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 font-mono">
+                        {order.id} • ${order.priceUSD.toFixed(2)} USD • {new Date(order.createdAt).toLocaleDateString()}
+                      </div>
+                      {order.dispute?.resolutionNotes && (
+                        <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-1">
+                          Resolution: {order.dispute.resolutionNotes}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleRecreateInvoice(order)}
+                        disabled={recreatingOrderId === order.id}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#0EA5E9] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#0284C7] disabled:opacity-50 cursor-pointer"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        <span>Recreate Invoice</span>
+                      </button>
+                      {!order.dispute && (
+                        <button
+                          type="button"
+                          onClick={() => setDisputeTarget(order)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 dark:border-rose-500/40 dark:text-rose-300 dark:hover:bg-rose-950/40 cursor-pointer"
+                        >
+                          <Flag className="h-3.5 w-3.5" />
+                          <span>Open Dispute</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -353,6 +552,17 @@ export const PurchasesVault: React.FC<PurchasesVaultProps> = ({
           order={reviewTarget}
           onClose={() => setReviewTarget(null)}
           onSubmitted={onRefreshOrders}
+        />
+      )}
+
+      {disputeTarget && (
+        <ReportProductModal
+          productId={disputeTarget.productId}
+          productTitle={disputeTarget.productTitle}
+          orderId={disputeTarget.id}
+          orderAccessToken={disputeTarget.accessToken}
+          onSubmitted={onRefreshOrders}
+          onClose={() => setDisputeTarget(null)}
         />
       )}
     </div>

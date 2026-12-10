@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test worker.test.mjs",
-    "check": "node --check worker.js && node --check lib/productionGuards.mjs && node --test worker.test.mjs"
+    "migrate": "node scripts/migrate.mjs",
+    "check": "node --check worker.js && node --check lib/productionGuards.mjs && node --check scripts/migrate.mjs && node --test worker.test.mjs"
   }
 }

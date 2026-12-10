@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "react-router dev",
+    "dev": "VITE_CONFIG_NATIVE_IGNORE_WARNING=true node --conditions=development ./node_modules/.bin/react-router dev",
     "build": "react-router build",
     "preview": "vite preview",
     "lint": "tsc --noEmit"

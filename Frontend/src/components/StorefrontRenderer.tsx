@@ -2,7 +2,6 @@ import React, { useState, useMemo } from 'react';
 import {
   BadgeCheck,
   ShoppingBag,
-  Eye,
   Forward,
   Bookmark,
   Check,
@@ -200,31 +199,33 @@ export const StorefrontRenderer: React.FC<StorefrontRendererProps> = ({
                 <ShoppingBag className="h-3.5 w-3.5" />
                 <span>Buy</span>
               </button>
-              <button
-                type="button"
-                onClick={() => onViewProduct(prod)}
-                aria-label={`Details for ${prod.title}`}
-                className="flex h-9 items-center gap-1 rounded-xl border border-slate-300/70 dark:border-slate-700 px-2 sm:px-2.5 text-xs font-medium hover:opacity-80 transition cursor-pointer whitespace-nowrap"
-              >
-                <Eye className="h-3.5 w-3.5" />
-                <span>Details</span>
-              </button>
               {onShareProduct && (
                 <button
                   type="button"
                   onClick={() => handleCopy(prod)}
                   aria-label={`Share link to ${prod.title}`}
-                  className="hidden sm:flex h-9 w-8 items-center justify-center rounded-xl border border-slate-300/70 dark:border-slate-700 hover:opacity-80 cursor-pointer"
+                  title="Share product link"
+                  className={`flex h-9 w-9 sm:w-8 items-center justify-center rounded-xl border transition cursor-pointer ${
+                    copied
+                      ? 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                      : 'border-slate-300/70 dark:border-slate-700 hover:opacity-80'
+                  }`}
                 >
-                  {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Forward className="h-3.5 w-3.5" />}
+                  {copied ? <Check className="h-3.5 w-3.5" /> : <Forward className="h-3.5 w-3.5" />}
                 </button>
               )}
               {mode === 'embedded' && onToggleSave && (
                 <button
                   type="button"
                   onClick={() => onToggleSave(prod)}
-                  aria-label={isSaved ? `Unsave ${prod.title}` : `Save ${prod.title}`}
-                  className="hidden sm:flex h-9 w-8 items-center justify-center rounded-xl border border-slate-300/70 dark:border-slate-700 hover:opacity-80 cursor-pointer"
+                  aria-label={isSaved ? `Remove ${prod.title} from saved` : `Save ${prod.title}`}
+                  aria-pressed={isSaved}
+                  title={isSaved ? 'Saved' : 'Save item'}
+                  className={`flex h-9 w-9 sm:w-8 items-center justify-center rounded-xl border transition cursor-pointer ${
+                    isSaved
+                      ? 'border-cyan-500 bg-cyan-50 text-cyan-700 dark:bg-cyan-950/60 dark:text-cyan-300'
+                      : 'border-slate-300/70 dark:border-slate-700 hover:opacity-80'
+                  }`}
                 >
                   <Bookmark className={`h-3.5 w-3.5 ${isSaved ? 'fill-current' : ''}`} />
                 </button>

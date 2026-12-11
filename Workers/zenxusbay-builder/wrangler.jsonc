@@ -19,23 +19,23 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "zexus-db",
+      "database_name": "zenxus-db",
       "database_id": "fec3dc05-870c-4b99-a249-56a1cd916df5"
     }
   ],
   "routes": [
-    "nexusbyte.de5.net/builder",
-    "nexusbyte.de5.net/builder/*"
+    "zenxusbay.cc.cd/builder",
+    "zenxusbay.cc.cd/builder/*"
   ],
   "vars": {
     "ENVIRONMENT": "production",
     "ALLOW_DEV_ORIGINS": "false",
-    "APP_DOMAIN": "nexusbyte.de5.net",
-    "APP_URL": "https://nexusbyte.de5.net",
-    "ALLOWED_ORIGIN": "https://nexusbyte.de5.net",
+    "APP_DOMAIN": "zenxusbay.cc.cd",
+    "APP_URL": "https://zenxusbay.cc.cd",
+    "ALLOWED_ORIGIN": "https://zenxusbay.cc.cd",
     "OPENROUTER_AI_MODEL": "google/gemini-2.5-flash",
     "AI_MARKUP_MULTIPLIER": "2.0",
-    "OPENROUTER_HTTP_REFERER": "https://nexusbyte.de5.net",
+    "OPENROUTER_HTTP_REFERER": "https://zenxusbay.cc.cd",
     "OPENROUTER_APP_TITLE": "ZenxusBay Store Engine"
   }
   // Required Cloudflare Worker secrets (configure via `wrangler secret put <NAME>`):

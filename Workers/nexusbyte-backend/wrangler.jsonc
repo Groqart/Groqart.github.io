@@ -13,15 +13,15 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "nexusbyte-db",
-      "database_id": "13e08eb2-6c0c-4e69-9aa8-e55c8ae0465a"
+      "database_name": "zexus-db",
+      "database_id": "fec3dc05-870c-4b99-a249-56a1cd916df5"
     }
   ],
   "routes": [
-    "nexusbyte.de5.net/api/*",
-    "nexusbyte.de5.net/s/*",
-    "nexusbyte.de5.net/sitemap.xml",
-    "*.nexusbyte.de5.net/*"
+    "zenxusbay.cc.cd/api/*",
+    "zenxusbay.cc.cd/s/*",
+    "zenxusbay.cc.cd/sitemap.xml",
+    "*.zenxusbay.cc.cd/*"
   ],
   "vars": {
     "ENVIRONMENT": "production",

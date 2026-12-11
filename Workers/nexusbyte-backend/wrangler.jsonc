@@ -24,22 +24,23 @@
     "*.zenxusbay.cc.cd/*"
   ],
   "vars": {
-    "ENVIRONMENT": "production",
+    "AI_MARKUP_MULTIPLIER": "2.0",
     "ALLOW_DEV_ORIGINS": "false",
     "ALLOW_DEV_SANDBOX": "false",
+    "ALLOWED_ORIGIN": "https://zenxusbay.cc.cd",
     "APP_DOMAIN": "zenxusbay.cc.cd",
     "APP_URL": "https://zenxusbay.cc.cd",
-    "ALLOWED_ORIGIN": "https://zenxusbay.cc.cd",
-    "USE_LEGACY_STOREFRONT": "",
-    "OPENROUTER_AI_MODEL": "google/gemini-2.5-flash",
-    "AI_MARKUP_MULTIPLIER": "2.0",
-    "OPENROUTER_HTTP_REFERER": "https://zenxusbay.cc.cd",
-    "OPENROUTER_APP_TITLE": "ZenxusBay Store Engine",
     "B2_BUCKET_NAME": "StorStorage",
     "B2_ENDPOINT": "s3.us-east-005.backblazeb2.com",
     "B2_KEY_ID": "005ad09ec7d70a00000000001",
-    "B2_REGION": "us-east-005"
-  }
+    "B2_REGION": "us-east-005",
+    "ENVIRONMENT": "production",
+    "GOOGLE_CLIENT_ID": "41869729645-fdujq7h9v9brrajtqtnf7mmvj2djeal8.apps.googleusercontent.com",
+    "OPENROUTER_AI_MODEL": "google/gemini-2.5-flash",
+    "OPENROUTER_APP_TITLE": "ZenxusBay Store Engine",
+    "OPENROUTER_HTTP_REFERER": "https://zenxusbay.cc.cd",
+    "USE_LEGACY_STOREFRONT": ""
+  },
   // Required Cloudflare Worker secrets (configure via `wrangler secret put <NAME>`):
   // - NOWPAYMENTS_API_KEY
   // - NOWPAYMENTS_IPN_SECRET

@@ -6,7 +6,7 @@
     "Frontend"
   ],
   "scripts": {
-    "dev": "VITE_CONFIG_NATIVE_IGNORE_WARNING=true node --conditions=development ./Frontend/node_modules/.bin/react-router dev Frontend",
+    "dev": "VITE_CONFIG_NATIVE_IGNORE_WARNING=true node --conditions=development ./Frontend/node_modules/.bin/react-router dev Frontend --host 0.0.0.0 --port 3000",
     "build": "npm --prefix Frontend run build",
     "lint": "npm --prefix Frontend run lint"
   },

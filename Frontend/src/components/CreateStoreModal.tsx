@@ -87,10 +87,10 @@ export const CreateStoreModal: React.FC = () => {
         setName(vendorStore.name);
         setSlug(vendorStore.slug);
         setSlugTouched(true);
-        setTemplateId(vendorStore.themeConfig.templateId || 'dev-saas');
-        setAccentColor(vendorStore.themeConfig.accentColor);
-        setGateway(vendorStore.paymentConfig.gateway);
-        setWalletAddress(vendorStore.paymentConfig.walletAddress);
+        setTemplateId(vendorStore.themeConfig?.templateId || 'dev-saas');
+        setAccentColor(vendorStore.themeConfig?.accentColor || '#3B82F6');
+        setGateway(vendorStore.paymentConfig?.gateway || 'nowpayments');
+        setWalletAddress(vendorStore.paymentConfig?.walletAddress || '');
       } else {
         setName('');
         setSlug('');
@@ -108,10 +108,10 @@ export const CreateStoreModal: React.FC = () => {
       setName(vendorStore.name);
       setSlug(vendorStore.slug);
       setSlugTouched(true);
-      setTemplateId(vendorStore.themeConfig.templateId || 'dev-saas');
-      setAccentColor(vendorStore.themeConfig.accentColor);
-      setGateway(vendorStore.paymentConfig.gateway);
-      setWalletAddress(vendorStore.paymentConfig.walletAddress);
+      setTemplateId(vendorStore.themeConfig?.templateId || 'dev-saas');
+      setAccentColor(vendorStore.themeConfig?.accentColor || '#3B82F6');
+      setGateway(vendorStore.paymentConfig?.gateway || 'nowpayments');
+      setWalletAddress(vendorStore.paymentConfig?.walletAddress || '');
     }
   }, [isCreateStoreOpen, vendorStore, isLaunching, launchedSlug]);
 

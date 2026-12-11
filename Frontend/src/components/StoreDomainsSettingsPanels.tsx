@@ -305,9 +305,9 @@ export const StoreGatewaySettingsPanel: React.FC = () => {
 
   useEffect(() => {
     if (vendorStore) {
-      setGateway(vendorStore.paymentConfig.gateway);
-      setWallet(vendorStore.paymentConfig.walletAddress);
-      setPreferredCurrency(vendorStore.paymentConfig.preferredCurrency);
+      setGateway(vendorStore.paymentConfig?.gateway || 'nowpayments');
+      setWallet(vendorStore.paymentConfig?.walletAddress || '');
+      setPreferredCurrency(vendorStore.paymentConfig?.preferredCurrency || 'USDT');
     }
   }, [vendorStore]);
 
@@ -363,7 +363,7 @@ export const StoreGatewaySettingsPanel: React.FC = () => {
             <span>Storefront Direct Crypto Checkout (BYOG)</span>
           </h2>
           <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-            {hasProAccess && vendorStore.paymentConfig.hasApiKey
+            {hasProAccess && Boolean(vendorStore.paymentConfig?.hasApiKey)
               ? 'Active Direct Mode (0% platform fee): buyer payments settle directly to your gateway API account.'
               : hasProAccess
               ? 'Add your own gateway API key to switch from Platform Escrow (5% fee) to Direct 0% fee checkout.'
@@ -371,7 +371,9 @@ export const StoreGatewaySettingsPanel: React.FC = () => {
           </p>
         </div>
         <span className="text-[11px] font-mono text-slate-500">
-          {vendorStore.paymentConfig.hasApiKey ? `Key: ${vendorStore.paymentConfig.apiKeyMasked}` : 'Managed Escrow (5%)'}
+          {vendorStore.paymentConfig?.hasApiKey
+            ? `Key: ${vendorStore.paymentConfig?.apiKeyMasked || '••••••'}`
+            : 'Managed Escrow (5%)'}
         </span>
       </div>
 

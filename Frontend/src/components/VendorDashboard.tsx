@@ -965,7 +965,7 @@ export const VendorDashboard: React.FC<VendorDashboardProps> = ({
           </div>
           <div className="text-2xl font-extrabold text-slate-900 dark:text-white">${stats.netEarningsUSD.toFixed(2)}</div>
           <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-            {vendorStore?.paymentConfig.hasApiKey && (seller.planActive || seller.inGracePeriod)
+            {vendorStore?.paymentConfig?.hasApiKey && (seller.planActive || seller.inGracePeriod)
               ? 'Direct gateway: 0% fee · Escrow: 5%'
               : '5% platform fee on escrow'}
           </p>

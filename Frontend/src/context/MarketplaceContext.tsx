@@ -8,6 +8,7 @@ import type {
   Product,
   ProductLicenseTier,
   SellerProfile,
+  StorePaymentConfig,
   StoreRecord,
   StoreTemplateId,
   StoreThemeConfig,
@@ -29,6 +30,75 @@ import {
 const AUTH_TOKEN_KEY = 'nexusbyte_auth_token';
 const BUYER_EMAIL_KEY = 'nexusbyte_buyer_email';
 const THEME_STORAGE_KEY = 'zenxusbay_theme';
+
+export function normalizeStoreRecord(raw: unknown): StoreRecord | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, any>;
+  const rawTheme = r.themeConfig && typeof r.themeConfig === 'object' ? (r.themeConfig as Record<string, any>) : {};
+  const rawSocials = rawTheme.socials && typeof rawTheme.socials === 'object' ? (rawTheme.socials as Record<string, any>) : {};
+  const rawPayment =
+    r.paymentConfig && typeof r.paymentConfig === 'object' ? (r.paymentConfig as Record<string, any>) : {};
+
+  const hasApiKey = Boolean(rawPayment.hasApiKey ?? r.hasCustomApiKey ?? rawTheme.hasCustomApiKey ?? false);
+  const rawGateway = rawPayment.gateway || r.gateway;
+  const gateway: PaymentGatewayId =
+    rawGateway === 'cryptomus' || rawGateway === 'walletconnect' ? rawGateway : 'nowpayments';
+  const rawCurr = rawPayment.preferredCurrency || r.preferredCurrency;
+  const preferredCurrency: StorePaymentConfig['preferredCurrency'] =
+    rawCurr === 'BTC' || rawCurr === 'ETH' || rawCurr === 'SOL' || rawCurr === 'TON' ? rawCurr : 'USDT';
+
+  const themeConfig: StoreThemeConfig = {
+    template:
+      rawTheme.template === 'featured_hero' || rawTheme.template === 'developer_portfolio'
+        ? rawTheme.template
+        : 'minimal_grid',
+    templateId: rawTheme.templateId,
+    logoUrl: typeof rawTheme.logoUrl === 'string' ? rawTheme.logoUrl : '',
+    faviconUrl: typeof rawTheme.faviconUrl === 'string' ? rawTheme.faviconUrl : '',
+    accentColor: typeof rawTheme.accentColor === 'string' && rawTheme.accentColor ? rawTheme.accentColor : '#0EA5E9',
+    defaultTheme: rawTheme.defaultTheme === 'light' ? 'light' : 'dark',
+    heroTitle: typeof rawTheme.heroTitle === 'string' ? rawTheme.heroTitle : String(r.name || ''),
+    heroSubtitle: typeof rawTheme.heroSubtitle === 'string' ? rawTheme.heroSubtitle : '',
+    heroCtaLabel: typeof rawTheme.heroCtaLabel === 'string' && rawTheme.heroCtaLabel ? rawTheme.heroCtaLabel : 'Browse Catalog',
+    heroMediaType:
+      rawTheme.heroMediaType === 'image' || rawTheme.heroMediaType === 'video' ? rawTheme.heroMediaType : 'gradient',
+    heroMediaUrl: typeof rawTheme.heroMediaUrl === 'string' ? rawTheme.heroMediaUrl : '',
+    featuredProductIds: Array.isArray(rawTheme.featuredProductIds) ? rawTheme.featuredProductIds : [],
+    aboutMarkdown: typeof rawTheme.aboutMarkdown === 'string' ? rawTheme.aboutMarkdown : '',
+    socials: {
+      github: typeof rawSocials.github === 'string' ? rawSocials.github : '',
+      telegram: typeof rawSocials.telegram === 'string' ? rawSocials.telegram : '',
+      twitter: typeof rawSocials.twitter === 'string' ? rawSocials.twitter : '',
+      discord: typeof rawSocials.discord === 'string' ? rawSocials.discord : '',
+      contactEmail: typeof rawSocials.contactEmail === 'string' ? rawSocials.contactEmail : '',
+    },
+    sections: Array.isArray(rawTheme.sections) ? rawTheme.sections : [],
+  };
+
+  const paymentConfig: StorePaymentConfig = {
+    gateway,
+    walletAddress:
+      typeof rawPayment.walletAddress === 'string'
+        ? rawPayment.walletAddress
+        : typeof r.walletAddress === 'string'
+        ? r.walletAddress
+        : '',
+    apiKeyMasked:
+      typeof rawPayment.apiKeyMasked === 'string' && rawPayment.apiKeyMasked
+        ? rawPayment.apiKeyMasked
+        : hasApiKey
+        ? '••••••'
+        : '',
+    hasApiKey,
+    preferredCurrency,
+  };
+
+  return {
+    ...(r as unknown as StoreRecord),
+    themeConfig,
+    paymentConfig,
+  };
+}
 
 export interface PendingCheckout {
   product: Product;
@@ -302,7 +372,7 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
       setAuthToken(stored);
       setUser(data.user || null);
       setSeller(data.seller || null);
-      setVendorStore(data.store || null);
+      setVendorStore(normalizeStoreRecord(data.store));
       if (data.user?.role === 'admin') {
         setCurrentRole('admin');
       } else if (data.seller) {
@@ -443,7 +513,7 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
         setUser(payload.user);
         setSeller(payload.seller || null);
         if (payload.store !== undefined) {
-          setVendorStore(payload.store || null);
+          setVendorStore(normalizeStoreRecord(payload.store));
         }
         if (payload.user.role === 'admin') {
           setCurrentRole('admin');
@@ -460,7 +530,7 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
           const meData = await meRes.json();
           setUser(meData.user || payload?.user || null);
           setSeller(meData.seller || payload?.seller || null);
-          setVendorStore(meData.store || null);
+          setVendorStore(normalizeStoreRecord(meData.store));
           if (meData.user?.role === 'admin') {
             setCurrentRole('admin');
           } else if (meData.seller) {
@@ -861,7 +931,7 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
       });
       if (res.ok) {
         const data = await res.json();
-        setVendorStore(data.store || null);
+        setVendorStore(normalizeStoreRecord(data.store));
       }
     } catch {
       // ignore offline
@@ -912,15 +982,16 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
         body: JSON.stringify(input),
       });
       const data = await res.json();
-      if (!res.ok || !data.store) {
+      const normalizedStore = normalizeStoreRecord(data.store);
+      if (!res.ok || !normalizedStore) {
         return { ok: false, error: data.error || 'Failed to launch storefront' };
       }
-      setVendorStore(data.store);
+      setVendorStore(normalizedStore);
       if (data.user) setUser(data.user);
       if (data.seller) setSeller(data.seller);
       setCurrentRole('vendor');
-      showToast(`Store "${data.store.name}" launched!`);
-      return { ok: true, store: data.store };
+      showToast(`Store "${normalizedStore.name}" launched!`);
+      return { ok: true, store: normalizedStore };
     } catch {
       return { ok: false, error: 'Network error creating store' };
     }
@@ -940,13 +1011,14 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
         body: JSON.stringify(patch),
       });
       const data = await res.json();
-      if (!res.ok || !data.store) {
+      const normalizedStore = normalizeStoreRecord(data.store);
+      if (!res.ok || !normalizedStore) {
         return { ok: false, error: data.error || 'Failed to save store configuration' };
       }
-      setVendorStore(data.store);
+      setVendorStore(normalizedStore);
       await fetchProducts();
       showToast('Storefront configuration saved');
-      return { ok: true, store: data.store };
+      return { ok: true, store: normalizedStore };
     } catch {
       return { ok: false, error: 'Network error updating store' };
     }
@@ -962,16 +1034,17 @@ export const MarketplaceProvider: React.FC<{ children: ReactNode }> = ({ childre
         headers: { Authorization: `Bearer ${authToken}` },
       });
       const data = await res.json();
-      if (!res.ok || !data.store) {
+      const normalizedStore = normalizeStoreRecord(data.store);
+      if (!res.ok || !normalizedStore) {
         return { ok: false, error: data.error || 'DNS verification failed' };
       }
-      setVendorStore(data.store);
+      setVendorStore(normalizedStore);
       if (data.verified) {
-        showToast(`DNS verified & SSL active for ${data.store.customDomain}`);
+        showToast(`DNS verified & SSL active for ${normalizedStore.customDomain}`);
       } else {
-        showToast(data.message || `DNS verification pending for ${data.store.customDomain}`);
+        showToast(data.message || `DNS verification pending for ${normalizedStore.customDomain}`);
       }
-      return { ok: true, store: data.store };
+      return { ok: true, store: normalizedStore };
     } catch {
       return { ok: false, error: 'Network error checking DNS' };
     }

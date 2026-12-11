@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useParams, useLocation, useNavigate, Link } from 'react-router';
 import { Loader2, Store, ArrowLeft } from 'lucide-react';
-import { useMarketplace } from '../context/MarketplaceContext';
+import { normalizeStoreRecord, useMarketplace } from '../context/MarketplaceContext';
 import type { Product, ProductLicenseTier, StoreRecord } from '../types/marketplace';
 import { API_BASE } from '../utils/apiBase';
 import { detectStorefrontContext, MARKETPLACE_DOMAIN } from '../utils/storefrontLogic';
@@ -66,9 +66,10 @@ export default function StorefrontRoute({
         return;
       }
       const data = await res.json();
-      setStoreRecord(data.store || null);
+      const normalized = normalizeStoreRecord(data.store);
+      setStoreRecord(normalized);
       setStoreProducts(Array.isArray(data.products) ? data.products : []);
-      setNotFound(!data.store);
+      setNotFound(!normalized);
     } catch {
       setNotFound(true);
     } finally {
@@ -151,9 +152,9 @@ export default function StorefrontRoute({
       storeContext: {
         storeName: storeRecord.name,
         storeSlug: storeRecord.slug,
-        gateway: storeRecord.paymentConfig.gateway,
+        gateway: storeRecord.paymentConfig?.gateway || 'nowpayments',
         isStandalone: mode === 'standalone',
-        hasApiKey: storeRecord.paymentConfig.hasApiKey,
+        hasApiKey: Boolean(storeRecord.paymentConfig?.hasApiKey),
       },
     });
   };

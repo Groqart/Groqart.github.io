@@ -588,7 +588,7 @@ export const StorefrontRenderer: React.FC<StorefrontRendererProps> = ({
                   {themeConfig.socials.contactEmail}
                 </a>
               )}
-              <span>Gateway: {store.paymentConfig.gateway.toUpperCase()}</span>
+              <span>Gateway: {(store.paymentConfig?.gateway || 'nowpayments').toUpperCase()}</span>
             </div>
           </div>
         </footer>

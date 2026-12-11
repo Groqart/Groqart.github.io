@@ -1505,10 +1505,11 @@ test('Step 6: Promo codes, product version archives + quota, CSV export neutrali
     JWT_SECRET: 'test-jwt-secret-step6',
     NOWPAYMENTS_API_KEY: 'np_test_key',
     NOWPAYMENTS_IPN_SECRET: 'step6_ipn_secret',
-    B2_BUCKET: 'step6-bucket',
+    B2_BUCKET_NAME: 'step6-bucket',
     B2_ENDPOINT: 'https://s3.us-west-004.backblazeb2.com',
+    B2_REGION: 'us-west-004',
     B2_KEY_ID: 'step6-key',
-    B2_APPLICATION_KEY: 'step6-app-key',
+    B2_APP_KEY: 'step6-app-key',
   };
 
   const now = new Date().toISOString();
@@ -1540,26 +1541,40 @@ test('Step 6: Promo codes, product version archives + quota, CSV export neutrali
     env
   );
   assert.equal(createStoreRes.status, 201);
-  const draftDoc = {
-    theme: {
-      template: 'minimal_grid',
-      accentColor: '#06b6d4',
-      defaultTheme: 'dark',
-      heroTitle: 'UNPUBLISHED DRAFT HERO V2',
-      heroSubtitle: 'Draft only subtitle',
-      heroCtaLabel: 'Explore',
-      heroMediaType: 'gradient',
-      heroMediaUrl: '',
-      featuredProductIds: [],
-      aboutMarkdown: '',
-      socials: { github: '', telegram: '', twitter: '', discord: '', contactEmail: '' },
-      sections: [
-        { id: 'hero', label: 'Hero', enabled: true },
-        { id: 'catalog', label: 'Catalog', enabled: true },
-      ],
-    },
-    store: { name: 'Six Studio', slug: 'six-studio' },
+  const createStoreJson = await createStoreRes.json();
+  const assertPaymentConfigShape = (storeObj) => {
+    assert.ok(storeObj && typeof storeObj === 'object', 'store object must be present');
+    assert.ok(storeObj.paymentConfig && typeof storeObj.paymentConfig === 'object', 'store.paymentConfig must be present');
+    assert.equal(storeObj.paymentConfig.gateway, 'nowpayments');
+    assert.equal(storeObj.paymentConfig.walletAddress, '0x742d35Cc6634C0532925a3b844Bc454e4438f44e');
+    assert.equal(typeof storeObj.paymentConfig.apiKeyMasked, 'string');
+    assert.equal(storeObj.paymentConfig.hasApiKey, false);
+    assert.equal(storeObj.paymentConfig.preferredCurrency, 'USDT');
   };
+  assertPaymentConfigShape(createStoreJson.store);
+
+  const getVendorStoreRes = await worker.fetch(
+    new Request('https://nexusbyte.de5.net/api/vendor/store', {
+      headers: { Authorization: `Bearer ${sellerJwt}` },
+    }),
+    env
+  );
+  assert.equal(getVendorStoreRes.status, 200);
+  const getVendorStoreJson = await getVendorStoreRes.json();
+  assertPaymentConfigShape(getVendorStoreJson.store);
+
+  const authMeRes = await worker.fetch(
+    new Request('https://nexusbyte.de5.net/api/auth/me', {
+      headers: { Authorization: `Bearer ${sellerJwt}` },
+    }),
+    env
+  );
+  assert.equal(authMeRes.status, 200);
+  const authMeJson = await authMeRes.json();
+  assertPaymentConfigShape(authMeJson.store);
+  const draftDoc = buildCanonicalStoreDoc('dev-saas', { name: 'Six Studio', slug: 'six-studio' }, []);
+  draftDoc.hero.headline = 'UNPUBLISHED DRAFT HERO V2';
+  draftDoc.hero.subtitle = 'Draft only subtitle';
   db.sqlite.prepare('UPDATE storefront_builds SET doc_json = ?, updated_at = ? WHERE store_slug = ?').run(
     JSON.stringify(draftDoc),
     now,
@@ -1609,7 +1624,7 @@ test('Step 6: Promo codes, product version archives + quota, CSV export neutrali
           category: 'Scripts & Code',
           deliveryType: 'file',
           version: 'v1.0.0',
-          b2FileKey: 'products/seller_step6/suite-v1.zip',
+          b2_file_key: 'products/seller_step6/suite-v1.zip',
           fileInfo: { fileName: 'suite-v1.zip', fileSize: '1.5 KB', format: 'ZIP' },
         }),
       }),
@@ -1625,7 +1640,7 @@ test('Step 6: Promo codes, product version archives + quota, CSV export neutrali
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sellerJwt}` },
         body: JSON.stringify({
           version: 'v2.0.0',
-          b2FileKey: 'products/seller_step6/suite-v2.zip',
+          b2_file_key: 'products/seller_step6/suite-v2.zip',
           fileInfo: { fileName: 'suite-v2.zip', fileSize: '1.5 KB', format: 'ZIP' },
           changelog: [{ version: 'v2.0.0', date: '2026-12-01', changes: ['Added cluster support'] }],
         }),

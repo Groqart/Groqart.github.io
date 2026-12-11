@@ -2970,7 +2970,7 @@ export function resolveOrderInStore(
   const prevStatus = tx.status;
   if (act === 'mark_finished') {
     if (tx.status !== 'finished') {
-      settleTransaction(store, tx, 'finished', tx.payCurrency || 'manual');
+      settleTransaction(store, tx.orderId, 'finished');
     }
   } else {
     const wasFinishedEscrow =
@@ -4325,17 +4325,7 @@ export function getStorefrontDraftPreviewHtmlInStore(
 
   const build = ensureStoreBuildInStore(store, matched);
   const catalog = loadLiveCatalogForStoreInStore(store, matched);
-  let doc: StoreDocument;
-  try {
-    doc = JSON.parse(build.docJson) as StoreDocument;
-  } catch {
-    doc = buildInitialStoreDoc(
-      build.templateId,
-      { name: matched.name, slug: matched.slug, customDomain: matched.customDomain },
-      catalog
-    );
-  }
-  const html = sanitizeStorefrontHtml(generateStandaloneHtmlBundle(doc, catalog));
+  const html = sanitizeStorefrontHtml(generateStandaloneHtmlBundle(build.doc, catalog));
   return {
     found: true,
     slug: matched.slug,

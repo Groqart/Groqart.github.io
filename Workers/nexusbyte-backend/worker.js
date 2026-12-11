@@ -23,6 +23,7 @@ import {
   isValidWorkerWallet,
   isWalletConnectEnabled,
   maskBackendError,
+  maskSecretValue,
   md5Hex,
   parseAiMarkupMultiplier,
   parseCryptomusCredentials,
@@ -5819,6 +5820,10 @@ function formatStoreRow(row, env) {
   const subdomainUrl = `https://${row.slug}.${appDomain}`;
   const canonicalUrl =
     row.custom_domain && Boolean(row.dns_verified) ? `https://${row.custom_domain}` : subdomainUrl;
+  const hasApiKey = Boolean(row.gateway_api_key_enc || parsedTheme.hasCustomApiKey);
+  const gateway = row.gateway || 'nowpayments';
+  const walletAddress = row.wallet_address || '';
+  const preferredCurrency = row.preferred_currency || 'USDT';
   return {
     id: row.id,
     ownerId: row.owner_id,
@@ -5830,10 +5835,17 @@ function formatStoreRow(row, env) {
     sslStatus: row.ssl_status || 'none',
     isPublicInFeed: row.is_public_in_feed !== 0,
     themeConfig: parsedTheme,
-    gateway: row.gateway || 'nowpayments',
-    walletAddress: row.wallet_address,
-    preferredCurrency: row.preferred_currency || 'USDT',
-    hasCustomApiKey: Boolean(row.gateway_api_key_enc || parsedTheme.hasCustomApiKey),
+    paymentConfig: {
+      gateway,
+      walletAddress,
+      apiKeyMasked: hasApiKey ? maskSecretValue(row.gateway_api_key_enc) || '••••••' : '',
+      hasApiKey,
+      preferredCurrency,
+    },
+    gateway,
+    walletAddress,
+    preferredCurrency,
+    hasCustomApiKey: hasApiKey,
     subdomainUrl,
     canonicalUrl,
     createdAt: row.created_at,
@@ -6628,7 +6640,7 @@ async function handleGetVendorDraftPreview(request, env, cors) {
     return jsonResponse({ error: 'JWT_SECRET is not configured' }, 503, cors);
   }
   const expiresInSec = 900;
-  const token = await createJwt(
+  const token = await signJwt(
     {
       sub: storeRow.owner_id,
       role: auth.user.role,

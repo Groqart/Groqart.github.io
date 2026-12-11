@@ -27,13 +27,13 @@
     "ENVIRONMENT": "production",
     "ALLOW_DEV_ORIGINS": "false",
     "ALLOW_DEV_SANDBOX": "false",
-    "APP_DOMAIN": "nexusbyte.de5.net",
-    "APP_URL": "https://nexusbyte.de5.net",
-    "ALLOWED_ORIGIN": "https://nexusbyte.de5.net",
+    "APP_DOMAIN": "zenxusbay.cc.cd",
+    "APP_URL": "https://zenxusbay.cc.cd",
+    "ALLOWED_ORIGIN": "https://zenxusbay.cc.cd",
     "USE_LEGACY_STOREFRONT": "",
     "OPENROUTER_AI_MODEL": "google/gemini-2.5-flash",
     "AI_MARKUP_MULTIPLIER": "2.0",
-    "OPENROUTER_HTTP_REFERER": "https://nexusbyte.de5.net",
+    "OPENROUTER_HTTP_REFERER": "https://zenxusbay.cc.cd",
     "OPENROUTER_APP_TITLE": "ZenxusBay Store Engine",
     "B2_BUCKET_NAME": "StorStorage",
     "B2_ENDPOINT": "s3.us-east-005.backblazeb2.com",
@@ -49,7 +49,7 @@
   // - B2_APP_KEY
   // - JWT_SECRET
   // - RESEND_API_KEY
-  // - EMAIL_FROM (e.g. "ZenxusBay <noreply@nexusbyte.de5.net>")
+  // - EMAIL_FROM (e.g. "ZenxusBay <noreply@zenxusbay.cc.cd>")
   // OAuth & Telegram Login secrets:
   // - GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET
   // - GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET

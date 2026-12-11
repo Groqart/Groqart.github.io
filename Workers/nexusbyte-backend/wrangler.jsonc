@@ -13,7 +13,7 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "zexus-db",
+      "database_name": "zenxus-db",
       "database_id": "fec3dc05-870c-4b99-a249-56a1cd916df5"
     }
   ],

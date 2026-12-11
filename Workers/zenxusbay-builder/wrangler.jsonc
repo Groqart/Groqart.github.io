@@ -19,8 +19,8 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "nexusbyte-db",
-      "database_id": "13e08eb2-6c0c-4e69-9aa8-e55c8ae0465a"
+      "database_name": "zexus-db",
+      "database_id": "fec3dc05-870c-4b99-a249-56a1cd916df5"
     }
   ],
   "routes": [
